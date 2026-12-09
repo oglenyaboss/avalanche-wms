@@ -4,7 +4,9 @@
 # tools (cryptogen/configtxgen/configtxlator from PATH, e.g. inside the
 # tools image) and programmatically checks the decoded protobuf JSON:
 #  - channel capabilities contain V3_0 (empty protobuf message {})
-#  - no global OrdererAddresses under V3_0; OrdererOrg carries Endpoints
+#  - no global OrdererAddresses under V3_0 (checked in channel_group.values,
+#    where encoder.go places it, and in the orderer group); each of the four
+#    per-org ordering organizations carries its own Endpoints
 #  - WarehouseRaft: type etcdraft, 4 consenters, no BFT Orderers mapping
 #  - WarehouseSmartBFT: type BFT, 4 consenter_mapping entries, explicit
 #    SmartBFT options in ConsensusType.metadata.options-equivalent fields
@@ -52,18 +54,28 @@ def channel_group(path):
 
 def check_common(name, cg):
     caps = cg.get("values", {}).get("Capabilities", {}).get("value", {}).get("capabilities", {})
-    if "V3_0" not in caps:
-        fail(f"{name}: V3_0 capability missing (got {caps!r})")
+    if caps.get("V3_0") != {}:
+        fail(f"{name}: V3_0 capability must be present as empty message {{}} (got {caps.get('V3_0')!r} in {caps!r})")
+    # encoder.go places global OrdererAddresses directly in
+    # channel_group.values (NOT in the Orderer group values).
+    if "OrdererAddresses" in cg.get("values", {}):
+        fail(f"{name}: global OrdererAddresses present in channel_group.values (forbidden under V3_0)")
     orderer = cg.get("groups", {}).get("Orderer", {})
     ovals = orderer.get("values", {})
     if "OrdererAddresses" in ovals:
-        fail(f"{name}: global OrdererAddresses present (forbidden under V3_0)")
+        fail(f"{name}: global OrdererAddresses present in orderer group values (forbidden under V3_0)")
     orgs = orderer.get("groups", {})
-    if "OrdererOrg" not in orgs:
-        fail(f"{name}: OrdererOrg missing from orderer group")
-    eps = orgs["OrdererOrg"].get("values", {}).get("Endpoints", {}).get("value", {}).get("addresses", [])
-    if len(eps) != 4:
-        fail(f"{name}: OrdererOrg Endpoints want 4 addresses got {eps!r}")
+    want_ordering = {f"Org{n}Orderer" for n in (1, 2, 3, 4)}
+    if set(orgs) != want_ordering:
+        fail(f"{name}: ordering group orgs want {sorted(want_ordering)} got {sorted(orgs)}")
+    for n in (1, 2, 3, 4):
+        org = f"Org{n}Orderer"
+        vals = orgs[org].get("values", {})
+        if "MSP" not in vals:
+            fail(f"{name}: {org} MSP missing")
+        eps = vals.get("Endpoints", {}).get("value", {}).get("addresses", [])
+        if eps != [f"orderer{n}.org{n}.example.com:7050"]:
+            fail(f"{name}: {org} Endpoints want own orderer endpoint got {eps!r}")
     app = cg.get("groups", {}).get("Application", {}).get("groups", {})
     for n in (1, 2, 3, 4):
         org = f"Org{n}"
@@ -83,7 +95,7 @@ if ct.get("type") != "etcdraft":
     fail(f"raft: ConsensusType.type want etcdraft got {ct.get('type')!r}")
 consenters = ct.get("metadata", {}).get("consenters", [])
 hosts = sorted(c.get("host") for c in consenters)
-want = [f"orderer{i}.example.com" for i in (1, 2, 3, 4)]
+want = [f"orderer{i}.org{i}.example.com" for i in (1, 2, 3, 4)]
 if hosts != want:
     fail(f"raft: consenters want {want} got {hosts!r}")
 if "Orderers" in raft["groups"]["Orderer"].get("values", {}):
@@ -98,7 +110,7 @@ mapping = bft["groups"]["Orderer"].get("values", {}).get("Orderers", {}).get("va
 if len(mapping) != 4:
     fail(f"smartbft: consenter_mapping want 4 got {len(mapping)}")
 for i, entry in enumerate(mapping, start=1):
-    if entry.get("id") != i or entry.get("host") != f"orderer{i}.example.com" or entry.get("port") != 7050 or entry.get("msp_id") != "OrdererMSP":
+    if entry.get("id") != i or entry.get("host") != f"orderer{i}.org{i}.example.com" or entry.get("port") != 7050 or entry.get("msp_id") != f"Org{i}OrdererMSP":
         fail(f"smartbft: consenter_mapping[{i}] unexpected {entry!r}")
     for field in ("identity", "client_tls_cert", "server_tls_cert"):
         if not entry.get(field):
@@ -108,8 +120,12 @@ want_opts = {
     "request_batch_max_count": "500",
     "request_batch_max_bytes": "10485760",
     "request_batch_max_interval": "200ms",
-    "leader_heartbeat_timeout": "1m0s",
-    "view_change_timeout": "20s",
+    "request_forward_timeout": "1s",
+    "request_complain_timeout": "2s",
+    "view_change_resend_interval": "500ms",
+    "view_change_timeout": "3s",
+    "leader_heartbeat_timeout": "2s",
+    "leader_heartbeat_count": "2",
 }
 for k, v in want_opts.items():
     if opts.get(k) != v:

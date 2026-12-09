@@ -50,7 +50,7 @@ General:
 FileLedger:
   Location: /var/hyperledger/production/orderer
 Operations:
-  ListenAddress: 127.0.0.1:8443
+  ListenAddress: 0.0.0.0:8443
   TLS:
     Enabled: false
     Certificate: ""
@@ -58,7 +58,7 @@ Operations:
     ClientAuthRequired: false
     ClientRootCAs: []
 Metrics:
-  Provider: disabled
+  Provider: prometheus
   Statsd:
     Network: udp
     Address: 127.0.0.1:8125

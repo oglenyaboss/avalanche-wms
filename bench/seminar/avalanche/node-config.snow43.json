@@ -1,0 +1,19 @@
+{
+  "network-id": 1337,
+  "genesis-file": "/genesis/network-genesis.json",
+  "sybil-protection-enabled": true,
+  "http-host": "0.0.0.0",
+  "http-port": 9650,
+  "http-allowed-hosts": ["*"],
+  "staking-port": 9651,
+  "plugin-dir": "/plugins",
+  "data-dir": "/data",
+  "chain-config-dir": "/etc/avalanchego/chains",
+  "snow-sample-size": 4,
+  "snow-quorum-size": 3,
+  "snow-commit-threshold": 20,
+  "health-check-frequency": "1s",
+  "max-stake-duration": "87600h",
+  "stake-minting-period": "87600h",
+  "log-level": "info"
+}

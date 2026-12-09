@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"crypto/elliptic"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"math/big"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/hyperledger/fabric-contract-api-go/v2/contractapi"
@@ -126,46 +128,102 @@ func resultJSON(r actionResult) (string, error) {
 
 // ---------- BootstrapKeys ----------
 
-var privateKeyFields = map[string]bool{
-	"d": true, "private_key": true, "privatekey": true, "privateKey": true,
-	"priv": true, "private": true, "seed": true, "secret": true,
+// BootstrapKeys input is validated against an explicit allowlist of public
+// DTO fields per supported form. Anything else (private material in any
+// spelling, unknown fields, wrong JSON types) is rejected before any state
+// is written: endorsed invocation arguments are recorded on-chain, so no
+// unrecognized payload may pass through.
+var arrayKeyFields = map[string]bool{
+	"key_id": true, "keyId": true, "keyID": true,
+	"org_id": true, "orgId": true, "orgID": true,
+	"qx": true, "Qx": true, "qy": true, "Qy": true,
+	"role": true, "label": true,
 }
 
-func rejectPrivateFields(v interface{}) error {
-	switch t := v.(type) {
-	case map[string]interface{}:
-		for k, val := range t {
-			if privateKeyFields[k] {
-				return fmt.Errorf("BootstrapKeys accepts public keys only: private field %q present", k)
-			}
-			if err := rejectPrivateFields(val); err != nil {
-				return err
-			}
-		}
-	case []interface{}:
-		for _, e := range t {
-			if err := rejectPrivateFields(e); err != nil {
-				return err
-			}
+var fixtureKeyFields = map[string]bool{
+	"label": true, "qx": true, "qy": true, "key_id": true,
+}
+
+var fixtureTopFields = map[string]bool{
+	"schema_version": true, "org_id": true, "orgId": true, "org_name": true,
+	"owner_address": true, "admin_key": true, "operator_keys": true,
+	"probe_key": true, "key_register_actions": true,
+}
+
+var keyRegisterActionFields = map[string]bool{
+	"schema_version": true, "action_id": true, "action_type": true,
+	"org_id": true, "subject_label": true, "qx": true, "qy": true,
+	"target_key_id": true, "signer_key_id": true, "details_hash": true,
+	"challenge": true, "authenticator_data": true, "client_data_json": true,
+	"challenge_index": true, "type_index": true, "sig_r": true, "sig_s": true,
+}
+
+func checkAllowedFields(m map[string]interface{}, allowed map[string]bool, where string) error {
+	for k := range m {
+		if !allowed[k] {
+			return fmt.Errorf("BootstrapKeys: field %q not allowed in %s (public DTO allowlist)", k, where)
 		}
 	}
 	return nil
 }
 
-func fieldString(m map[string]interface{}, names ...string) string {
+// strictFieldString returns the first present alias; a present non-string
+// value is an error rather than being silently treated as missing.
+func strictFieldString(m map[string]interface{}, names ...string) (string, error) {
 	for _, n := range names {
-		if v, ok := m[n]; ok {
-			if s, ok := v.(string); ok {
-				return s
+		if v, ok := m[n]; ok && v != nil {
+			sv, isStr := v.(string)
+			if !isStr {
+				return "", fmt.Errorf("BootstrapKeys: field %q must be a string", n)
 			}
+			return sv, nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
-func parseBootstrapKey(m map[string]interface{}, defaultOrgID string) (storedKey, error) {
-	qxHex := fieldString(m, "qx", "Qx")
-	qyHex := fieldString(m, "qy", "Qy")
+func fieldString(m map[string]interface{}, names ...string) string {
+	sv, _ := strictFieldString(m, names...)
+	return sv
+}
+
+func validBootstrapLabel(label string) bool {
+	if label == "org_admin" || label == "admin" || label == "Admin" || label == "probe_op" {
+		return true
+	}
+	if strings.HasPrefix(label, "op-") {
+		rest := label[3:]
+		if rest == "" {
+			return false
+		}
+		for _, c := range rest {
+			if c < '0' || c > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func parseBootstrapKey(m map[string]interface{}, defaultOrgID string, fixtureMode bool) (storedKey, error) {
+	if fixtureMode {
+		if err := checkAllowedFields(m, fixtureKeyFields, "fixture key object"); err != nil {
+			return storedKey{}, err
+		}
+	} else {
+		if err := checkAllowedFields(m, arrayKeyFields, "key object"); err != nil {
+			return storedKey{}, err
+		}
+	}
+	qxHex, err := strictFieldString(m, "qx", "Qx")
+	if err != nil {
+		return storedKey{}, err
+	}
+	qyHex, err := strictFieldString(m, "qy", "Qy")
+	if err != nil {
+		return storedKey{}, err
+	}
 	if qxHex == "" || qyHex == "" {
 		return storedKey{}, fmt.Errorf("key entry missing qx/qy")
 	}
@@ -183,8 +241,12 @@ func parseBootstrapKey(m map[string]interface{}, defaultOrgID string) (storedKey
 		return storedKey{}, fmt.Errorf("public key not on P-256 curve: qx=%s qy=%s", qxNorm, qyNorm)
 	}
 	keyID := hex32(keyIDOf(qx, qy))
-	if given := fieldString(m, "key_id", "keyId", "keyID"); given != "" {
-		gNorm, _, err := normalizeHex32(given)
+	givenKeyID, err := strictFieldString(m, "key_id", "keyId", "keyID")
+	if err != nil {
+		return storedKey{}, err
+	}
+	if givenKeyID != "" {
+		gNorm, _, err := normalizeHex32(givenKeyID)
 		if err != nil {
 			return storedKey{}, fmt.Errorf("invalid key_id: %w", err)
 		}
@@ -192,15 +254,34 @@ func parseBootstrapKey(m map[string]interface{}, defaultOrgID string) (storedKey
 			return storedKey{}, fmt.Errorf("key_id mismatch: given %s computed %s", gNorm, keyID)
 		}
 	}
-	orgID := fieldString(m, "org_id", "orgId", "orgID")
+	orgID, err := strictFieldString(m, "org_id", "orgId", "orgID")
+	if err != nil {
+		return storedKey{}, err
+	}
 	if orgID == "" {
 		orgID = defaultOrgID
 	}
 	if orgID == "" {
 		return storedKey{}, fmt.Errorf("key entry missing org_id")
 	}
-	label := fieldString(m, "label", "name")
-	role := fieldString(m, "role")
+	label, err := strictFieldString(m, "label")
+	if err != nil {
+		return storedKey{}, err
+	}
+	role, err := strictFieldString(m, "role")
+	if err != nil {
+		return storedKey{}, err
+	}
+	if role != "" {
+		switch role {
+		case "org_admin", "admin", "Admin", "operator", "probe_op":
+		default:
+			return storedKey{}, fmt.Errorf("BootstrapKeys: role %q not allowed", role)
+		}
+	}
+	if label != "" && !validBootstrapLabel(label) {
+		return storedKey{}, fmt.Errorf("BootstrapKeys: label %q not allowed", label)
+	}
 	if label == "" {
 		label = role
 	}
@@ -240,18 +321,20 @@ func normalizeRole(role, label string) string {
 	}
 }
 
-// parseBootstrapKeys accepts: array of key objects, {"keys":[...]}, or a
-// bench/seminar bootstrap.json fixture ({org_id, admin_key, operator_keys,
-// probe_key}). Only public material (key_id/org_id/qx/qy/role/label).
+// parseBootstrapKeys accepts: array of key objects, {"keys":[...]} (with
+// optional org_id default), or a bench/seminar bootstrap.json fixture
+// ({org_id, admin_key, operator_keys, probe_key}). Every level is
+// allowlist-validated; only public material may be present.
 func parseBootstrapKeys(data []byte) ([]storedKey, error) {
 	var generic interface{}
 	if err := json.Unmarshal(data, &generic); err != nil {
 		return nil, fmt.Errorf("BootstrapKeys: invalid JSON: %w", err)
 	}
-	if err := rejectPrivateFields(generic); err != nil {
-		return nil, err
+	type rawKey struct {
+		m       map[string]interface{}
+		fixture bool
 	}
-	var rawKeys []map[string]interface{}
+	var rawKeys []rawKey
 	var defaultOrg string
 	switch top := generic.(type) {
 	case []interface{}:
@@ -260,31 +343,79 @@ func parseBootstrapKeys(data []byte) ([]storedKey, error) {
 			if !ok {
 				return nil, fmt.Errorf("BootstrapKeys: key entry must be an object")
 			}
-			rawKeys = append(rawKeys, m)
+			rawKeys = append(rawKeys, rawKey{m, false})
 		}
 	case map[string]interface{}:
-		defaultOrg = fieldString(top, "org_id", "orgId")
-		if arr, ok := top["keys"].([]interface{}); ok {
+		if arrRaw, hasKeys := top["keys"]; hasKeys {
+			if err := checkAllowedFields(top, map[string]bool{"keys": true, "org_id": true, "orgId": true}, "keys wrapper object"); err != nil {
+				return nil, err
+			}
+			orgStr, err := strictFieldString(top, "org_id", "orgId")
+			if err != nil {
+				return nil, err
+			}
+			defaultOrg = orgStr
+			arr, ok := arrRaw.([]interface{})
+			if !ok {
+				return nil, fmt.Errorf("BootstrapKeys: keys must be an array")
+			}
 			for _, e := range arr {
 				m, ok := e.(map[string]interface{})
 				if !ok {
 					return nil, fmt.Errorf("BootstrapKeys: key entry must be an object")
 				}
-				rawKeys = append(rawKeys, m)
+				rawKeys = append(rawKeys, rawKey{m, false})
 			}
 		} else {
-			if v, ok := top["admin_key"].(map[string]interface{}); ok {
-				rawKeys = append(rawKeys, v)
+			if err := checkAllowedFields(top, fixtureTopFields, "bootstrap fixture object"); err != nil {
+				return nil, err
 			}
-			if arr, ok := top["operator_keys"].([]interface{}); ok {
+			orgStr, err := strictFieldString(top, "org_id", "orgId")
+			if err != nil {
+				return nil, err
+			}
+			defaultOrg = orgStr
+			if v, ok := top["admin_key"]; ok && v != nil {
+				m, isMap := v.(map[string]interface{})
+				if !isMap {
+					return nil, fmt.Errorf("BootstrapKeys: admin_key must be an object")
+				}
+				rawKeys = append(rawKeys, rawKey{m, true})
+			}
+			if v, ok := top["operator_keys"]; ok && v != nil {
+				arr, isArr := v.([]interface{})
+				if !isArr {
+					return nil, fmt.Errorf("BootstrapKeys: operator_keys must be an array")
+				}
 				for _, e := range arr {
-					if m, ok := e.(map[string]interface{}); ok {
-						rawKeys = append(rawKeys, m)
+					m, isMap := e.(map[string]interface{})
+					if !isMap {
+						return nil, fmt.Errorf("BootstrapKeys: operator_keys entry must be an object")
 					}
+					rawKeys = append(rawKeys, rawKey{m, true})
 				}
 			}
-			if v, ok := top["probe_key"].(map[string]interface{}); ok {
-				rawKeys = append(rawKeys, v)
+			if v, ok := top["probe_key"]; ok && v != nil {
+				m, isMap := v.(map[string]interface{})
+				if !isMap {
+					return nil, fmt.Errorf("BootstrapKeys: probe_key must be an object")
+				}
+				rawKeys = append(rawKeys, rawKey{m, true})
+			}
+			if v, ok := top["key_register_actions"]; ok && v != nil {
+				arr, isArr := v.([]interface{})
+				if !isArr {
+					return nil, fmt.Errorf("BootstrapKeys: key_register_actions must be an array")
+				}
+				for _, e := range arr {
+					m, isMap := e.(map[string]interface{})
+					if !isMap {
+						return nil, fmt.Errorf("BootstrapKeys: key_register_actions entry must be an object")
+					}
+					if err := checkAllowedFields(m, keyRegisterActionFields, "key_register_actions entry"); err != nil {
+						return nil, err
+					}
+				}
 			}
 			if len(rawKeys) == 0 {
 				return nil, fmt.Errorf("BootstrapKeys: no keys found (want array, {keys:[...]}, or bootstrap fixture)")
@@ -298,8 +429,8 @@ func parseBootstrapKeys(data []byte) ([]storedKey, error) {
 	}
 	keys := make([]storedKey, 0, len(rawKeys))
 	seen := map[string]bool{}
-	for _, m := range rawKeys {
-		k, err := parseBootstrapKey(m, defaultOrg)
+	for _, rk := range rawKeys {
+		k, err := parseBootstrapKey(rk.m, defaultOrg, rk.fixture)
 		if err != nil {
 			return nil, err
 		}
@@ -396,32 +527,46 @@ func rawString(m map[string]json.RawMessage, names ...string) string {
 }
 
 func actionTypeCode(v json.RawMessage) (int, error) {
-	var n int
-	if err := json.Unmarshal(v, &n); err == nil {
-		return n, nil
-	}
-	var s string
-	if err := json.Unmarshal(v, &s); err != nil {
+	trimmed := strings.TrimSpace(string(v))
+	if trimmed == "" || trimmed == "null" {
 		return 0, fmt.Errorf("invalid action_type")
 	}
-	switch s {
-	case "None":
-		return 0, nil
-	case "Receive":
-		return 1, nil
-	case "PutAway":
-		return 2, nil
-	case "Pick":
-		return 3, nil
-	case "Ship":
-		return 4, nil
-	case "KeyRegister":
-		return 5, nil
-	case "KeyRevoke":
-		return 6, nil
-	default:
-		return 0, fmt.Errorf("unknown action_type %q", s)
+	if trimmed[0] == '"' {
+		var str string
+		if err := json.Unmarshal(v, &str); err != nil {
+			return 0, fmt.Errorf("invalid action_type")
+		}
+		switch str {
+		case "None":
+			return 0, nil
+		case "Receive":
+			return 1, nil
+		case "PutAway":
+			return 2, nil
+		case "Pick":
+			return 3, nil
+		case "Ship":
+			return 4, nil
+		case "KeyRegister":
+			return 5, nil
+		case "KeyRevoke":
+			return 6, nil
+		default:
+			return 0, fmt.Errorf("unknown action_type %q", str)
+		}
 	}
+	var num json.Number
+	if err := json.Unmarshal(v, &num); err != nil {
+		return 0, fmt.Errorf("invalid action_type")
+	}
+	n, err := strconv.ParseInt(num.String(), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid action_type %q (must be an integer enum 0..6)", num.String())
+	}
+	if n < 0 || n > 6 {
+		return 0, fmt.Errorf("action_type %d out of enum range 0..6", n)
+	}
+	return int(n), nil
 }
 
 func parseAction(data []byte) (parsedAction, error) {
@@ -480,10 +625,24 @@ func parseAction(data []byte) (parsedAction, error) {
 	out.AuthData = authData
 	out.ClientDataJSON = rawString(m, "client_data_json", "clientDataJSON")
 	if raw, ok := rawField(m, "challenge_index", "challengeIndex"); ok {
-		_ = json.Unmarshal(raw, &out.ChallengeIndex)
+		if strings.TrimSpace(string(raw)) == "null" {
+			return out, fmt.Errorf("SubmitAction: invalid challenge_index")
+		}
+		var idx int
+		if err := json.Unmarshal(raw, &idx); err != nil {
+			return out, fmt.Errorf("SubmitAction: invalid challenge_index: %w", err)
+		}
+		out.ChallengeIndex = idx
 	}
 	if raw, ok := rawField(m, "type_index", "typeIndex"); ok {
-		_ = json.Unmarshal(raw, &out.TypeIndex)
+		if strings.TrimSpace(string(raw)) == "null" {
+			return out, fmt.Errorf("SubmitAction: invalid type_index")
+		}
+		var idx int
+		if err := json.Unmarshal(raw, &idx); err != nil {
+			return out, fmt.Errorf("SubmitAction: invalid type_index: %w", err)
+		}
+		out.TypeIndex = idx
 	}
 	r, err := parseHex32(rawString(m, "sig_r", "r"))
 	if err != nil {
@@ -499,44 +658,59 @@ func parseAction(data []byte) (parsedAction, error) {
 
 // authenticate mirrors ConsortiumRegistry.verifySigner + challenge recompute:
 // unknown key (1), revoked (2), wrong org (8), any WebAuthn/challenge failure (3).
+// Ledger read failures and corrupt stored records are returned as errors
+// (4th result), never disguised as business rejects.
 func authenticate(stub interface {
 	GetState(string) ([]byte, error)
-}, a parsedAction) (storedKey, int, string) {
+}, a parsedAction) (storedKey, int, string, error) {
 	keyNorm, _, err := normalizeHex32(a.KeyID)
 	if err != nil {
-		return storedKey{}, reasonUnknownKey, "malformed key_id"
+		return storedKey{}, reasonUnknownKey, "malformed key_id", nil
 	}
 	raw, err := stub.GetState("key:" + keyNorm)
-	if err != nil || len(raw) == 0 {
-		return storedKey{}, reasonUnknownKey, "unknown key"
+	if err != nil {
+		return storedKey{}, 0, "", fmt.Errorf("read key record: %w", err)
+	}
+	if len(raw) == 0 {
+		return storedKey{}, reasonUnknownKey, "unknown key", nil
 	}
 	var key storedKey
 	if err := json.Unmarshal(raw, &key); err != nil {
-		return storedKey{}, reasonUnknownKey, "corrupt key record"
+		return storedKey{}, 0, "", fmt.Errorf("corrupt key record: %w", err)
 	}
 	if !key.Active {
-		return key, reasonKeyRevoked, "key revoked"
+		return key, reasonKeyRevoked, "key revoked", nil
 	}
 	if a.OrgID != "" && !strings.EqualFold(a.OrgID, key.OrgID) {
-		return key, reasonWrongOrganization, fmt.Sprintf("action org_id %s != key org_id %s", a.OrgID, key.OrgID)
+		return key, reasonWrongOrganization, fmt.Sprintf("action org_id %s != key org_id %s", a.OrgID, key.OrgID), nil
 	}
 	actionUUID, _ := parseUUID(a.ActionID)
 	challenge := challengeFor(actionUUID, uint8(a.ActionType), itemsHashOf(a.ItemIDs), a.DetailsHash)
 	if a.ChallengeGiven != "" {
 		given, _, err := normalizeHex32(a.ChallengeGiven)
 		if err != nil || given != hex32(challenge) {
-			return key, reasonBadSignature, "challenge mismatch"
+			return key, reasonBadSignature, "challenge mismatch", nil
 		}
 	}
 	qx, err1 := parseHex32(key.Qx)
 	qy, err2 := parseHex32(key.Qy)
 	if err1 != nil || err2 != nil {
-		return key, reasonBadSignature, "corrupt key coordinates"
+		return key, 0, "", fmt.Errorf("corrupt key coordinates")
 	}
 	if err := verifyWebAuthn(a.AuthData, a.ClientDataJSON, a.ChallengeIndex, a.TypeIndex, a.R, a.S, challenge, qx, qy); err != nil {
-		return key, reasonBadSignature, err.Error()
+		return key, reasonBadSignature, err.Error(), nil
 	}
-	return key, reasonNone, ""
+	return key, reasonNone, "", nil
+}
+
+// actionStateKey normalizes the signed UUID bytes16 to one ledger key:
+// dashed and compact spellings of the same UUID are the same action.
+func actionStateKey(actionID string) (string, error) {
+	uuidBytes, err := parseUUID(actionID)
+	if err != nil {
+		return "", err
+	}
+	return "action:" + hex.EncodeToString(uuidBytes[:]), nil
 }
 
 func transitionFor(actionType int) (from, to string, known bool) {
@@ -563,19 +737,31 @@ func (s *SeminarContract) SubmitAction(ctx contractapi.TransactionContextInterfa
 		return "", err
 	}
 	stub := ctx.GetStub()
-	actionKey := "action:" + strings.ToLower(a.ActionID)
-
-	// Idempotency first, mirroring SignedMappingWMS: actionState != None
-	// returns silently without re-applying.
-	if prev, err := stub.GetState(actionKey); err == nil && len(prev) > 0 {
-		var r actionResult
-		if err := json.Unmarshal(prev, &r); err == nil {
-			r.Idempotent = true
-			return resultJSON(r)
-		}
+	actionKey, err := actionStateKey(a.ActionID)
+	if err != nil {
+		return "", fmt.Errorf("SubmitAction: %w", err)
 	}
 
-	_, reason, detail := authenticate(stub, a)
+	// Idempotency first, mirroring SignedMappingWMS: actionState != None
+	// returns silently without re-applying. Read failures and corrupt
+	// stored results propagate as errors, never fall through to re-apply.
+	prev, err := stub.GetState(actionKey)
+	if err != nil {
+		return "", fmt.Errorf("SubmitAction: read action record: %w", err)
+	}
+	if len(prev) > 0 {
+		var r actionResult
+		if err := json.Unmarshal(prev, &r); err != nil {
+			return "", fmt.Errorf("SubmitAction: corrupt action record: %w", err)
+		}
+		r.Idempotent = true
+		return resultJSON(r)
+	}
+
+	_, reason, detail, authErr := authenticate(stub, a)
+	if authErr != nil {
+		return "", authErr
+	}
 	if reason != reasonNone {
 		// Signature-stage rejects are not terminal (Solidity returns before
 		// setting actionState), so a corrected retry may still apply.
@@ -618,8 +804,14 @@ func (s *SeminarContract) SubmitAction(ctx contractapi.TransactionContextInterfa
 		cur := statusNone
 		if len(raw) > 0 {
 			var rec storedItem
-			if err := json.Unmarshal(raw, &rec); err == nil {
+			if err := json.Unmarshal(raw, &rec); err != nil {
+				return "", fmt.Errorf("corrupt item record %s: %w", a.ItemIDsHex[i], err)
+			}
+			switch rec.Status {
+			case statusNone, statusReceived, statusPutAway, statusPicked, statusShipped:
 				cur = rec.Status
+			default:
+				return "", fmt.Errorf("corrupt item record %s: unknown status %q", a.ItemIDsHex[i], rec.Status)
 			}
 		}
 		if cur != from {
@@ -666,6 +858,10 @@ func (s *SeminarContract) GetItem(ctx contractapi.TransactionContextInterface, i
 		b, _ := json.Marshal(storedItem{ItemID: norm, Status: statusNone})
 		return string(b), nil
 	}
+	var rec storedItem
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return "", fmt.Errorf("corrupt item record: %w", err)
+	}
 	return string(raw), nil
 }
 
@@ -686,8 +882,14 @@ func (s *SeminarContract) GetKey(ctx contractapi.TransactionContextInterface, ke
 }
 
 // GetAction returns the terminal result recorded for action:<actionId>.
+// The UUID is normalized from its bytes, so dashed and compact spellings
+// address the same record.
 func (s *SeminarContract) GetAction(ctx contractapi.TransactionContextInterface, actionID string) (string, error) {
-	raw, err := ctx.GetStub().GetState("action:" + strings.ToLower(actionID))
+	key, err := actionStateKey(actionID)
+	if err != nil {
+		return "", err
+	}
+	raw, err := ctx.GetStub().GetState(key)
 	if err != nil {
 		return "", err
 	}

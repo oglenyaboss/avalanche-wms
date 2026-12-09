@@ -11,7 +11,7 @@ ARG TARGETARCH
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl tar gzip python3 \
+ && apt-get install -y --no-install-recommends ca-certificates curl tar gzip python3 iproute2 iputils-ping \
  && rm -rf /var/lib/apt/lists/*
 
 # Go toolchain: `peer lifecycle chaincode package --lang golang` shells out
@@ -41,6 +41,7 @@ RUN cryptogen version \
  && configtxlator --help >/dev/null \
  && osnadmin --help >/dev/null \
  && peer version \
- && go version
+ && go version \
+ && tc -V >/dev/null && ping -V >/dev/null 2>&1 || true
 
 LABEL seminar.bench="true"

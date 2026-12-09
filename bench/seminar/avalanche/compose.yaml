@@ -1,0 +1,204 @@
+# Isolated 4-validator + observer Avalanche Subnet-EVM bench (issue #119).
+# All containers/volumes carry seminar.bench=true and seminar.project=${SEMINAR_PROJECT}.
+# HTTP APIs are published on dynamic loopback ports only (127.0.0.1::9650).
+# netem sidecars live behind the optional `netem` profile and are never
+# started in kill1 mode.
+
+x-labels: &bench-labels
+  seminar.bench: "true"
+  seminar.project: "${SEMINAR_PROJECT:-seminar119}"
+
+x-node-image: &node-image seminar119/subnet-node:v1.14.0-0.8.0
+
+services:
+  val1:
+    build:
+      context: ../../../deploy/subnet/subnet-node
+    image: *node-image
+    container_name: "${SEMINAR_PROJECT:-seminar119}-val1"
+    labels: *bench-labels
+    volumes:
+      - "${RUNTIME_DIR:?set RUNTIME_DIR}/val1:/node-runtime:ro"
+      - "${RUNTIME_DIR:?set RUNTIME_DIR}/network-genesis.json:/genesis/network-genesis.json:ro"
+      - "${RUNTIME_DIR:?set RUNTIME_DIR}/chains:/etc/avalanchego/chains:ro"
+      - val1_data:/data
+    ports:
+      - "127.0.0.1::9650"
+    command: ["./avalanchego", "--config-file=/node-runtime/node-config.json"]
+    networks:
+      bench:
+        ipv4_address: "${SEMINAR_BENCH_IP_PREFIX:-172.28.119}.11"
+        aliases:
+          - "${SEMINAR_PROJECT:-seminar119}-val1-netem"
+
+  val2:
+    build:
+      context: ../../../deploy/subnet/subnet-node
+    image: *node-image
+    container_name: "${SEMINAR_PROJECT:-seminar119}-val2"
+    labels: *bench-labels
+    volumes:
+      - "${RUNTIME_DIR:?set RUNTIME_DIR}/val2:/node-runtime:ro"
+      - "${RUNTIME_DIR:?set RUNTIME_DIR}/network-genesis.json:/genesis/network-genesis.json:ro"
+      - "${RUNTIME_DIR:?set RUNTIME_DIR}/chains:/etc/avalanchego/chains:ro"
+      - val2_data:/data
+    ports:
+      - "127.0.0.1::9650"
+    command: ["./avalanchego", "--config-file=/node-runtime/node-config.json"]
+    networks:
+      bench:
+        ipv4_address: "${SEMINAR_BENCH_IP_PREFIX:-172.28.119}.12"
+        aliases:
+          - "${SEMINAR_PROJECT:-seminar119}-val2-netem"
+
+  val3:
+    build:
+      context: ../../../deploy/subnet/subnet-node
+    image: *node-image
+    container_name: "${SEMINAR_PROJECT:-seminar119}-val3"
+    labels: *bench-labels
+    volumes:
+      - "${RUNTIME_DIR:?set RUNTIME_DIR}/val3:/node-runtime:ro"
+      - "${RUNTIME_DIR:?set RUNTIME_DIR}/network-genesis.json:/genesis/network-genesis.json:ro"
+      - "${RUNTIME_DIR:?set RUNTIME_DIR}/chains:/etc/avalanchego/chains:ro"
+      - val3_data:/data
+    ports:
+      - "127.0.0.1::9650"
+    command: ["./avalanchego", "--config-file=/node-runtime/node-config.json"]
+    networks:
+      bench:
+        ipv4_address: "${SEMINAR_BENCH_IP_PREFIX:-172.28.119}.13"
+        aliases:
+          - "${SEMINAR_PROJECT:-seminar119}-val3-netem"
+
+  val4:
+    build:
+      context: ../../../deploy/subnet/subnet-node
+    image: *node-image
+    container_name: "${SEMINAR_PROJECT:-seminar119}-val4"
+    labels: *bench-labels
+    volumes:
+      - "${RUNTIME_DIR:?set RUNTIME_DIR}/val4:/node-runtime:ro"
+      - "${RUNTIME_DIR:?set RUNTIME_DIR}/network-genesis.json:/genesis/network-genesis.json:ro"
+      - "${RUNTIME_DIR:?set RUNTIME_DIR}/chains:/etc/avalanchego/chains:ro"
+      - val4_data:/data
+    ports:
+      - "127.0.0.1::9650"
+    command: ["./avalanchego", "--config-file=/node-runtime/node-config.json"]
+    networks:
+      bench:
+        ipv4_address: "${SEMINAR_BENCH_IP_PREFIX:-172.28.119}.14"
+        aliases:
+          - "${SEMINAR_PROJECT:-seminar119}-val4-netem"
+
+  obs1:
+    build:
+      context: ../../../deploy/subnet/subnet-node
+    image: *node-image
+    container_name: "${SEMINAR_PROJECT:-seminar119}-obs1"
+    labels: *bench-labels
+    volumes:
+      - "${RUNTIME_DIR:?set RUNTIME_DIR}/obs1:/node-runtime:ro"
+      - "${RUNTIME_DIR:?set RUNTIME_DIR}/network-genesis.json:/genesis/network-genesis.json:ro"
+      - "${RUNTIME_DIR:?set RUNTIME_DIR}/chains:/etc/avalanchego/chains:ro"
+      - obs1_data:/data
+    ports:
+      - "127.0.0.1::9650"
+    command: ["./avalanchego", "--config-file=/node-runtime/node-config.json"]
+    networks:
+      bench:
+        ipv4_address: "${SEMINAR_BENCH_IP_PREFIX:-172.28.119}.15"
+
+  subnet-create:
+    build:
+      context: ./init
+      dockerfile: Dockerfile
+    image: seminar119/subnetcreate:v1
+    container_name: "${SEMINAR_PROJECT:-seminar119}-subnet-create"
+    restart: "no"
+    labels: *bench-labels
+    environment:
+      RUNTIME_DIR: /runtime
+      AVAGO_URI: "http://val1:9650"
+    volumes:
+      - "${RUNTIME_DIR:?set RUNTIME_DIR}:/runtime"
+    networks: [bench]
+
+  contract-deploy:
+    build:
+      context: ./contract-deploy
+    image: seminar119/foundry-contract-deploy:stable-0.8.28-solc
+    container_name: "${SEMINAR_PROJECT:-seminar119}-contract-deploy"
+    restart: "no"
+    labels: *bench-labels
+    volumes:
+      - ../../../ledger-adapter/contracts:/contracts:ro
+      - ./deploy-contracts.sh:/deploy-contracts.sh:ro
+      - shared_state:/shared
+    entrypoint: ["bash", "/deploy-contracts.sh"]
+    networks: [bench]
+
+  val1-netem:
+    build:
+      context: ./netem
+    image: seminar119/netem-sidecar:alpine3.21
+    profiles: [netem]
+    container_name: "${SEMINAR_PROJECT:-seminar119}-val1-netem"
+    restart: "no"
+    labels: *bench-labels
+    network_mode: "service:val1"
+    cap_add: [NET_ADMIN]
+
+  val2-netem:
+    build:
+      context: ./netem
+    image: seminar119/netem-sidecar:alpine3.21
+    profiles: [netem]
+    container_name: "${SEMINAR_PROJECT:-seminar119}-val2-netem"
+    restart: "no"
+    labels: *bench-labels
+    network_mode: "service:val2"
+    cap_add: [NET_ADMIN]
+
+  val3-netem:
+    build:
+      context: ./netem
+    image: seminar119/netem-sidecar:alpine3.21
+    profiles: [netem]
+    container_name: "${SEMINAR_PROJECT:-seminar119}-val3-netem"
+    restart: "no"
+    labels: *bench-labels
+    network_mode: "service:val3"
+    cap_add: [NET_ADMIN]
+
+  val4-netem:
+    build:
+      context: ./netem
+    image: seminar119/netem-sidecar:alpine3.21
+    profiles: [netem]
+    container_name: "${SEMINAR_PROJECT:-seminar119}-val4-netem"
+    restart: "no"
+    labels: *bench-labels
+    network_mode: "service:val4"
+    cap_add: [NET_ADMIN]
+
+volumes:
+  val1_data:
+    labels: *bench-labels
+  val2_data:
+    labels: *bench-labels
+  val3_data:
+    labels: *bench-labels
+  val4_data:
+    labels: *bench-labels
+  obs1_data:
+    labels: *bench-labels
+  shared_state:
+    labels: *bench-labels
+
+networks:
+  bench:
+    labels: *bench-labels
+    ipam:
+      config:
+        - subnet: "${SEMINAR_BENCH_IP_PREFIX:-172.28.119}.0/24"
