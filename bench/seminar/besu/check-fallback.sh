@@ -23,15 +23,25 @@ CONTAINER="${PROJECT}-val1"
 
 abs_path() { python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$1"; }
 fail() { echo "check-fallback: FAIL: $*" >&2; cleanup_container; exit 1; }
-cleanup_container() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
+# Only ever remove the exact container ID created by THIS invocation. A name
+# collision with a foreign container is refused, never removed by name.
+CREATED_CONTAINER_ID=""
+cleanup_container() {
+    [ -n "$CREATED_CONTAINER_ID" ] || return 0
+    docker rm -f "$CREATED_CONTAINER_ID" >/dev/null 2>&1 || true
+}
 
 ancestor_is_lease() {
-    local pid="$$" depth=0 cmd
+    # Explicit contract only: an ancestor whose argv is exactly a
+    # docker-lease.sh `run` invocation (the lease shell retains that cmdline
+    # while holding flock), never an incidental mention in other arguments.
+    local pid="$$" depth=0 t0 t1 t2 rest
     while [ "$depth" -lt 8 ]; do
         pid="$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)"
         [ -n "$pid" ] && [ "$pid" != "0" ] && [ "$pid" != "1" ] || return 1
-        cmd="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)"
-        case "$cmd" in *docker-lease.sh*) return 0 ;; esac
+        read -r t0 t1 t2 rest < <(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) || true
+        if [ "$(basename -- "${t0:-}")" = "docker-lease.sh" ] && [ "${t1:-}" = "run" ]; then return 0; fi
+        if [ "$(basename -- "${t1:-}")" = "docker-lease.sh" ] && [ "${t2:-}" = "run" ]; then return 0; fi
         depth=$((depth + 1))
     done
     return 1
@@ -54,11 +64,33 @@ maybe_reexec_under_lease "$TRACE_DIR" "$OUT_JSON"
 for tool in jq curl python3 docker; do command -v "$tool" >/dev/null 2>&1 || fail "$tool is required"; done
 [ -f "$TRACE_DIR/bootstrap.json" ] || fail "bootstrap.json not found in $TRACE_DIR"
 [ -f "$TRACE_DIR/probes.json" ] || fail "probes.json not found in $TRACE_DIR"
+
+# Canonical raw P256 vectors (see preflight.sh): both exactly 160 bytes,
+# data == hash||r||s||qx||qy, invalid is the canonical s[31]^=0x01 mutation.
+python3 - "$TRACE_DIR/probes.json" <<'PYEOF' || fail "raw P256 vectors are not canonical 160-byte valid/mutated pair"
+import json, sys
+p = json.load(open(sys.argv[1]))
+def vec(v):
+    parts = [v.get(k, "") for k in ("hash", "r", "s", "qx", "qy")]
+    raw = v.get("data", "")
+    assert raw.startswith("0x") and len(raw) == 322, "raw data must be exactly 160 bytes"
+    b = bytes.fromhex(raw[2:])
+    assert len(b) == 160
+    for part in parts:
+        assert part.startswith("0x") and len(part) == 66, "vector component must be 32 bytes"
+    assert raw.lower() == "0x" + "".join(x[2:] for x in parts).lower(), "data != hash||r||s||qx||qy"
+    return b
+valid = vec(p["raw_p256_valid"]); invalid = vec(p["raw_p256_invalid"])
+diff = [i for i in range(160) if valid[i] != invalid[i]]
+assert diff == [95] and (valid[95] ^ invalid[95]) == 0x01, "invalid vector is not the canonical mutation"
+PYEOF
 OWNER_LC="$(jq -r '.owner_address' "$TRACE_DIR/bootstrap.json" | tr '[:upper:]' '[:lower:]')"
 [ -n "$OWNER_LC" ] || fail "bootstrap.json has no owner_address"
 
 trap cleanup_container EXIT INT TERM
-cleanup_container
+if docker container inspect "$CONTAINER" >/dev/null 2>&1; then
+    fail "container name $CONTAINER already exists (foreign): refusing to touch it"
+fi
 
 RUNTIME_DIR="$(abs_path "$SEMINAR_DIR/.runtime/$PROJECT/fallback")"
 mkdir -p "$RUNTIME_DIR/keys"; chmod 700 "$RUNTIME_DIR" "$RUNTIME_DIR/keys" 2>/dev/null || true
@@ -136,7 +168,7 @@ genesis = {
 json.dump(genesis, open(sys.argv[1], "w"), indent=2)
 PY
 
-docker run -d --name "$CONTAINER" \
+CREATED_CONTAINER_ID="$(docker run -d --name "$CONTAINER" \
     --label seminar.bench=true --label "seminar.project=$PROJECT" \
     -p 127.0.0.1::8545 \
     -v "$RUNTIME_DIR/genesis.json:/genesis/genesis.json:ro" \
@@ -151,7 +183,8 @@ docker run -d --name "$CONTAINER" \
     --rpc-http-enabled --rpc-http-host=0.0.0.0 --rpc-http-port=8545 \
     --rpc-http-api=ETH,NET,WEB3,QBFT,ADMIN,MINER \
     --host-allowlist='*' \
-    >/dev/null || fail "fallback container start failed"
+)" || fail "fallback container start failed"
+[ -n "$CREATED_CONTAINER_ID" ] || fail "fallback container id not captured"
 
 RPC_PORT="$(docker port "$CONTAINER" 8545 2>/dev/null | head -n 1 | sed 's/.*://')"
 [ -n "$RPC_PORT" ] || fail "fallback container has no published RPC port"
@@ -201,12 +234,14 @@ cp -a "$REPO_ROOT/ledger-adapter/contracts/." "$WORK_DIR/"
 forge_create() {
     local contract="$1"; shift
     local out_json addr
-    out_json="$(docker run --rm --network host \
+    # Key via stdin pipe only (see preflight.sh): never in any argv.
+    out_json="$(printf '%s\n' "$OWNER_KEY" | docker run --rm -i --network host \
         -v "$WORK_DIR:/contracts" -w /contracts \
         -e FOUNDRY_OUT=/contracts/forge-out -e FOUNDRY_CACHE_PATH=/contracts/forge-cache \
-        --entrypoint forge "$FOUNDRY_IMAGE" create "$contract" \
+        --entrypoint sh "$FOUNDRY_IMAGE" \
+        -c 'read -r PK; exec forge create --private-key "$PK" "$@"' sh "$contract" \
         --rpc-url "http://127.0.0.1:$RPC_PORT" \
-        --private-key "$OWNER_KEY" --gas-price 0 --legacy --broadcast --json "$@" \
+        --gas-price 0 --legacy --broadcast --json "$@" \
         2>"$RUNTIME_DIR/forge.log")" || { cat "$RUNTIME_DIR/forge.log" >&2; fail "forge create $contract failed"; }
     addr="$(printf '%s' "$out_json" | python3 -c '
 import json,sys

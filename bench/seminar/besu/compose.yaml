@@ -23,7 +23,7 @@ services:
     hostname: val1
     networks:
       bench:
-        ipv4_address: 172.28.120.11
+        ipv4_address: ${SEMINAR_BESU_IP_PREFIX:-172.28.120}.11
     labels: *besu-labels
     volumes:
       - val1-data:/data
@@ -50,7 +50,7 @@ services:
     hostname: val2
     networks:
       bench:
-        ipv4_address: 172.28.120.12
+        ipv4_address: ${SEMINAR_BESU_IP_PREFIX:-172.28.120}.12
     labels: *besu-labels
     volumes:
       - val2-data:/data
@@ -77,7 +77,7 @@ services:
     hostname: val3
     networks:
       bench:
-        ipv4_address: 172.28.120.13
+        ipv4_address: ${SEMINAR_BESU_IP_PREFIX:-172.28.120}.13
     labels: *besu-labels
     volumes:
       - val3-data:/data
@@ -104,7 +104,7 @@ services:
     hostname: val4
     networks:
       bench:
-        ipv4_address: 172.28.120.14
+        ipv4_address: ${SEMINAR_BESU_IP_PREFIX:-172.28.120}.14
     labels: *besu-labels
     volumes:
       - val4-data:/data
@@ -187,4 +187,4 @@ networks:
     labels: *besu-labels
     ipam:
       config:
-        - subnet: 172.28.120.0/24
+        - subnet: ${SEMINAR_BESU_IP_PREFIX:-172.28.120}.0/24

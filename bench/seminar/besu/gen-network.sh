@@ -22,14 +22,16 @@ abs_path() {
 }
 
 ancestor_is_lease() {
-    local pid="$$" depth=0 cmd
+    # Explicit contract only: an ancestor whose argv is exactly a
+    # docker-lease.sh `run` invocation (the lease shell retains that cmdline
+    # while holding flock), never an incidental mention in other arguments.
+    local pid="$$" depth=0 t0 t1 t2 rest
     while [ "$depth" -lt 8 ]; do
         pid="$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)"
         [ -n "$pid" ] && [ "$pid" != "0" ] && [ "$pid" != "1" ] || return 1
-        cmd="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)"
-        case "$cmd" in
-            *docker-lease.sh*) return 0 ;;
-        esac
+        read -r t0 t1 t2 rest < <(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) || true
+        if [ "$(basename -- "${t0:-}")" = "docker-lease.sh" ] && [ "${t1:-}" = "run" ]; then return 0; fi
+        if [ "$(basename -- "${t1:-}")" = "docker-lease.sh" ] && [ "${t2:-}" = "run" ]; then return 0; fi
         depth=$((depth + 1))
     done
     return 1
@@ -97,6 +99,69 @@ PY
     printf '%s\n' "$pub" >>"$PUBKEYS_FILE"
 done
 
+# --- bench subnet: pick an available /24 (never assume 172.28.120.0/24 is
+# free on a shared host; reuse only our own labelled network's subnet) -------
+IP_PREFIX="$(python3 - "$PROJECT" <<'PYEOF'
+import ipaddress, json, os, secrets, subprocess, sys
+project = sys.argv[1]
+own_name = project + "-net"
+def run_json(args):
+    return json.loads(subprocess.run(args, capture_output=True, text=True, timeout=20).stdout)
+existing = []
+try:
+    ids = subprocess.run(["docker", "network", "ls", "-q"], capture_output=True, text=True, timeout=15).stdout.split()
+except Exception:
+    ids = []
+for nid in ids:
+    try:
+        insp = run_json(["docker", "network", "inspect", nid])
+        insp = insp[0] if isinstance(insp, list) and insp else {}
+    except Exception:
+        continue
+    labels = insp.get("Labels") or {}
+    for cfg in (insp.get("IPAM", {}).get("Config") or []):
+        sub = cfg.get("Subnet")
+        if sub:
+            try:
+                existing.append((insp.get("Name", ""), labels, ipaddress.ip_network(sub)))
+            except Exception:
+                pass
+def is_free(net):
+    for name, labels, e in existing:
+        if net.overlaps(e):
+            if name == own_name and labels.get("seminar.project") == project:
+                continue
+            return False
+    return True
+override = os.environ.get("SEMINAR_BESU_IP_PREFIX", "").strip()
+prefix = None
+if override:
+    try:
+        net = ipaddress.ip_network(override + ".0/24")
+    except Exception:
+        sys.exit("SEMINAR_BESU_IP_PREFIX malformed: " + override)
+    if not is_free(net):
+        sys.exit("SEMINAR_BESU_IP_PREFIX overlaps an existing network: " + override)
+    prefix = override
+else:
+    for name, labels, e in existing:
+        if name == own_name and labels.get("seminar.project") == project:
+            prefix = ".".join(str(e.network_address).split(".")[:3])
+            break
+    if prefix is None:
+        for _ in range(64):
+            cand = "172.%d.%d" % (secrets.randbelow(16) + 16, secrets.randbelow(256))
+            if is_free(ipaddress.ip_network(cand + ".0/24")):
+                prefix = cand
+                break
+if not prefix:
+    sys.exit("no free /24 subnet found")
+print(prefix)
+PYEOF
+)" || { echo "gen-network: subnet selection failed" >&2; exit 1; }
+printf '%s\n' "$IP_PREFIX" >"$RUNTIME_DIR/subnet.txt"
+echo "gen-network: bench subnet prefix=$IP_PREFIX (validators .11-.14)"
+
 # --- validator addresses: keccak256(pubkey)[12:] (pure-python keccak) -------
 ADDRESSES_FILE="$RUNTIME_DIR/validators.txt"
 python3 - "$PUBKEYS_FILE" "$ADDRESSES_FILE" <<'PY'
@@ -156,10 +221,10 @@ EXTRA_DATA="$(docker run --rm -v "$RUNTIME_DIR:/work:ro" --entrypoint besu "$BES
 [ -n "$EXTRA_DATA" ] || { echo "gen-network: besu rlp encode failed" >&2; exit 1; }
 
 # --- static-nodes.json ---------------------------------------------------------
-python3 - "$PUBKEYS_FILE" "$RUNTIME_DIR/static-nodes.json" <<'PY'
+python3 - "$PUBKEYS_FILE" "$RUNTIME_DIR/static-nodes.json" "$IP_PREFIX" <<'PY'
 import json, sys
 pubs=[l.strip() for l in open(sys.argv[1]) if l.strip()]
-nodes=["enode://%s@172.28.120.%d:30303" % (p, 11+i) for i, p in enumerate(pubs)]  # IPs fixed in compose.yaml bench network
+nodes=["enode://%s@%s.%d:30303" % (p, sys.argv[3], 11+i) for i, p in enumerate(pubs)]  # IPs from selected bench subnet (compose.yaml)
 with open(sys.argv[2],"w") as f:
     json.dump(nodes,f,indent=2); f.write("\n")
 PY
@@ -210,11 +275,12 @@ with open(sys.argv[1], "w") as f:
     json.dump(genesis, f, indent=2); f.write("\n")
 PY
 
-python3 - "$RUNTIME_DIR/meta.json" "$PROJECT" "$CHAIN_ID" "$OWNER_LC" "$ADDRESSES_FILE" "$RUNTIME_DIR" <<'PY'
+python3 - "$RUNTIME_DIR/meta.json" "$PROJECT" "$CHAIN_ID" "$OWNER_LC" "$ADDRESSES_FILE" "$RUNTIME_DIR" "$IP_PREFIX" <<'PY'
 import json, sys
 addrs=[l.strip() for l in open(sys.argv[5]) if l.strip()]
 meta={"project":sys.argv[2],"chain_id":int(sys.argv[3]),"owner_address":sys.argv[4],
-      "validators":addrs,"runtime_dir":sys.argv[6],"besu_image":"hyperledger/besu:26.11.3"}
+      "validators":addrs,"runtime_dir":sys.argv[6],"besu_image":"hyperledger/besu:26.11.3",
+      "besu_ip_prefix":sys.argv[7]}
 with open(sys.argv[1],"w") as f:
     json.dump(meta,f,indent=2); f.write("\n")
 PY

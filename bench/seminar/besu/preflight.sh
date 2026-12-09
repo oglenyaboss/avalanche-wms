@@ -27,12 +27,16 @@ abs_path() { python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$1
 fail() { echo "preflight: FAIL: $*" >&2; exit 1; }
 
 ancestor_is_lease() {
-    local pid="$$" depth=0 cmd
+    # Explicit contract only: an ancestor whose argv is exactly a
+    # docker-lease.sh `run` invocation (the lease shell retains that cmdline
+    # while holding flock), never an incidental mention in other arguments.
+    local pid="$$" depth=0 t0 t1 t2 rest
     while [ "$depth" -lt 8 ]; do
         pid="$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)"
         [ -n "$pid" ] && [ "$pid" != "0" ] && [ "$pid" != "1" ] || return 1
-        cmd="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)"
-        case "$cmd" in *docker-lease.sh*) return 0 ;; esac
+        read -r t0 t1 t2 rest < <(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) || true
+        if [ "$(basename -- "${t0:-}")" = "docker-lease.sh" ] && [ "${t1:-}" = "run" ]; then return 0; fi
+        if [ "$(basename -- "${t1:-}")" = "docker-lease.sh" ] && [ "${t2:-}" = "run" ]; then return 0; fi
         depth=$((depth + 1))
     done
     return 1
@@ -56,6 +60,28 @@ mkdir -p "$OUT_DIR"
 for tool in jq curl python3 docker; do command -v "$tool" >/dev/null 2>&1 || fail "$tool is required"; done
 [ -f "$TRACE_DIR/bootstrap.json" ] || fail "bootstrap.json not found in $TRACE_DIR"
 [ -f "$TRACE_DIR/probes.json" ] || fail "probes.json not found in $TRACE_DIR"
+
+# Canonical raw P256 vectors: both exactly 160 bytes, data == hash||r||s||qx||qy,
+# and the invalid one is the canonical single-byte mutation (s[31] ^= 0x01,
+# byte 95 of the concatenation). A truncated/malformed negative vector must
+# never satisfy the proof via wrong-length precompile behaviour.
+python3 - "$TRACE_DIR/probes.json" <<'PYEOF' || fail "raw P256 vectors are not canonical 160-byte valid/mutated pair"
+import json, sys
+p = json.load(open(sys.argv[1]))
+def vec(v):
+    parts = [v.get(k, "") for k in ("hash", "r", "s", "qx", "qy")]
+    raw = v.get("data", "")
+    assert raw.startswith("0x") and len(raw) == 322, "raw data must be exactly 160 bytes"
+    b = bytes.fromhex(raw[2:])
+    assert len(b) == 160
+    for part in parts:
+        assert part.startswith("0x") and len(part) == 66, "vector component must be 32 bytes"
+    assert raw.lower() == "0x" + "".join(x[2:] for x in parts).lower(), "data != hash||r||s||qx||qy"
+    return b
+valid = vec(p["raw_p256_valid"]); invalid = vec(p["raw_p256_invalid"])
+diff = [i for i in range(160) if valid[i] != invalid[i]]
+assert diff == [95] and (valid[95] ^ invalid[95]) == 0x01, "invalid vector is not the canonical mutation"
+PYEOF
 
 rpc_call() { # rpc_call <url> <method> <params-json> -> .result or empty (rc=1)
     local url="$1" method="$2" params="$3" resp
@@ -132,13 +158,17 @@ mkdir -p "$WORK_DIR/forge-out" "$WORK_DIR/forge-cache"
 forge_create() { # forge_create <Contract> [constructor-args...] -> deployed address
     local contract="$1"; shift
     local out_json addr
-    out_json="$(docker run --rm --network host \
+    # Signing key travels only over the stdin pipe: never in host argv, the
+    # daemon-recorded container Cmd, or any log. The in-container shell reads
+    # it and execs forge with it inside the throwaway container only.
+    out_json="$(printf '%s\n' "$OWNER_KEY" | docker run --rm -i --network host \
         -v "$WORK_DIR:/contracts" \
         -w /contracts \
         -e FOUNDRY_OUT=/contracts/forge-out \
         -e FOUNDRY_CACHE_PATH=/contracts/forge-cache \
-        --entrypoint forge "$FOUNDRY_IMAGE" create "$contract" \
-        --rpc-url "$CONTAINER_RPC" --private-key "$OWNER_KEY" \
+        --entrypoint sh "$FOUNDRY_IMAGE" \
+        -c 'read -r PK; exec forge create --private-key "$PK" "$@"' sh "$contract" \
+        --rpc-url "$CONTAINER_RPC" \
         --gas-price 0 --legacy --broadcast --json "$@" 2>/tmp/preflight-forge.log)" \
         || { cat /tmp/preflight-forge.log >&2; fail "forge create $contract failed"; }
     addr="$(printf '%s' "$out_json" | python3 -c '
