@@ -103,7 +103,19 @@ func (c CellRef) Key() string {
 }
 
 func (c CellRef) String() string {
-	return fmt.Sprintf("%s/%s/repeat-%d", c.Profile, c.Mode, c.Repeat)
+	return fmt.Sprintf("%s/%s/rep-%d", c.Profile, c.Mode, c.Repeat)
+}
+
+func isSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, ch := range s {
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 type RunPlan struct {
@@ -136,20 +148,27 @@ func LoadRunPlan(path string) (*RunPlan, error) {
 }
 
 func (p *RunPlan) Validate() error {
-	if p.Preset != "full" && p.Preset != "smoke" {
+	canonicalActions := map[string]int{"full": 720, "smoke": 80}
+	canonicalFault := map[string]float64{"full": 60, "smoke": 6}
+	wantActions, ok := canonicalActions[p.Preset]
+	if !ok {
 		return fmt.Errorf("run-plan: preset %q must be full|smoke", p.Preset)
+	}
+	wantFault := canonicalFault[p.Preset]
+	if p.ExpectedTimedActions != wantActions {
+		return fmt.Errorf("run-plan: preset %s requires expected_timed_actions=%d, got %d", p.Preset, wantActions, p.ExpectedTimedActions)
+	}
+	if p.FaultOffsetSec != wantFault || p.FaultDurationSec != wantFault {
+		return fmt.Errorf("run-plan: preset %s requires fault offset/duration=%v/%v, got %v/%v", p.Preset, wantFault, wantFault, p.FaultOffsetSec, p.FaultDurationSec)
 	}
 	if p.ExpectedRepeats < 1 {
 		return fmt.Errorf("run-plan: expected_repeats must be >= 1")
 	}
-	if p.ExpectedTimedActions < 1 {
-		return fmt.Errorf("run-plan: expected_timed_actions must be >= 1")
+	if !isSHA256Hex(p.TraceSha256) {
+		return fmt.Errorf("run-plan: trace_sha256 must be 64 lowercase hex chars")
 	}
-	if p.TraceSha256 == "" {
-		return fmt.Errorf("run-plan: trace_sha256 is required")
-	}
-	if p.WarmupSha256 == "" {
-		return fmt.Errorf("run-plan: warmup_sha256 is required")
+	if !isSHA256Hex(p.WarmupSha256) {
+		return fmt.Errorf("run-plan: warmup_sha256 must be 64 lowercase hex chars")
 	}
 	switch p.FabricInitialStatus {
 	case FabricStatusReady, FabricStatusUnavailable, FabricStatusSkippedByRequest:
@@ -157,8 +176,6 @@ func (p *RunPlan) Validate() error {
 		return fmt.Errorf("run-plan: fabric_initial_status %q must be ready|unavailable|skipped_by_request", p.FabricInitialStatus)
 	}
 	seen := map[string]bool{}
-	pairCounts := map[string]int{}
-	hasFabric := false
 	for i := range p.Cells {
 		p.Cells[i].Profile = NormalizeProfile(p.Cells[i].Profile)
 		p.Cells[i].Mode = strings.TrimSpace(p.Cells[i].Mode)
@@ -170,33 +187,43 @@ func (p *RunPlan) Validate() error {
 			return fmt.Errorf("run-plan: duplicate cell %s", key)
 		}
 		seen[key] = true
-		pairCounts[p.Cells[i].Profile+"|"+p.Cells[i].Mode]++
-		if IsFabricProfile(p.Cells[i].Profile) {
-			hasFabric = true
-		}
 	}
 	if len(p.Cells) == 0 {
 		return fmt.Errorf("run-plan: cells must not be empty")
 	}
-	for pair, n := range pairCounts {
-		if n != p.ExpectedRepeats {
-			return fmt.Errorf("run-plan: pair %s has %d cells, expected_repeats=%d", pair, n, p.ExpectedRepeats)
-		}
+	// Canonical coverage is required independently of the supplied list:
+	// exactly the preset profiles x modes x repeats 1..expected_repeats.
+	// Fabric profiles are frozen only when fabric_initial_status == ready;
+	// plan cells for fabric under unavailable/skipped are rejected, never
+	// silently filtered.
+	profiles := []string{"avalanche-snow32", "avalanche-snow43", "besu-qbft"}
+	if p.FabricInitialStatus == FabricStatusReady {
+		profiles = append(profiles, "fabric-raft", "fabric-smartbft")
 	}
-	if p.FabricInitialStatus == FabricStatusReady && !hasFabric {
-		return fmt.Errorf("run-plan: fabric_initial_status=ready but no fabric cells frozen")
-	}
-	if p.FabricInitialStatus != FabricStatusReady {
-		filtered := make([]CellRef, 0, len(p.Cells))
-		for _, c := range p.Cells {
-			if !IsFabricProfile(c.Profile) {
-				filtered = append(filtered, c)
+	var expected []CellRef
+	for _, profile := range profiles {
+		for _, mode := range presetModes {
+			for repeat := 1; repeat <= p.ExpectedRepeats; repeat++ {
+				expected = append(expected, CellRef{Profile: profile, Mode: mode, Repeat: repeat})
 			}
 		}
-		p.Cells = filtered
-		if len(p.Cells) == 0 {
-			return fmt.Errorf("run-plan: no non-fabric cells")
+	}
+	for _, want := range expected {
+		if !seen[want.Key()] {
+			return fmt.Errorf("run-plan: missing canonical cell %s (preset=%s repeats=%d fabric_initial_status=%s)", want.String(), p.Preset, p.ExpectedRepeats, p.FabricInitialStatus)
 		}
+	}
+	if len(p.Cells) != len(expected) {
+		wanted := map[string]bool{}
+		for _, want := range expected {
+			wanted[want.Key()] = true
+		}
+		for _, c := range p.Cells {
+			if !wanted[c.Key()] {
+				return fmt.Errorf("run-plan: unexpected cell %s outside canonical coverage", c.String())
+			}
+		}
+		return fmt.Errorf("run-plan: %d cells, canonical coverage requires %d", len(p.Cells), len(expected))
 	}
 	return nil
 }
@@ -301,23 +328,36 @@ type PairAggregate struct {
 }
 
 type AggregateSummary struct {
-	SchemaVersion        string          `json:"schema_version"`
-	Preset               string          `json:"preset"`
-	ExpectedRepeats      int             `json:"expected_repeats"`
-	ExpectedTimedActions int             `json:"expected_timed_actions"`
-	FaultOffsetSec       float64         `json:"fault_offset_sec"`
-	FaultDurationSec     float64         `json:"fault_duration_sec"`
-	TraceSha256          string          `json:"trace_sha256"`
-	WarmupSha256         string          `json:"warmup_sha256"`
-	FabricInitialStatus  string          `json:"fabric_initial_status"`
-	FabricInitialReason  string          `json:"fabric_initial_reason"`
-	FabricStatus         string          `json:"fabric_status"`
-	FabricReason         string          `json:"fabric_reason"`
-	MatrixComplete       bool            `json:"matrix_complete"`
-	MissingCells         []CellRef       `json:"missing_cells"`
-	InvalidCells         []InvalidCell   `json:"invalid_cells"`
-	PlanMismatchCells    []CellRef       `json:"plan_mismatch_cells"`
-	Pairs                []PairAggregate `json:"pairs"`
+	SchemaVersion        string                  `json:"schema_version"`
+	Preset               string                  `json:"preset"`
+	ExpectedRepeats      int                     `json:"expected_repeats"`
+	ExpectedTimedActions int                     `json:"expected_timed_actions"`
+	FaultOffsetSec       float64                 `json:"fault_offset_sec"`
+	FaultDurationSec     float64                 `json:"fault_duration_sec"`
+	TraceSha256          string                  `json:"trace_sha256"`
+	WarmupSha256         string                  `json:"warmup_sha256"`
+	FabricInitialStatus  string                  `json:"fabric_initial_status"`
+	FabricInitialReason  string                  `json:"fabric_initial_reason"`
+	FabricStatus         string                  `json:"fabric_status"`
+	FabricReason         string                  `json:"fabric_reason"`
+	MatrixComplete       bool                    `json:"matrix_complete"`
+	MissingCells         []CellRef               `json:"missing_cells"`
+	InvalidCells         []InvalidCell           `json:"invalid_cells"`
+	PlanMismatchCells    []CellRef               `json:"plan_mismatch_cells"`
+	Pairs                []PairAggregate         `json:"pairs"`
+	Profiles             map[string]ProfileModes `json:"profiles"`
+}
+
+// ProfileModeRef references one entry of Pairs by index; metrics stay only
+// in pairs[] (contract for #125), profiles references it for #124 lookup.
+type ProfileModeRef struct {
+	PairIndex    int   `json:"pair_index"`
+	Complete     bool  `json:"complete"`
+	ValidRepeats []int `json:"valid_repeats"`
+}
+
+type ProfileModes struct {
+	Modes map[string]ProfileModeRef `json:"modes"`
 }
 
 type RawDigestEntry struct {
@@ -451,14 +491,22 @@ func discoverCells(runsDir string, plan *RunPlan) (map[string]*discoveredCell, [
 		if _, ok := planSet[cell.ref.Key()]; !ok {
 			cell.reasons = addReason(cell.reasons, "cell_not_in_plan")
 		}
-		if existing, dup := byKey[cell.ref.Key()]; dup {
-			_ = existing
-			cell.reasons = addReason(cell.reasons, "duplicate_cell")
-		} else {
+		if _, dup := byKey[cell.ref.Key()]; !dup {
 			byKey[cell.ref.Key()] = cell
 		}
-		evaluateCell(cell, plan)
 		ordered = append(ordered, cell)
+	}
+	// Duplicate evidence for one logical cell invalidates every copy before
+	// pair/matrix computation; the first directory must not supply a median.
+	counts := map[string]int{}
+	for _, cell := range ordered {
+		counts[cell.ref.Key()]++
+	}
+	for _, cell := range ordered {
+		if counts[cell.ref.Key()] > 1 {
+			cell.reasons = addReason(cell.reasons, "duplicate_cell")
+		}
+		evaluateCell(cell, plan)
 	}
 	return byKey, ordered, nil
 }
@@ -492,6 +540,10 @@ func readSummaryFile(path string) (common.RunSummary, error) {
 	return s, nil
 }
 
+func percentilesComplete(p *common.Percentiles) bool {
+	return p != nil && p.P50 != nil && p.P95 != nil && p.P99 != nil
+}
+
 func evaluateCell(cell *discoveredCell, plan *RunPlan) {
 	m := cell.manifest
 	s := cell.summary
@@ -517,15 +569,39 @@ func evaluateCell(cell *discoveredCell, plan *RunPlan) {
 				cell.reasons = addReason(cell.reasons, "stage_reason:"+m.StageReason)
 			}
 		}
-		if m.Mode == "kill1" && m.Fault != nil && m.TraceStartTsMs != nil && m.Fault.ActualStopTsMs != nil && m.Fault.ActualStartTsMs != nil {
-			tol, dmin, dmax := TolerancesFor(plan.FaultOffsetSec, plan.FaultDurationSec)
-			actualOffset := float64(*m.Fault.ActualStopTsMs-*m.TraceStartTsMs) / 1000
-			if plan.FaultOffsetSec > 0 && math.Abs(actualOffset-plan.FaultOffsetSec) > tol {
-				cell.reasons = addReason(cell.reasons, "fault_offset_mismatch")
-			}
-			actualDuration := float64(*m.Fault.ActualStartTsMs-*m.Fault.ActualStopTsMs) / 1000
-			if plan.FaultDurationSec > 0 && (actualDuration < dmin || actualDuration > dmax) {
-				cell.reasons = addReason(cell.reasons, "fault_duration_mismatch")
+		if m.Mode == "kill1" {
+			// A claimed kill1 measurement must carry the fault evidence needed
+			// to verify offset and duration; absence invalidates the cell.
+			if m.Fault == nil {
+				cell.reasons = addReason(cell.reasons, "fault_record_missing")
+			} else {
+				f := m.Fault
+				if m.TraceStartTsMs == nil {
+					cell.reasons = addReason(cell.reasons, "missing_trace_start_ts_ms")
+				}
+				if f.ActualStopTsMs == nil {
+					cell.reasons = addReason(cell.reasons, "fault_stop_missing")
+				}
+				if f.ActualStartTsMs == nil {
+					cell.reasons = addReason(cell.reasons, "fault_start_missing")
+				}
+				if f.ObservedLossTsMs == nil {
+					cell.reasons = addReason(cell.reasons, "fault_observed_loss_missing")
+				}
+				if f.ResyncTsMs == nil {
+					cell.reasons = addReason(cell.reasons, "fault_resync_missing")
+				}
+				if m.TraceStartTsMs != nil && f.ActualStopTsMs != nil && f.ActualStartTsMs != nil {
+					tol, dmin, dmax := TolerancesFor(plan.FaultOffsetSec, plan.FaultDurationSec)
+					actualOffset := float64(*f.ActualStopTsMs-*m.TraceStartTsMs) / 1000
+					if plan.FaultOffsetSec > 0 && math.Abs(actualOffset-plan.FaultOffsetSec) > tol {
+						cell.reasons = addReason(cell.reasons, "fault_offset_mismatch")
+					}
+					actualDuration := float64(*f.ActualStartTsMs-*f.ActualStopTsMs) / 1000
+					if plan.FaultDurationSec > 0 && (actualDuration < dmin || actualDuration > dmax) {
+						cell.reasons = addReason(cell.reasons, "fault_duration_mismatch")
+					}
+				}
 			}
 		}
 	}
@@ -533,14 +609,39 @@ func evaluateCell(cell *discoveredCell, plan *RunPlan) {
 		if s.ExpectedActions != plan.ExpectedTimedActions {
 			cell.reasons = addReason(cell.reasons, "expected_timed_actions_mismatch")
 		}
-		if !s.Valid {
+		if s.Valid {
+			// Compact invariants of the producer validity rule: a summary
+			// claiming valid must carry no invalid reasons, must have applied
+			// every expected action, and must carry latency percentiles.
+			if len(s.InvalidReasons) > 0 {
+				cell.reasons = addReason(cell.reasons, "summary_valid_with_invalid_reasons")
+				for _, r := range s.InvalidReasons {
+					cell.reasons = addReason(cell.reasons, r)
+				}
+			}
+			if s.Applied != s.ExpectedActions {
+				cell.reasons = addReason(cell.reasons, "applied_count_mismatch")
+			}
+			if !percentilesComplete(s.LatencySubmitToObserveMs) || !percentilesComplete(s.LatencyScheduleToObserveMs) {
+				cell.reasons = addReason(cell.reasons, "missing_latency_percentiles")
+			}
+		} else {
 			for _, r := range s.InvalidReasons {
 				cell.reasons = addReason(cell.reasons, r)
 			}
 			if len(s.InvalidReasons) == 0 {
-				cell.reasons = addReason(cell.reasons, "summary_invalid")
+				cell.reasons = addReason(cell.reasons, "invalid_without_reasons")
 			}
 		}
+	}
+	// Required compact metrics evidence for every discovered cell.
+	metricsPath := filepath.Join(cell.dir, "node-metrics.csv")
+	if !fileExists(metricsPath) {
+		cell.reasons = addReason(cell.reasons, "missing_node_metrics")
+	} else if rows, rerr := readNodeMetrics(metricsPath); rerr != nil {
+		cell.reasons = addReason(cell.reasons, "node_metrics_parse_error")
+	} else if len(rows) == 0 {
+		cell.reasons = addReason(cell.reasons, "missing_node_metrics")
 	}
 	for _, r := range cell.reasons {
 		if planMismatchReasons[r] {
@@ -722,6 +823,20 @@ func buildAggregate(plan *RunPlan, byKey map[string]*discoveredCell, ordered []*
 		summary.Pairs = append(summary.Pairs, pair)
 	}
 
+	summary.Profiles = map[string]ProfileModes{}
+	for idx, pair := range summary.Pairs {
+		pm, ok := summary.Profiles[pair.Profile]
+		if !ok {
+			pm = ProfileModes{Modes: map[string]ProfileModeRef{}}
+		}
+		pm.Modes[pair.Mode] = ProfileModeRef{
+			PairIndex:    idx,
+			Complete:     pair.Complete,
+			ValidRepeats: append([]int(nil), pair.ValidRepeats...),
+		}
+		summary.Profiles[pair.Profile] = pm
+	}
+
 	seenInvalid := map[string]bool{}
 	for _, c := range plan.Cells {
 		cell, present := byKey[c.Key()]
@@ -800,12 +915,18 @@ func buildAggregate(plan *RunPlan, byKey map[string]*discoveredCell, ordered []*
 			break
 		}
 	}
+	// matrix_complete requires every frozen cell to be accounted for (no
+	// silent drops), all EVM cells valid, a terminal fabric status, and -
+	// for a full publication - exactly repeats=3. Smoke/fixture repeats of
+	// 1 remain legitimate complete smoke matrices.
+	allAccounted := len(summary.MissingCells) == 0
+	fullRepeatsGate := !(plan.Preset == "full" && plan.ExpectedRepeats != 3)
 	fabricTerminal := false
 	switch summary.FabricStatus {
 	case FabricStatusReady, FabricStatusUnavailable, FabricStatusSkippedByRequest, FabricStatusMeasurementFailed, FabricStatusPartialInfraFailed:
 		fabricTerminal = true
 	}
-	summary.MatrixComplete = evmComplete && fabricTerminal
+	summary.MatrixComplete = evmComplete && allAccounted && fabricTerminal && fullRepeatsGate
 
 	internal := &aggregateInternal{summary: summary, byKey: byKey, faultByProfile: faultByProfile}
 	internal.snowData = buildSnowChartData(plan, byKey)
@@ -829,7 +950,7 @@ func computeFabricStatus(plan *RunPlan, byKey map[string]*discoveredCell) (strin
 	}
 	var measurement []string
 	var infra []string
-	var missing []string
+	var unverified []string
 	total := 0
 	validCount := 0
 	for _, c := range plan.Cells {
@@ -839,24 +960,25 @@ func computeFabricStatus(plan *RunPlan, byKey map[string]*discoveredCell) (strin
 		total++
 		cell, present := byKey[c.Key()]
 		if !present {
-			missing = append(missing, c.String())
+			unverified = append(unverified, c.String())
 			continue
 		}
 		if cell.effectiveValid {
 			validCount++
 			continue
 		}
-		switch cell.stageStatus {
-		case common.StageFailedMeasurement:
+		// Only recorded stage/valid evidence counts as a failure. Missing
+		// artifacts or an unknown stage are unverified evidence, never a
+		// measured or infra failure.
+		switch {
+		case cell.stageStatus == common.StageFailedMeasurement:
 			measurement = append(measurement, c.String())
-		case common.StageOK:
-			if !cell.effectiveValid {
-				measurement = append(measurement, c.String())
-			}
-		case common.StageFailedPreflight, common.StageFailedTeardown:
+		case cell.stageStatus == common.StageFailedPreflight || cell.stageStatus == common.StageFailedTeardown:
 			infra = append(infra, c.String())
+		case cell.stageStatus == common.StageOK && cell.manifest != nil && cell.summary != nil && !cell.summary.Valid:
+			measurement = append(measurement, c.String())
 		default:
-			infra = append(infra, c.String())
+			unverified = append(unverified, c.String())
 		}
 	}
 	switch {
@@ -864,10 +986,12 @@ func computeFabricStatus(plan *RunPlan, byKey map[string]*discoveredCell) (strin
 		return FabricStatusMeasurementFailed, "fabric measured failure: " + strings.Join(measurement, ", ")
 	case len(infra) > 0:
 		return FabricStatusPartialInfraFailed, "fabric infra failure: " + strings.Join(infra, ", ")
+	case len(unverified) > 0:
+		return FabricStatusIncomplete, "fabric cells unverified or missing: " + strings.Join(unverified, ", ")
 	case total > 0 && validCount == total:
 		return FabricStatusReady, "all fabric cells valid"
 	default:
-		return FabricStatusIncomplete, "fabric cells missing: " + strings.Join(missing, ", ")
+		return FabricStatusIncomplete, "fabric cells unverified or missing: " + strings.Join(unverified, ", ")
 	}
 }
 
@@ -917,9 +1041,10 @@ func buildSnowChartData(plan *RunPlan, byKey map[string]*discoveredCell) snowCha
 			series.Repeat = c.Repeat
 			series.Points = points
 			series.HasData = true
-			if cell.summary != nil {
-				series.PollsPerBlock = cell.summary.PollsPerBlock
-			}
+			// Polls/block for the #86 comparison is recomputed from val1
+			// counter deltas inside the actual outage window; the whole-run
+			// summary ratio must not be claimed for the outage.
+			series.PollsPerBlock = outagePollsPerBlock(rows, cell.manifest.Fault)
 			if cell.manifest.Fault != nil && cell.manifest.Fault.ActualStopTsMs != nil && cell.manifest.Fault.ActualStartTsMs != nil {
 				ws := float64(*cell.manifest.Fault.ActualStopTsMs-*cell.manifest.TraceStartTsMs) / 1000
 				we := float64(*cell.manifest.Fault.ActualStartTsMs-*cell.manifest.TraceStartTsMs) / 1000
@@ -933,7 +1058,7 @@ func buildSnowChartData(plan *RunPlan, byKey map[string]*discoveredCell) snowCha
 	return data
 }
 
-func snowPointsFromRows(rows []common.NodeMetricRow, traceStartMs int64) []snowPoint {
+func selectedNodeRows(rows []common.NodeMetricRow) []common.NodeMetricRow {
 	byNode := map[string][]common.NodeMetricRow{}
 	for _, r := range rows {
 		if r.Height == nil {
@@ -967,6 +1092,47 @@ func snowPointsFromRows(rows []common.NodeMetricRow, traceStartMs int64) []snowP
 	}
 	nodeRows := append([]common.NodeMetricRow(nil), byNode[node]...)
 	sort.SliceStable(nodeRows, func(i, j int) bool { return nodeRows[i].TsMs < nodeRows[j].TsMs })
+	return nodeRows
+}
+
+// outagePollsPerBlock returns delta polls_total / delta height for the
+// selected validator (val1 preferred) between the last samples at or before
+// the actual stop and restart timestamps. It returns nil when that evidence
+// is absent or no block was accepted inside the outage window.
+func outagePollsPerBlock(rows []common.NodeMetricRow, fault *common.FaultRecord) *float64 {
+	if fault == nil || fault.ActualStopTsMs == nil || fault.ActualStartTsMs == nil {
+		return nil
+	}
+	nodeRows := selectedNodeRows(rows)
+	var base, end *common.NodeMetricRow
+	for i := range nodeRows {
+		if nodeRows[i].TsMs <= *fault.ActualStopTsMs {
+			base = &nodeRows[i]
+		}
+		if nodeRows[i].TsMs <= *fault.ActualStartTsMs {
+			end = &nodeRows[i]
+		}
+	}
+	if base == nil || end == nil || end.TsMs <= base.TsMs {
+		return nil
+	}
+	if base.Height == nil || end.Height == nil || base.PollsTotal == nil || end.PollsTotal == nil {
+		return nil
+	}
+	deltaBlocks := *end.Height - *base.Height
+	deltaPolls := *end.PollsTotal - *base.PollsTotal
+	if deltaBlocks <= 0 || deltaPolls < 0 {
+		return nil
+	}
+	v := float64(deltaPolls) / float64(deltaBlocks)
+	return &v
+}
+
+func snowPointsFromRows(rows []common.NodeMetricRow, traceStartMs int64) []snowPoint {
+	nodeRows := selectedNodeRows(rows)
+	if len(nodeRows) == 0 {
+		return nil
+	}
 	var points []snowPoint
 	for _, r := range nodeRows {
 		points = append(points, snowPoint{XSec: float64(r.TsMs-traceStartMs) / 1000, Height: *r.Height})
@@ -1015,6 +1181,7 @@ func archiveIndex(archiveDir string) map[string]string {
 		mode := filepath.Base(filepath.Dir(dir))
 		profile := filepath.Base(filepath.Dir(filepath.Dir(dir)))
 		repeatStr := strings.TrimPrefix(repeatDir, "repeat-")
+		repeatStr = strings.TrimPrefix(repeatStr, "rep-")
 		repeat, err := strconv.Atoi(repeatStr)
 		if err != nil {
 			return nil
@@ -1111,7 +1278,7 @@ func renderSummaryMarkdown(s *AggregateSummary) string {
 	if len(s.InvalidCells) > 0 {
 		b.WriteString("\n## Invalid cells\n\n")
 		for _, c := range s.InvalidCells {
-			fmt.Fprintf(&b, "- %s/%s/repeat-%d stage=%s reasons=%s\n", c.Profile, c.Mode, c.Repeat, c.StageStatus, strings.Join(c.Reasons, ";"))
+			fmt.Fprintf(&b, "- %s/%s/rep-%d stage=%s reasons=%s\n", c.Profile, c.Mode, c.Repeat, c.StageStatus, strings.Join(c.Reasons, ";"))
 		}
 	}
 	return b.String()

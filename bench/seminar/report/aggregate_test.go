@@ -15,10 +15,15 @@ func floatPtrAgg(v float64) *float64 { return &v }
 
 func aggPlanFor(t *testing.T, preset, fabricInitial, fabricReason string, includeFabric bool) *RunPlan {
 	t.Helper()
+	return aggPlanForRepeats(t, preset, fabricInitial, fabricReason, includeFabric, 3)
+}
+
+func aggPlanForRepeats(t *testing.T, preset, fabricInitial, fabricReason string, includeFabric bool, repeats int) *RunPlan {
+	t.Helper()
 	plan := &RunPlan{
 		SchemaVersion:        common.SchemaVersion,
 		Preset:               preset,
-		ExpectedRepeats:      3,
+		ExpectedRepeats:      repeats,
 		ExpectedTimedActions: 720,
 		FaultOffsetSec:       60,
 		FaultDurationSec:     60,
@@ -38,7 +43,7 @@ func aggPlanFor(t *testing.T, preset, fabricInitial, fabricReason string, includ
 	}
 	for _, profile := range profiles {
 		for _, mode := range presetModes {
-			for repeat := 1; repeat <= 3; repeat++ {
+			for repeat := 1; repeat <= repeats; repeat++ {
 				plan.Cells = append(plan.Cells, CellRef{Profile: profile, Mode: mode, Repeat: repeat})
 			}
 		}
@@ -485,5 +490,301 @@ func TestAggregateFaultDurationMismatchInvalid(t *testing.T) {
 	}
 	if !has {
 		t.Fatalf("reasons=%v want fault_duration_mismatch", invalid.Reasons)
+	}
+}
+
+func TestAggregatePlanSubsetRejected(t *testing.T) {
+	plan := aggPlanFor(t, "full", "unavailable", "no fabric", false)
+	runsDir := t.TempDir()
+	writeAggMatrix(t, runsDir, plan, nil, nil)
+	plan.Cells = []CellRef{
+		{Profile: "avalanche-snow32", Mode: "baseline", Repeat: 1},
+		{Profile: "avalanche-snow32", Mode: "baseline", Repeat: 2},
+		{Profile: "avalanche-snow32", Mode: "baseline", Repeat: 3},
+	}
+	sum, _, err := runAggregateFixture(t, plan, runsDir)
+	if err == nil || sum != nil {
+		t.Fatalf("subset plan must be rejected at load: sum=%v err=%v", sum, err)
+	}
+}
+
+func TestAggregateMislabeledFullPlanRejected(t *testing.T) {
+	t.Run("80 actions labelled full", func(t *testing.T) {
+		plan := aggPlanFor(t, "full", "unavailable", "no fabric", false)
+		plan.ExpectedTimedActions = 80
+		plan.FaultOffsetSec = 6
+		plan.FaultDurationSec = 6
+		runsDir := t.TempDir()
+		writeAggMatrix(t, runsDir, plan, nil, nil)
+		sum, _, err := runAggregateFixture(t, plan, runsDir)
+		if err == nil || sum != nil {
+			t.Fatalf("mislabeled full plan must be rejected: sum=%v err=%v", sum, err)
+		}
+	})
+	t.Run("placeholder digests", func(t *testing.T) {
+		plan := aggPlanFor(t, "full", "unavailable", "no fabric", false)
+		plan.TraceSha256 = "unknown"
+		plan.WarmupSha256 = "unknown"
+		runsDir := t.TempDir()
+		writeAggMatrix(t, runsDir, plan, nil, func(ref CellRef, m *common.RunManifest, s *common.RunSummary) {
+			m.TraceSha256 = "unknown"
+			m.WarmupSha256 = "unknown"
+		})
+		sum, _, err := runAggregateFixture(t, plan, runsDir)
+		if err == nil || sum != nil {
+			t.Fatalf("placeholder digests must be rejected: sum=%v err=%v", sum, err)
+		}
+	})
+}
+
+func TestAggregateFullRepeatsOneNotPublishableComplete(t *testing.T) {
+	plan := aggPlanForRepeats(t, "full", "skipped_by_request", "", false, 1)
+	runsDir := t.TempDir()
+	writeAggMatrix(t, runsDir, plan, nil, nil)
+	sum, _, err := runAggregateFixture(t, plan, runsDir)
+	if err == nil {
+		t.Fatal("full publication with repeats=1 must not exit 0")
+	}
+	if sum == nil || sum.MatrixComplete {
+		t.Fatalf("full repeats=1 must not be matrix_complete: %+v", sum)
+	}
+	if sum.FabricStatus != "skipped_by_request" {
+		t.Fatalf("fabric_status=%s", sum.FabricStatus)
+	}
+}
+
+func TestAggregateFabricMissingCellNotComplete(t *testing.T) {
+	plan := aggPlanFor(t, "full", "ready", "", true)
+	runsDir := t.TempDir()
+	missing := CellRef{Profile: "fabric-smartbft", Mode: "kill1", Repeat: 3}
+	writeAggMatrix(t, runsDir, plan, func(ref CellRef) bool { return ref == missing }, nil)
+	sum, _, err := runAggregateFixture(t, plan, runsDir)
+	if err == nil {
+		t.Fatal("want error for missing fabric cell")
+	}
+	if sum.MatrixComplete {
+		t.Fatal("missing fabric cell must block matrix_complete even with a terminal status")
+	}
+	if sum.FabricStatus != "incomplete" {
+		t.Fatalf("fabric_status=%s want incomplete (no recorded failure)", sum.FabricStatus)
+	}
+	found := false
+	for _, c := range sum.MissingCells {
+		if c == missing {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing_cells=%v want %v", sum.MissingCells, missing)
+	}
+}
+
+func TestAggregateFabricPartialWithMissingCellNotComplete(t *testing.T) {
+	plan := aggPlanFor(t, "full", "ready", "", true)
+	runsDir := t.TempDir()
+	missing := CellRef{Profile: "fabric-raft", Mode: "baseline", Repeat: 2}
+	infra := CellRef{Profile: "fabric-smartbft", Mode: "baseline", Repeat: 1}
+	writeAggMatrix(t, runsDir, plan, func(ref CellRef) bool { return ref == missing }, func(ref CellRef, m *common.RunManifest, s *common.RunSummary) {
+		if ref == infra {
+			m.StageStatus = common.StageFailedPreflight
+			s.Valid = false
+			s.InvalidReasons = []string{"stage_status_not_ok"}
+		}
+	})
+	sum, _, err := runAggregateFixture(t, plan, runsDir)
+	if err == nil {
+		t.Fatal("want error")
+	}
+	if sum.FabricStatus != "partial_infra_failed" {
+		t.Fatalf("fabric_status=%s want partial_infra_failed (recorded failure wins)", sum.FabricStatus)
+	}
+	if sum.MatrixComplete {
+		t.Fatal("unfinished fabric matrix must not be matrix_complete")
+	}
+}
+
+func TestAggregateFabricUnverifiedEvidenceNotFailure(t *testing.T) {
+	t.Run("missing summary on ok fabric cell", func(t *testing.T) {
+		plan := aggPlanFor(t, "full", "ready", "", true)
+		runsDir := t.TempDir()
+		writeAggMatrix(t, runsDir, plan, nil, nil)
+		target := filepath.Join(runsDir, "fabric-raft", "baseline", "repeat-1", "run-summary.json")
+		if err := os.Remove(target); err != nil {
+			t.Fatal(err)
+		}
+		sum, _, err := runAggregateFixture(t, plan, runsDir)
+		if err == nil {
+			t.Fatal("want error")
+		}
+		if sum.FabricStatus != "incomplete" {
+			t.Fatalf("fabric_status=%s want incomplete, not measurement_failed", sum.FabricStatus)
+		}
+		if sum.MatrixComplete {
+			t.Fatal("want matrix_complete=false")
+		}
+	})
+	t.Run("missing manifest with valid summary", func(t *testing.T) {
+		plan := aggPlanFor(t, "full", "ready", "", true)
+		runsDir := t.TempDir()
+		writeAggMatrix(t, runsDir, plan, nil, nil)
+		target := filepath.Join(runsDir, "fabric-raft", "baseline", "repeat-1", "manifest.json")
+		if err := os.Remove(target); err != nil {
+			t.Fatal(err)
+		}
+		sum, _, err := runAggregateFixture(t, plan, runsDir)
+		if err == nil {
+			t.Fatal("want error")
+		}
+		if sum.FabricStatus != "incomplete" {
+			t.Fatalf("fabric_status=%s want incomplete, not partial_infra_failed", sum.FabricStatus)
+		}
+	})
+}
+
+func TestAggregateDuplicateCellInvalidatesPair(t *testing.T) {
+	plan := aggPlanFor(t, "full", "unavailable", "no fabric", false)
+	runsDir := t.TempDir()
+	writeAggMatrix(t, runsDir, plan, nil, nil)
+	src := filepath.Join(runsDir, "besu-qbft", "baseline", "repeat-1")
+	dst := filepath.Join(runsDir, "duplicate-copy")
+	data, err := os.ReadFile(filepath.Join(src, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"manifest.json", "run-summary.json", "node-metrics.csv"} {
+		content, err := os.ReadFile(filepath.Join(src, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dst, name), content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = data
+	sum, _, err := runAggregateFixture(t, plan, runsDir)
+	if err == nil {
+		t.Fatal("want error for duplicate evidence")
+	}
+	if sum.MatrixComplete {
+		t.Fatal("duplicate must block matrix_complete")
+	}
+	pair := findPair(t, sum, "besu-qbft", "baseline")
+	if pair.Complete || pair.SubmitToObserveMs.P50.Median != nil {
+		t.Fatalf("duplicate must invalidate pair median: complete=%v median=%v", pair.Complete, pair.SubmitToObserveMs.P50.Median)
+	}
+	if findInvalid(sum, "besu-qbft", "baseline", 1) == nil {
+		t.Fatal("duplicated cell must be in invalid_cells")
+	}
+}
+
+func TestAggregateKill1MissingFaultInvalid(t *testing.T) {
+	plan := aggPlanFor(t, "full", "unavailable", "no fabric", false)
+	runsDir := t.TempDir()
+	target := CellRef{Profile: "avalanche-snow32", Mode: "kill1", Repeat: 1}
+	writeAggMatrix(t, runsDir, plan, nil, func(ref CellRef, m *common.RunManifest, s *common.RunSummary) {
+		if ref == target {
+			m.Fault = nil
+		}
+	})
+	sum, _, err := runAggregateFixture(t, plan, runsDir)
+	if err == nil {
+		t.Fatal("want error")
+	}
+	invalid := findInvalid(sum, target.Profile, target.Mode, target.Repeat)
+	if invalid == nil {
+		t.Fatalf("cell not invalid: %v", sum.InvalidCells)
+	}
+	has := false
+	for _, r := range invalid.Reasons {
+		if r == "fault_record_missing" {
+			has = true
+		}
+	}
+	if !has {
+		t.Fatalf("reasons=%v want fault_record_missing", invalid.Reasons)
+	}
+}
+
+func TestAggregateMissingNodeMetricsInvalid(t *testing.T) {
+	plan := aggPlanFor(t, "full", "unavailable", "no fabric", false)
+	runsDir := t.TempDir()
+	writeAggMatrix(t, runsDir, plan, nil, nil)
+	if err := os.Remove(filepath.Join(runsDir, "besu-qbft", "baseline", "repeat-2", "node-metrics.csv")); err != nil {
+		t.Fatal(err)
+	}
+	sum, _, err := runAggregateFixture(t, plan, runsDir)
+	if err == nil {
+		t.Fatal("want error")
+	}
+	invalid := findInvalid(sum, "besu-qbft", "baseline", 2)
+	if invalid == nil {
+		t.Fatalf("cell without metrics must be invalid: %v", sum.InvalidCells)
+	}
+	has := false
+	for _, r := range invalid.Reasons {
+		if r == "missing_node_metrics" {
+			has = true
+		}
+	}
+	if !has {
+		t.Fatalf("reasons=%v want missing_node_metrics", invalid.Reasons)
+	}
+}
+
+func TestAggregateContradictorySummaryInvalid(t *testing.T) {
+	plan := aggPlanFor(t, "full", "unavailable", "no fabric", false)
+	runsDir := t.TempDir()
+	target := CellRef{Profile: "avalanche-snow43", Mode: "rtt50", Repeat: 3}
+	writeAggMatrix(t, runsDir, plan, nil, func(ref CellRef, m *common.RunManifest, s *common.RunSummary) {
+		if ref == target {
+			s.Applied = 0
+			s.InvalidReasons = []string{"applied_count_mismatch"}
+		}
+	})
+	sum, _, err := runAggregateFixture(t, plan, runsDir)
+	if err == nil {
+		t.Fatal("want error")
+	}
+	invalid := findInvalid(sum, target.Profile, target.Mode, target.Repeat)
+	if invalid == nil || invalid.Valid {
+		t.Fatalf("contradictory summary must be invalid: %+v", invalid)
+	}
+}
+
+func TestAggregateProfilesMapReferencesPairs(t *testing.T) {
+	plan := aggPlanFor(t, "full", "ready", "", true)
+	runsDir := t.TempDir()
+	writeAggMatrix(t, runsDir, plan, nil, nil)
+	sum, outDir, err := runAggregateFixture(t, plan, runsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sum.Pairs) != 20 {
+		t.Fatalf("pairs=%d want 20 (preserved for #125)", len(sum.Pairs))
+	}
+	for _, profile := range []string{"avalanche-snow32", "avalanche-snow43", "besu-qbft", "fabric-raft", "fabric-smartbft"} {
+		pm, ok := sum.Profiles[profile]
+		if !ok {
+			t.Fatalf("profiles[%s] missing", profile)
+		}
+		if len(pm.Modes) != 4 {
+			t.Fatalf("profiles[%s] modes=%d want 4", profile, len(pm.Modes))
+		}
+		for mode, ref := range pm.Modes {
+			pair := sum.Pairs[ref.PairIndex]
+			if pair.Profile != profile || pair.Mode != mode {
+				t.Fatalf("profile ref mismatch: %s/%s -> pair %+v", profile, mode, pair)
+			}
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(outDir, "summary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"profiles"`) || !strings.Contains(string(data), `"pair_index"`) {
+		t.Fatal("summary.json must contain compact profiles map")
 	}
 }

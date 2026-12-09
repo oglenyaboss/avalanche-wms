@@ -119,6 +119,22 @@ besu_run="${SEMINAR_BESU_RUN_SH:-$SCRIPT_DIR/besu/run.sh}"
 fabric_run="${SEMINAR_FABRIC_RUN_SH:-$SCRIPT_DIR/fabric/run.sh}"
 size_limit_bytes=$(( MAX_TRACKED_KB * 1024 ))
 
+# Resolve user paths against the caller's cwd BEFORE any subshell cd, so
+# relative --runs-root/--results-dir keep meaning the same directories for
+# trace generation and the final aggregate call.
+abs_path() {
+    case "$1" in
+        /*) printf '%s' "$1" ;;
+        *) printf '%s/%s' "$PWD" "$1" ;;
+    esac
+}
+runs_root="$(abs_path "$runs_root")"
+results_dir="$(abs_path "$results_dir")"
+archive_root="$(abs_path "$archive_root")"
+avalanche_run="$(abs_path "$avalanche_run")"
+besu_run="$(abs_path "$besu_run")"
+fabric_run="$(abs_path "$fabric_run")"
+
 # --- small helpers -----------------------------------------------------------
 
 json_get() {
@@ -178,6 +194,18 @@ file_size() {
 
 sha256_of() {
     sha256sum "$1" 2>/dev/null | awk '{print $1}'
+}
+
+check_tracked_size() {
+    # check_tracked_size <path> <label>: every tracked artifact must be
+    # strictly below the KiB limit, including run-plan.json/host-info.json.
+    local p="$1" label="$2" sz
+    sz="$(file_size "$p")"
+    if [ "$sz" -ge "$size_limit_bytes" ]; then
+        echo "run-all: $label $p is $sz bytes (>= ${MAX_TRACKED_KB} KiB)" >&2
+        return 1
+    fi
+    return 0
 }
 
 # --- fabric capability gate --------------------------------------------------
@@ -260,8 +288,8 @@ cell_mode()    { printf '%s' "$1" | cut -d'|' -f2; }
 cell_repeat()  { printf '%s' "$1" | cut -d'|' -f3; }
 
 cell_dir_for() {
-    # cell_dir_for <run_dir> <cell>
-    printf '%s/%s/%s/repeat-%s' "$1" "$(cell_profile "$2")" "$(cell_mode "$2")" "$(cell_repeat "$2")"
+    # cell_dir_for <root> <cell>: <root>/<profile>/<mode>/rep-<N>
+    printf '%s/%s/%s/rep-%s' "$1" "$(cell_profile "$2")" "$(cell_mode "$2")" "$(cell_repeat "$2")"
 }
 
 # --- resume decision ---------------------------------------------------------
@@ -273,7 +301,7 @@ expected_trace_sha=""
 
 decide_cell() {
     local run_dir="$1" cell="$2"
-    local dir manifest summary stage valid trace_sha
+    local dir manifest summary stage valid trace_sha digest_mismatch
     dir="$(cell_dir_for "$run_dir" "$cell")"
     manifest="$dir/manifest.json"
     summary="$dir/run-summary.json"
@@ -287,23 +315,32 @@ decide_cell() {
         stage="$(json_get "$manifest" stage_status)"
         trace_sha="$(json_get "$manifest" trace_sha256)"
     fi
-    if [ -n "$expected_trace_sha" ] && [ -n "$trace_sha" ] && [ "$trace_sha" != "$expected_trace_sha" ]; then
-        DECISION="retry"; DECISION_REASON="trace_sha256_mismatch_archive_attempt"
-        return 0
-    fi
     valid=""
     if [ -f "$summary" ]; then
         valid="$(json_get "$summary" valid)"
     fi
-    if [ "$valid" = "true" ]; then
-        DECISION="skip"; DECISION_REASON="valid_true"
+    digest_mismatch=0
+    if [ -n "$expected_trace_sha" ] && [ -n "$trace_sha" ] && [ "$trace_sha" != "$expected_trace_sha" ]; then
+        digest_mismatch=1
+    fi
+    # A previously measured cell (valid, stage ok, or stage
+    # failed_measurement) is NEVER rewritten - including when its manifest
+    # digest disagrees with the frozen plan. That provenance conflict is
+    # reported as DECISION=conflict and stops the run; it never authorizes
+    # remeasurement of the cell.
+    if [ "$valid" = "true" ] || [ "$stage" = "ok" ] || [ "$stage" = "failed_measurement" ]; then
+        if [ "$digest_mismatch" -eq 1 ]; then
+            DECISION="conflict"; DECISION_REASON="measured_cell_trace_sha256_mismatch"
+        elif [ "$valid" = "true" ]; then
+            DECISION="skip"; DECISION_REASON="valid_true"
+        elif [ "$stage" = "ok" ]; then
+            DECISION="skip"; DECISION_REASON="stage_ok_measurement_done"
+        else
+            DECISION="skip"; DECISION_REASON="failed_measurement_never_overwrite"
+        fi
         return 0
     fi
     case "$stage" in
-        ok)
-            DECISION="skip"; DECISION_REASON="stage_ok_measurement_done" ;;
-        failed_measurement)
-            DECISION="skip"; DECISION_REASON="failed_measurement_never_overwrite" ;;
         skipped_by_request)
             DECISION="skip"; DECISION_REASON="stage_skipped_by_request" ;;
         failed_preflight|failed_teardown)
@@ -315,16 +352,17 @@ decide_cell() {
 
 archive_attempt() {
     local dir="$1"
-    local attempts="$dir/attempts" n=1 f
+    local attempts="$dir/attempts" n=1 f rc=0
     [ -d "$dir" ] || return 0
     while [ -e "$attempts/attempt-$n" ]; do n=$((n + 1)); done
-    mkdir -p "$attempts/attempt-$n"
+    mkdir -p "$attempts/attempt-$n" || return 1
     for f in manifest.json run-summary.json node-metrics.csv raw-events.jsonl trace-start.json probe-result.json fault.json; do
         if [ -e "$dir/$f" ]; then
-            mv "$dir/$f" "$attempts/attempt-$n/$f"
+            mv "$dir/$f" "$attempts/attempt-$n/$f" || rc=1
         fi
     done
     echo "archived previous attempt to $attempts/attempt-$n"
+    return $rc
 }
 
 # --- host info / gates -------------------------------------------------------
@@ -400,7 +438,10 @@ run_host_gate_checks() {
     fi
     if command -v docker >/dev/null 2>&1; then
         local stuck
-        stuck="$(docker ps -a -q --filter label=seminar.bench=true 2>/dev/null || true)"
+        if ! stuck="$(docker ps -a -q --filter label=seminar.bench=true 2>/dev/null)"; then
+            echo "run-all: docker inspection failed (docker ps exit nonzero); cannot prove a clean host" >&2
+            return 1
+        fi
         if [ -n "$stuck" ]; then
             echo "run-all: stuck containers with label seminar.bench=true:" >&2
             printf '%s\n' "$stuck" >&2
@@ -435,15 +476,44 @@ print_cell_line() {
     local profile mode repeat
     profile="$(cell_profile "$cell")"; mode="$(cell_mode "$cell")"; repeat="$(cell_repeat "$cell")"
     if [ "$mode" = "kill1" ]; then
-        printf '%s. %s %s repeat-%s --fault-offset-sec %s --fault-duration-sec %s (%s:%s)%s\n' \
+        printf '%s. %s %s rep-%s --fault-offset-sec %s --fault-duration-sec %s (%s:%s)%s\n' \
             "$n" "$profile" "$mode" "$repeat" "$fault_offset" "$fault_duration" "$fault_offset" "$fault_duration" "$extra"
     else
-        printf '%s. %s %s repeat-%s%s\n' "$n" "$profile" "$mode" "$repeat" "$extra"
+        printf '%s. %s %s rep-%s%s\n' "$n" "$profile" "$mode" "$repeat" "$extra"
     fi
 }
 
 if [ "$dry_run" -eq 1 ]; then
-    fabric_gate
+    if [ -n "$resume_id" ]; then
+        # Preview exactly the frozen experiment a real resume would run.
+        _plan="$results_dir/run-plan.json"
+        if [ ! -f "$_plan" ]; then
+            echo "run-all: --dry-run --resume requires existing immutable plan at $_plan" >&2
+            exit 1
+        fi
+        _plan_preset="$(json_get "$_plan" preset)"
+        _plan_repeats="$(json_get "$_plan" expected_repeats)"
+        if [ "$preset_set" -eq 1 ] && [ -n "$_plan_preset" ] && [ "$preset" != "$_plan_preset" ]; then
+            echo "run-all: --preset $preset conflicts with frozen plan preset $_plan_preset" >&2
+            exit 2
+        fi
+        if [ "$repeats_set" -eq 1 ] && [ -n "$_plan_repeats" ] && [ "$repeats" != "$_plan_repeats" ]; then
+            echo "run-all: --repeats $repeats conflicts with frozen plan expected_repeats $_plan_repeats" >&2
+            exit 2
+        fi
+        if [ -n "$_plan_preset" ]; then preset="$_plan_preset"; fi
+        if [ -n "$_plan_repeats" ]; then repeats="$_plan_repeats"; fi
+        case "$preset" in
+            full)  expected_actions=720; fault_offset=60; fault_duration=60 ;;
+            smoke) expected_actions=80;  fault_offset=6;  fault_duration=6 ;;
+        esac
+        fabric_initial_status="$(json_get "$_plan" fabric_initial_status)"
+        fabric_initial_reason="$(json_get "$_plan" fabric_initial_reason)"
+        if [ "$fabric_initial_status" = "ready" ]; then fabric_included=1; else fabric_included=0; fi
+        expected_trace_sha="$(json_get "$_plan" trace_sha256)"
+    else
+        fabric_gate
+    fi
     build_cells "$fabric_included"
     printf 'preset=%s repeats=%s expected_timed_actions=%s fault_offset_sec=%s fault_duration_sec=%s\n' \
         "$preset" "$repeats" "$expected_actions" "$fault_offset" "$fault_duration"
@@ -453,12 +523,8 @@ if [ "$dry_run" -eq 1 ]; then
         n=$((n + 1))
         extra=""
         if [ -n "$resume_id" ]; then
-            # Best-effort annotation; a dry run never changes state.
+            # Annotation only; a dry run never changes state.
             _rd="$runs_root/$resume_id"
-            _plan="$results_dir/run-plan.json"
-            if [ -f "$_plan" ]; then
-                expected_trace_sha="$(json_get "$_plan" trace_sha256)"
-            fi
             decide_cell "$_rd" "$cell"
             extra=" [resume: $DECISION ($DECISION_REASON)]"
         fi
@@ -502,13 +568,30 @@ run_dir="$runs_root/$run_id"
 trace_dir="$run_dir/trace"
 archive_dir="$archive_root/$run_id"
 plan_path="$results_dir/run-plan.json"
-mkdir -p "$run_dir" "$results_dir" "$archive_root"
 
 if [ -n "$resume_id" ]; then
+    # Bind --resume to the frozen run BEFORE creating any directory or
+    # writing results: a mistyped ID must never start a new experiment
+    # under an existing results tree.
     if [ ! -f "$plan_path" ]; then
         echo "run-all: --resume requires existing immutable plan at $plan_path" >&2
         exit 1
     fi
+    if [ ! -f "$results_dir/host-info.json" ]; then
+        echo "run-all: --resume requires $results_dir/host-info.json identifying the frozen run" >&2
+        exit 1
+    fi
+    _host_run_id="$(json_get "$results_dir/host-info.json" run_id)"
+    if [ "$_host_run_id" != "$resume_id" ]; then
+        echo "run-all: --resume $resume_id does not match host-info.json run_id=${_host_run_id:-missing}; refusing to start a new experiment in this results dir" >&2
+        exit 1
+    fi
+    if [ ! -d "$run_dir" ]; then
+        echo "run-all: --resume run dir $run_dir does not exist (wrong --runs-root?); refusing to remeasure a frozen run from scratch" >&2
+        exit 1
+    fi
+    check_tracked_size "$plan_path" "run-plan.json" || exit 1
+    check_tracked_size "$results_dir/host-info.json" "host-info.json" || exit 1
     plan_preset="$(json_get "$plan_path" preset)"
     plan_repeats="$(json_get "$plan_path" expected_repeats)"
     if [ -n "$plan_preset" ]; then
@@ -537,12 +620,19 @@ if [ -n "$resume_id" ]; then
         exit 2
     fi
     expected_trace_sha="$(json_get "$plan_path" trace_sha256)"
+    expected_warmup_sha="$(json_get "$plan_path" warmup_sha256)"
 else
     if [ -e "$plan_path" ]; then
         echo "run-all: $plan_path already exists (immutable plan). Use --resume <run-id> or a different --results-dir." >&2
         exit 1
     fi
     fabric_gate
+fi
+
+mkdir -p "$run_dir" "$results_dir" "$archive_root"
+
+if [ "$preset" = "full" ] && [ "$repeats" != "3" ]; then
+    echo "run-all: warning: preset=full with repeats=$repeats is not a publishable full matrix (exactly repeats=3 required for completion)" >&2
 fi
 
 start_epoch="$(date +%s)"
@@ -583,6 +673,11 @@ if [ -n "$resume_id" ]; then
     fi
     trace_sha256="$_sha"
     warmup_sha256="$(sha256_of "$trace_dir/warmup.jsonl")"
+    # Both frozen inputs are verified before any measurement is launched.
+    if [ -n "${expected_warmup_sha:-}" ] && [ "$warmup_sha256" != "$expected_warmup_sha" ]; then
+        echo "run-all: warmup sha256 $warmup_sha256 != frozen plan $expected_warmup_sha; refusing to launch cells with changed warmup input" >&2
+        exit 1
+    fi
 else
     generate_trace || { echo "run-all: tracegen failed" >&2; exit 1; }
     [ -f "$trace_dir/trace.jsonl" ] || { echo "run-all: tracegen did not produce trace.jsonl in $trace_dir" >&2; exit 1; }
@@ -621,7 +716,9 @@ if [ -z "$resume_id" ]; then
         printf '\n  ]\n'
         printf '}\n'
     } > "$plan_path.tmp"
-    mv "$plan_path.tmp" "$plan_path"
+    mv "$plan_path.tmp" "$plan_path" || { echo "run-all: failed to freeze $plan_path" >&2; exit 1; }
+    check_tracked_size "$plan_path" "run-plan.json" || exit 1
+    check_tracked_size "$results_dir/host-info.json" "host-info.json" || exit 1
     echo "froze immutable plan $plan_path (trace_sha256=$trace_sha256)"
 else
     _plan_count="$(json_cells_count "$plan_path")"
@@ -645,14 +742,24 @@ if [ -n "$missing_scripts" ]; then
 fi
 
 size_violation=0
+io_failure=0
+conflict_hit=0
 cell_failures=0
 cutoff_hit=0
 
+reset_tracked_cell() {
+    # Replace the tracked cell as a unit: stale copies from a previous
+    # attempt must never survive into the published results.
+    local dst
+    dst="$(cell_dir_for "$results_dir/runs" "$1")"
+    rm -rf "$dst"
+}
+
 copy_compact_artifacts() {
     local cell="$1"
-    local src dst f size
+    local src dst f size rc=0
     src="$(cell_dir_for "$run_dir" "$cell")"
-    dst="$results_dir/runs/$(cell_profile "$cell")/$(cell_mode "$cell")/repeat-$(cell_repeat "$cell")"
+    dst="$(cell_dir_for "$results_dir/runs" "$cell")"
     for f in manifest.json run-summary.json node-metrics.csv; do
         if [ -f "$src/$f" ]; then
             size="$(file_size "$src/$f")"
@@ -660,15 +767,18 @@ copy_compact_artifacts() {
                 echo "run-all: $src/$f is $size bytes (>= ${MAX_TRACKED_KB} KiB), not copied to results" >&2
                 size_violation=1
             else
-                mkdir -p "$dst"
-                cp "$src/$f" "$dst/$f"
+                mkdir -p "$dst" || rc=1
+                cp "$src/$f" "$dst/$f" || { echo "run-all: failed to copy $src/$f to $dst/$f" >&2; rc=1; }
             fi
         fi
     done
     if [ -f "$src/raw-events.jsonl" ]; then
-        mkdir -p "$(cell_dir_for "$archive_dir" "$cell")"
-        cp "$src/raw-events.jsonl" "$(cell_dir_for "$archive_dir" "$cell")/raw-events.jsonl"
+        local archive_cell
+        archive_cell="$(cell_dir_for "$archive_dir" "$cell")"
+        mkdir -p "$archive_cell" || rc=1
+        cp "$src/raw-events.jsonl" "$archive_cell/raw-events.jsonl" || { echo "run-all: failed to archive $src/raw-events.jsonl to $archive_cell/raw-events.jsonl" >&2; rc=1; }
     fi
+    return $rc
 }
 
 invoke_platform() {
@@ -708,15 +818,21 @@ for cell in "${CELLS[@]}"; do
     profile="$(cell_profile "$cell")"; mode="$(cell_mode "$cell")"; repeat="$(cell_repeat "$cell")"
     out_dir="$(cell_dir_for "$run_dir" "$cell")"
     decide_cell "$run_dir" "$cell"
-    echo "[$index/$total_cells] $profile $mode repeat-$repeat decision=$DECISION ($DECISION_REASON)"
+    echo "[$index/$total_cells] $profile $mode rep-$repeat decision=$DECISION ($DECISION_REASON)"
     case "$DECISION" in
+        conflict)
+            echo "run-all: provenance conflict at $profile $mode rep-$repeat: $DECISION_REASON; stopping launches (cell is never rewritten)" >&2
+            conflict_hit=1
+            break ;;
         skip)
-            copy_compact_artifacts "$cell"
+            reset_tracked_cell "$cell"
+            copy_compact_artifacts "$cell" || io_failure=1
             continue ;;
         retry)
-            archive_attempt "$out_dir" ;;
+            archive_attempt "$out_dir" || io_failure=1 ;;
     esac
-    mkdir -p "$out_dir"
+    reset_tracked_cell "$cell"
+    mkdir -p "$out_dir" || io_failure=1
     cell_started_epoch="$(date +%s)"
     if invoke_platform "$profile" "$mode" "$out_dir"; then
         rc=0
@@ -725,12 +841,12 @@ for cell in "${CELLS[@]}"; do
     fi
     cell_elapsed=$(( $(date +%s) - cell_started_epoch ))
     if [ "$rc" -ne 0 ]; then
-        echo "[$index/$total_cells] $profile $mode repeat-$repeat platform exit=$rc after ${cell_elapsed}s (recorded; continuing)"
+        echo "[$index/$total_cells] $profile $mode rep-$repeat platform exit=$rc after ${cell_elapsed}s (recorded; continuing)"
         cell_failures=$((cell_failures + 1))
     else
-        echo "[$index/$total_cells] $profile $mode repeat-$repeat done in ${cell_elapsed}s"
+        echo "[$index/$total_cells] $profile $mode rep-$repeat done in ${cell_elapsed}s"
     fi
-    copy_compact_artifacts "$cell"
+    copy_compact_artifacts "$cell" || io_failure=1
 done
 
 if [ "$cutoff_hit" -eq 1 ]; then
@@ -749,6 +865,14 @@ fi
 
 if [ "$size_violation" -ne 0 ]; then
     echo "run-all: tracked-size violations occurred" >&2
+    exit 1
+fi
+if [ "$io_failure" -ne 0 ]; then
+    echo "run-all: artifact copy/archive I/O failures occurred; refusing to declare success" >&2
+    exit 1
+fi
+if [ "$conflict_hit" -ne 0 ]; then
+    echo "run-all: provenance conflict(s) occurred; see aggregate summary" >&2
     exit 1
 fi
 if [ "$agg_rc" -ne 0 ]; then

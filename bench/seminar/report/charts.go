@@ -175,14 +175,18 @@ func RenderSnowKill1HeightSVG(data snowChartData) string {
 			if s.PollsPerBlock != nil {
 				polls = fmtChartFloat(*s.PollsPerBlock)
 			}
-			b.WriteString(fmt.Sprintf("<text x=\"%s\" y=\"%s\" font-family=\"sans-serif\" font-size=\"12\" fill=\"#111827\">%s repeat-%d polls/block: %s</text>\n",
+			b.WriteString(fmt.Sprintf("<text x=\"%s\" y=\"%s\" font-family=\"sans-serif\" font-size=\"12\" fill=\"#111827\">%s rep-%d polls/block (val1, outage window): %s</text>\n",
 				fmtChartFloat(float64(chartLeft)+12), fmtChartFloat(noteY), svgEscape(label), s.Repeat, svgEscape(polls)))
 		}
 		noteY += 18
 	}
 	b.WriteString(fmt.Sprintf("<text x=\"%s\" y=\"%s\" font-family=\"sans-serif\" font-size=\"12\" fill=\"#374151\">%s</text>\n",
 		fmtChartFloat(float64(chartLeft)+12), fmtChartFloat(noteY),
-		svgEscape("Predictions #86: kill 1 of 4 leaves 75% stake; snow32 threshold 73.33% (healthy), snow43 threshold 80.00% (unhealthy)")))
+		svgEscape("Predictions #86 polls/block in outage (val1): snow32 ~185, snow43 ~1700")))
+	noteY += 18
+	b.WriteString(fmt.Sprintf("<text x=\"%s\" y=\"%s\" font-family=\"sans-serif\" font-size=\"12\" fill=\"#374151\">%s</text>\n",
+		fmtChartFloat(float64(chartLeft)+12), fmtChartFloat(noteY),
+		svgEscape("Health thresholds (separate): snow32 73.33%, snow43 80.00% connectivity; kill 1 of 4 leaves 75% stake")))
 	b.WriteString("</svg>\n")
 	return b.String()
 }
@@ -236,9 +240,30 @@ func RenderLatencyByModeSVG(sum *AggregateSummary) string {
 	legendY += 20
 	b.WriteString(fmt.Sprintf("<rect x=\"%s\" y=\"%s\" width=\"10\" height=\"10\" fill=\"#dc2626\"/>\n", fmtChartFloat(legendX+2), fmtChartFloat(legendY)))
 	b.WriteString(fmt.Sprintf("<text x=\"%s\" y=\"%s\" font-family=\"sans-serif\" font-size=\"12\" fill=\"#111827\">p95 median (whisker min-max)</text>\n", fmtChartFloat(legendX+18), fmtChartFloat(legendY+9)))
-	if sum.FabricStatus != FabricStatusReady && sum.FabricStatus != "" {
-		b.WriteString(fmt.Sprintf("<text x=\"%s\" y=\"%s\" font-family=\"sans-serif\" font-size=\"12\" fill=\"#6b7280\">fabric: %s (no fabric series plotted)</text>\n",
-			fmtChartFloat(float64(chartLeft)+12), fmtChartFloat(legendY+24), svgEscape(sum.FabricStatus)))
+	if sum.FabricStatus != "" {
+		fabricPlotted := false
+		fabricPresent := false
+		for _, p := range groups {
+			if IsFabricProfile(p.Profile) {
+				fabricPresent = true
+				if p.Complete && p.SubmitToObserveMs.P50.Median != nil {
+					fabricPlotted = true
+				}
+			}
+		}
+		var note string
+		switch {
+		case fabricPlotted:
+			note = fmt.Sprintf("fabric: %s (complete fabric pairs plotted; x = incomplete)", sum.FabricStatus)
+		case fabricPresent:
+			note = fmt.Sprintf("fabric: %s (no complete fabric pair plotted)", sum.FabricStatus)
+		case sum.FabricStatus != FabricStatusReady:
+			note = fmt.Sprintf("fabric: %s (no fabric series plotted)", sum.FabricStatus)
+		}
+		if note != "" {
+			b.WriteString(fmt.Sprintf("<text x=\"%s\" y=\"%s\" font-family=\"sans-serif\" font-size=\"12\" fill=\"#6b7280\">%s</text>\n",
+				fmtChartFloat(float64(chartLeft)+12), fmtChartFloat(legendY+24), svgEscape(note)))
+		}
 	}
 	b.WriteString(fmt.Sprintf("<text x=\"%s\" y=\"%s\" font-family=\"sans-serif\" font-size=\"11\" fill=\"#6b7280\">x = incomplete pair, median null in summary.json</text>\n",
 		fmtChartFloat(float64(chartLeft)+12), fmtChartFloat(float64(chartHeight)-chartBottom-8)))
