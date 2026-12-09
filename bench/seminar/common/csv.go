@@ -1,6 +1,9 @@
 package common
 
 import (
+	"bytes"
+	"encoding/csv"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -13,7 +16,7 @@ func fmtIntPtr(v *int64) string {
 }
 
 func fmtFloatPtr(v *float64) string {
-	if v == nil {
+	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
 		return ""
 	}
 	return strconv.FormatFloat(*v, 'g', -1, 64)
@@ -37,5 +40,9 @@ func (r NodeMetricRow) CSVRecord() []string {
 }
 
 func (r NodeMetricRow) CSVLine() string {
-	return strings.Join(r.CSVRecord(), ",")
+	var buf bytes.Buffer
+	w := csv.NewWriter(&buf)
+	_ = w.Write(r.CSVRecord())
+	w.Flush()
+	return strings.TrimSuffix(buf.String(), "\n")
 }
