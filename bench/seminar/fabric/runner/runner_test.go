@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestMapTxResultValidApplied(t *testing.T) {
@@ -80,13 +82,22 @@ func TestMapTxResultSubmitError(t *testing.T) {
 	}
 }
 
+func TestMapTxResultGRPCDeadlineIsTimeout(t *testing.T) {
+	err := &phaseError{phase: "endorse", err: fmt.Errorf("endorse: %w", status.Error(codes.DeadlineExceeded, "endorse expired"))}
+	out := mapTxResult(TxResult{}, err)
+	if out.Status != "timeout" || out.ErrorCode != "endorse_timeout" {
+		t.Fatalf("outcome=%+v want timeout/endorse_timeout", out)
+	}
+}
+
 type fakeClient struct {
-	mu              sync.Mutex
-	bootstrapped    bool
-	order           []string
-	traceStartSeen  []bool
-	outDir          string
-	submitCalls     []string
+	mu               sync.Mutex
+	bootstrapped     bool
+	order            []string
+	traceStartSeen   []bool
+	warmupMarkerSeen []bool
+	outDir           string
+	submitCalls      []string
 }
 
 func (f *fakeClient) BootstrapKeys(ctx context.Context, keysJSON string) error {
@@ -97,13 +108,16 @@ func (f *fakeClient) BootstrapKeys(ctx context.Context, keysJSON string) error {
 	return nil
 }
 
-func (f *fakeClient) SubmitAction(ctx context.Context, actionJSON string) (TxResult, error) {
+func (f *fakeClient) SubmitAction(ctx context.Context, actionJSON string, onBroadcast func(txID string, broadcastTsMs int64)) (TxResult, error) {
 	var a struct {
 		ActionID string `json:"action_id"`
 		Phase    string `json:"phase"`
 	}
 	_ = json.Unmarshal([]byte(actionJSON), &a)
 	_, statErr := os.Stat(filepath.Join(f.outDir, "trace-start.json"))
+	if onBroadcast != nil {
+		onBroadcast("tx-"+a.ActionID, time.Now().UnixMilli())
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.submitCalls = append(f.submitCalls, actionJSON)
@@ -112,12 +126,15 @@ func (f *fakeClient) SubmitAction(ctx context.Context, actionJSON string) (TxRes
 		f.traceStartSeen = append(f.traceStartSeen, statErr == nil)
 	} else {
 		f.order = append(f.order, "warmup:"+a.ActionID)
+		f.warmupMarkerSeen = append(f.warmupMarkerSeen, statErr == nil)
 	}
 	return TxResult{
-		Code:        peer.TxValidationCode_VALID,
-		Payload:     []byte(`{"status":"applied","action_id":"` + a.ActionID + `"}`),
-		BlockNumber: 7,
-		TxID:        "tx-" + a.ActionID,
+		Code:          peer.TxValidationCode_VALID,
+		Payload:       []byte(`{"status":"applied","action_id":"` + a.ActionID + `"}`),
+		BlockNumber:   7,
+		TxID:          "tx-" + a.ActionID,
+		Broadcast:     true,
+		BroadcastTsMs: time.Now().UnixMilli(),
 	}, nil
 }
 
@@ -192,6 +209,15 @@ func TestTraceStartWrittenAfterWarmupBeforeTimed(t *testing.T) {
 			t.Fatalf("timed call %d happened before trace-start.json existed (order=%v)", i, fake.order)
 		}
 	}
+	// F23: the marker must be ABSENT for every warmup submit as well.
+	if len(fake.warmupMarkerSeen) != 1 {
+		t.Fatalf("warmup calls=%d want 1 (order=%v)", len(fake.warmupMarkerSeen), fake.order)
+	}
+	for i, seen := range fake.warmupMarkerSeen {
+		if seen {
+			t.Fatalf("warmup call %d happened after trace-start.json existed; marker must be written only after applied warmup", i)
+		}
+	}
 	// trace-start.json content shape.
 	data, err := os.ReadFile(filepath.Join(outDir, "trace-start.json"))
 	if err != nil {
@@ -256,4 +282,191 @@ func TestActionsPerTxIsOne(t *testing.T) {
 	if len(fake.submitCalls) != 3 {
 		t.Fatalf("submit calls=%d want 3 (1 warmup + 2 timed)", len(fake.submitCalls))
 	}
+}
+
+// drainBlockClient broadcasts the first timed action (invoking the real
+// onBroadcast callback) and then blocks until the run context expires.
+type drainBlockClient struct {
+	fakeClient
+}
+
+func (d *drainBlockClient) SubmitAction(ctx context.Context, input string, onBroadcast func(txID string, broadcastTsMs int64)) (TxResult, error) {
+	var a TraceAction
+	_ = json.Unmarshal([]byte(input), &a)
+	if a.Phase != "timed" {
+		return d.fakeClient.SubmitAction(ctx, input, onBroadcast)
+	}
+	if onBroadcast != nil {
+		onBroadcast("already-sent-"+a.ActionID, time.Now().UnixMilli())
+	}
+	<-ctx.Done()
+	time.Sleep(20 * time.Millisecond)
+	return TxResult{TxID: "already-sent-" + a.ActionID, Broadcast: true, BroadcastTsMs: time.Now().UnixMilli()}, &phaseError{phase: "commit_status", err: ctx.Err()}
+}
+
+// F4: drain expiry must preserve the sent transaction's submit evidence
+// and label the never-dispatched dependent as dependency_timeout.
+func TestDrainExpiryPreservesBroadcastAndLabelsDependent(t *testing.T) {
+	dir := t.TempDir()
+	traceDir := filepath.Join(dir, "trace")
+	outDir := filepath.Join(dir, "out")
+	writeTestTrace(t, traceDir)
+	fake := &drainBlockClient{fakeClient{outDir: outDir}}
+	cfg := Config{TraceDir: traceDir, OutDir: outDir, DrainTimeout: 30 * time.Millisecond}
+	if err := Run(context.Background(), cfg, fake); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	events := readRawEvents(t, outDir)
+	byID := map[string]RawEvent{}
+	for _, ev := range events {
+		byID[ev.ActionID] = ev
+	}
+	t1, ok := byID["t1"]
+	if !ok {
+		t.Fatalf("missing t1 event in %v", events)
+	}
+	if t1.SubmitTsMs <= 0 || t1.TxHash != "already-sent-t1" {
+		t.Fatalf("t1 broadcast evidence lost at drain expiry: %+v", t1)
+	}
+	if t1.Status != "timeout" || t1.ErrorCode != "commit_status_timeout" {
+		t.Fatalf("t1 outcome=%+v want timeout/commit_status_timeout", t1)
+	}
+	t2, ok := byID["t2"]
+	if !ok {
+		t.Fatalf("missing t2 event in %v", events)
+	}
+	if t2.SubmitTsMs != 0 || t2.TxHash != "" {
+		t.Fatalf("t2 was never broadcast but carries submit evidence: %+v", t2)
+	}
+	if t2.Status != "timeout" || t2.ErrorCode != "dependency_timeout" {
+		t.Fatalf("t2 outcome=%+v want timeout/dependency_timeout", t2)
+	}
+}
+
+// endorseFailClient fails endorsement for timed actions and must never
+// invoke onBroadcast (nothing was submitted to the orderer).
+type endorseFailClient struct {
+	fakeClient
+}
+
+func (f *endorseFailClient) SubmitAction(ctx context.Context, input string, onBroadcast func(txID string, broadcastTsMs int64)) (TxResult, error) {
+	var a TraceAction
+	_ = json.Unmarshal([]byte(input), &a)
+	if a.Phase == "timed" {
+		return TxResult{}, &phaseError{phase: "endorse", err: status.Error(codes.PermissionDenied, "forbidden")}
+	}
+	return f.fakeClient.SubmitAction(ctx, input, onBroadcast)
+}
+
+// F3: an endorsement failure is not a submission: submit_ts_ms stays 0
+// and no tx hash is reported, even though a proposal ID existed.
+func TestEndorseFailureIsNotSubmitted(t *testing.T) {
+	dir := t.TempDir()
+	traceDir := filepath.Join(dir, "trace")
+	outDir := filepath.Join(dir, "out")
+	writeTestTrace(t, traceDir)
+	fake := &endorseFailClient{fakeClient{outDir: outDir}}
+	cfg := Config{TraceDir: traceDir, OutDir: outDir, SubmitTimeout: 5 * time.Second, DrainTimeout: 5 * time.Second}
+	if err := Run(context.Background(), cfg, fake); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	for _, ev := range readRawEvents(t, outDir) {
+		if ev.SubmitTsMs != 0 || ev.TxHash != "" {
+			t.Fatalf("%s endorsement failure counted as submitted: %+v", ev.ActionID, ev)
+		}
+		if ev.ActionID == "t1" && (ev.Status != "error" || ev.ErrorCode != "endorse_error") {
+			t.Fatalf("t1 outcome=%+v want error/endorse_error", ev)
+		}
+	}
+}
+
+// blockingWarmupClient blocks inside warmup until released, recording
+// whether trace-start.json existed at that moment (F23 at runtime).
+type blockingWarmupClient struct {
+	fakeClient
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingWarmupClient) SubmitAction(ctx context.Context, input string, onBroadcast func(txID string, broadcastTsMs int64)) (TxResult, error) {
+	var a TraceAction
+	_ = json.Unmarshal([]byte(input), &a)
+	if a.Phase == "warmup" {
+		b.once.Do(func() { close(b.entered) })
+		<-b.release
+	}
+	return b.fakeClient.SubmitAction(ctx, input, onBroadcast)
+}
+
+// F23: while warmup is still blocked (not applied), the marker must NOT
+// exist; it appears only after warmup completes, before timed dispatch.
+func TestMarkerAbsentWhileWarmupBlocked(t *testing.T) {
+	dir := t.TempDir()
+	traceDir := filepath.Join(dir, "trace")
+	outDir := filepath.Join(dir, "out")
+	writeTestTrace(t, traceDir)
+	fake := &blockingWarmupClient{
+		fakeClient: fakeClient{outDir: outDir},
+		entered:    make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(context.Background(), Config{TraceDir: traceDir, OutDir: outDir, SubmitTimeout: 5 * time.Second, DrainTimeout: 5 * time.Second}, fake)
+	}()
+	select {
+	case <-fake.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("warmup never entered SubmitAction")
+	}
+	// Warmup is blocked mid-flight: marker must be absent now.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(filepath.Join(outDir, "trace-start.json")); err == nil {
+			t.Fatal("trace-start.json appeared while warmup was blocked")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(fake.release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not finish after warmup release")
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "trace-start.json")); err != nil {
+		t.Fatalf("trace-start.json missing after run: %v", err)
+	}
+	fake.fakeClient.mu.Lock()
+	defer fake.fakeClient.mu.Unlock()
+	for i, seen := range fake.warmupMarkerSeen {
+		if seen {
+			t.Fatalf("warmup call %d saw trace-start.json", i)
+		}
+	}
+	for i, seen := range fake.traceStartSeen {
+		if !seen {
+			t.Fatalf("timed call %d did not see trace-start.json", i)
+		}
+	}
+}
+
+func readRawEvents(t *testing.T, outDir string) []RawEvent {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(outDir, "raw-events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []RawEvent
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var ev RawEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, ev)
+	}
+	return events
 }

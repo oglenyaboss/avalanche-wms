@@ -1,0 +1,178 @@
+package main
+
+// Real Gateway SDK regressions (adapted from the #123 review overlay
+// rv123_test.go) against an in-process gRPC stand-in. These pin the
+// single-broadcast contract: once the envelope may have been submitted,
+// a slow/failed commit-status wait polls the original txID only.
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	client "github.com/hyperledger/fabric-gateway/pkg/client"
+	common "github.com/hyperledger/fabric-protos-go-apiv2/common"
+	gateway "github.com/hyperledger/fabric-protos-go-apiv2/gateway"
+	peer "github.com/hyperledger/fabric-protos-go-apiv2/peer"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+)
+
+type fakeID struct{}
+
+func (fakeID) MspID() string { return "Org1" }
+func (fakeID) Credentials() []byte {
+	return []byte("fake")
+}
+
+type gatewayStub struct {
+	grpc.ClientConnInterface
+	mode    string
+	ids     []string
+	gstatus int
+}
+
+func stubPack(m proto.Message) []byte {
+	b, e := proto.Marshal(m)
+	if e != nil {
+		panic(e)
+	}
+	return b
+}
+
+func (s *gatewayStub) Invoke(ctx context.Context, method string, in, out any, opts ...grpc.CallOption) error {
+	switch {
+	case hasSuffix(method, "/Endorse"):
+		if s.mode == "endorse-deadline" {
+			return status.Error(codes.DeadlineExceeded, "endorse expired")
+		}
+		r := stubPack(&peer.ChaincodeAction{Response: &peer.Response{Payload: []byte(`{"status":"applied"}`)}})
+		a := stubPack(&peer.ChaincodeActionPayload{Action: &peer.ChaincodeEndorsedAction{ProposalResponsePayload: stubPack(&peer.ProposalResponsePayload{Extension: r})}})
+		d := stubPack(&peer.Transaction{Actions: []*peer.TransactionAction{{Payload: a}}})
+		out.(*gateway.EndorseResponse).PreparedTransaction = &common.Envelope{Payload: stubPack(&common.Payload{Data: d})}
+	case hasSuffix(method, "/Submit"):
+		s.ids = append(s.ids, in.(*gateway.SubmitRequest).TransactionId)
+		if s.mode == "small-budget" {
+			<-ctx.Done()
+			return status.Error(codes.DeadlineExceeded, "submit expired")
+		}
+	case hasSuffix(method, "/CommitStatus"):
+		s.gstatus++
+		if s.mode == "deny" {
+			return status.Error(codes.PermissionDenied, "forbidden")
+		}
+		if s.mode == "slow" && s.gstatus == 1 {
+			return status.Error(codes.DeadlineExceeded, "late status")
+		}
+		out.(*gateway.CommitStatusResponse).Result = peer.TxValidationCode_VALID
+	}
+	return nil
+}
+
+func hasSuffix(s, suffix string) bool {
+	return len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix
+}
+
+func newStubGateway(t *testing.T, s *gatewayStub, submitTimeout time.Duration) (*gatewayFabricClient, *client.Gateway) {
+	t.Helper()
+	gw, e := client.Connect(fakeID{}, client.WithClientConnection(s), client.WithSign(func([]byte) ([]byte, error) { return []byte("s"), nil }))
+	if e != nil {
+		t.Fatal(e)
+	}
+	return &gatewayFabricClient{
+		contract:      gw.GetNetwork("warehouse").GetContract("seminar"),
+		submitTimeout: submitTimeout,
+	}, gw
+}
+
+// F1: a delayed first commit status must NOT rebroadcast; the same txID
+// is re-polled and the single broadcast is reported once, applied.
+func TestGatewaySlowStatusSingleBroadcast(t *testing.T) {
+	s := &gatewayStub{mode: "slow"}
+	g, gw := newStubGateway(t, s, time.Second)
+	defer gw.Close()
+	var broadcasts int
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := g.SubmitAction(ctx, "{}", func(txID string, ts int64) { broadcasts++ })
+	if broadcasts != 1 {
+		t.Fatalf("broadcasts=%d want exactly 1", broadcasts)
+	}
+	if len(s.ids) != 1 {
+		t.Fatalf("submit RPCs=%d want exactly 1 (ids=%v)", len(s.ids), s.ids)
+	}
+	out := mapTxResult(res, err)
+	if out.Status != "applied" {
+		t.Fatalf("outcome=%+v err=%v want applied", out, err)
+	}
+	if !res.Broadcast || res.BroadcastTsMs <= 0 || res.TxID == "" {
+		t.Fatalf("broadcast evidence missing: %+v", res)
+	}
+}
+
+// F9: a permanent (PermissionDenied) commit-status error returns at once
+// as error/commit_status_error with exactly one broadcast, no retry loop.
+func TestGatewayStatusPermissionDeniedNoRetry(t *testing.T) {
+	s := &gatewayStub{mode: "deny"}
+	g, gw := newStubGateway(t, s, time.Second)
+	defer gw.Close()
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := g.SubmitAction(ctx, "{}", nil)
+	elapsed := time.Since(start)
+	if len(s.ids) != 1 {
+		t.Fatalf("submit RPCs=%d want 1", len(s.ids))
+	}
+	out := mapTxResult(res, err)
+	if out.Status != "error" || out.ErrorCode != "commit_status_error" {
+		t.Fatalf("outcome=%+v want error/commit_status_error (err=%v)", out, err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("definitive status error took %v; must return immediately", elapsed)
+	}
+	if !res.Broadcast {
+		t.Fatalf("broadcast evidence missing: %+v", res)
+	}
+}
+
+// F11 (real SDK): a gRPC DeadlineExceeded from Endorse maps to timeout,
+// with zero broadcasts (nothing was submitted).
+func TestGatewayEndorseGRPCDeadlineIsTimeoutNoBroadcast(t *testing.T) {
+	s := &gatewayStub{mode: "endorse-deadline"}
+	g, gw := newStubGateway(t, s, time.Second)
+	defer gw.Close()
+	res, err := g.SubmitAction(context.Background(), "{}", nil)
+	out := mapTxResult(res, err)
+	if out.Status != "timeout" || out.ErrorCode != "endorse_timeout" {
+		t.Fatalf("outcome=%+v want timeout/endorse_timeout (err=%v)", out, err)
+	}
+	if len(s.ids) != 0 || res.Broadcast {
+		t.Fatalf("endorse failure must not count as broadcast: ids=%v res=%+v", s.ids, res)
+	}
+}
+
+// F12: --submit-timeout (1ms here) bounds the single Submit RPC; the call
+// returns promptly as submit_timeout with the broadcast attempt counted.
+func TestGatewaySubmitTimeoutBoundsBroadcast(t *testing.T) {
+	s := &gatewayStub{mode: "small-budget"}
+	g, gw := newStubGateway(t, s, time.Millisecond)
+	defer gw.Close()
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	res, err := g.SubmitAction(ctx, "{}", nil)
+	elapsed := time.Since(start)
+	out := mapTxResult(res, err)
+	if out.Status != "timeout" || out.ErrorCode != "submit_timeout" {
+		t.Fatalf("outcome=%+v want timeout/submit_timeout (err=%v)", out, err)
+	}
+	if len(s.ids) != 1 {
+		t.Fatalf("submit RPCs=%d want exactly 1 broadcast attempt", len(s.ids))
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("submit timeout not honored: elapsed=%v", elapsed)
+	}
+}

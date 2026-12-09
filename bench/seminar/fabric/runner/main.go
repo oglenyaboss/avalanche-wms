@@ -14,7 +14,9 @@ import (
 	"github.com/hyperledger/fabric-gateway/pkg/client"
 	"github.com/hyperledger/fabric-gateway/pkg/identity"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
 )
 
 type options struct {
@@ -107,17 +109,30 @@ type gatewayFabricClient struct {
 	contract      *client.Contract
 	conn          *grpc.ClientConn
 	submitTimeout time.Duration
-	// commitAttemptTimeout bounds one commit-status wait before the same
-	// endorsed envelope is re-submitted (see SubmitAction).
-	commitAttemptTimeout time.Duration
 }
 
+// Commit-status polling after the single broadcast: the original txID is
+// re-polled with bounded backoff while the caller's drain context lives.
+// A definitive RPC failure (auth/validation class) is returned at once;
+// a server-side deadline or transient unavailability retries the STATUS
+// query only - never a rebroadcast of the envelope (see SubmitAction).
 const (
-	defaultCommitAttemptTimeout = 10 * time.Second
-	// submitRetryBudget bounds resubmission of one endorsed envelope whose
-	// broadcast keeps failing (e.g. no orderer leader during kill1).
-	submitRetryBudget = 60 * time.Second
+	commitStatusBackoffInitial = 100 * time.Millisecond
+	commitStatusBackoffMax     = 2 * time.Second
 )
+
+func isDefinitiveStatusErr(err error) bool {
+	st, ok := status.FromError(err)
+	if !ok {
+		return false
+	}
+	switch st.Code() {
+	case codes.PermissionDenied, codes.Unauthenticated, codes.InvalidArgument,
+		codes.FailedPrecondition, codes.NotFound, codes.AlreadyExists, codes.OutOfRange:
+		return true
+	}
+	return false
+}
 
 func connectGateway(opts options) (*gatewayFabricClient, error) {
 	caPEM, err := os.ReadFile(opts.tlsCAFile)
@@ -182,7 +197,7 @@ func connectGateway(opts options) (*gatewayFabricClient, error) {
 		return nil, fmt.Errorf("connect gateway: %w", err)
 	}
 	contract := gw.GetNetwork(opts.channel).GetContract(opts.chaincode)
-	return &gatewayFabricClient{gw: gw, contract: contract, conn: conn, submitTimeout: opts.submitTimeout, commitAttemptTimeout: defaultCommitAttemptTimeout}, nil
+	return &gatewayFabricClient{gw: gw, contract: contract, conn: conn, submitTimeout: opts.submitTimeout}, nil
 }
 
 func (g *gatewayFabricClient) Close() error {
@@ -207,26 +222,32 @@ func (g *gatewayFabricClient) BootstrapKeys(ctx context.Context, keysJSON string
 }
 
 // SubmitAction runs exactly one Fabric transaction (1 action = 1 tx):
-// create proposal, endorse, submit to the orderer, then wait for the commit
-// status with the caller's context via StatusWithContext.
+// create proposal, endorse, then broadcast EXACTLY ONCE (one Submit RPC
+// for one endorsed envelope = one ordered envelope), then poll that same
+// txID's commit status under the caller's drain context.
 //
-// Recovery: a broadcast accepted by an orderer leader that is then killed
-// before raft replication can lose the transaction - it never commits and
-// StatusWithContext blocks. The endorsed envelope (same txID) is therefore
-// re-submitted after each bounded commit-status attempt times out, and a
-// failed broadcast is retried for a bounded budget. Re-submitting the SAME
-// envelope cannot create a second ledger transaction for the action: the
-// orderer deduplicates by txID and CommitStatus resolves the txID to the
-// single committed copy. Loops are bounded by the caller's context (the
-// run/drain deadline), so a genuinely lost transaction still surfaces as
-// timeout/error instead of hanging forever.
-func (g *gatewayFabricClient) SubmitAction(ctx context.Context, actionJSON string) (TxResult, error) {
+// Once the envelope may have been submitted it is NEVER rebroadcast: a
+// commit-status timeout, a lost/ambiguous acknowledgement or any other
+// ambiguous outcome polls the original txID again (bounded backoff) or
+// surfaces the failure - it does not broadcast a second envelope that
+// Fabric would order and validate as a duplicate entry. A definitive
+// commit-status RPC error (e.g. PermissionDenied) returns immediately as
+// an error. If the transaction never commits (e.g. its broadcast was
+// accepted by a leader killed before raft replication), the caller's
+// drain deadline ends the poll and the action is reported as a timeout:
+// a truthful measured failure, not a hidden rebroadcast.
+//
+// --submit-timeout bounds the endorse RPC and the single Submit RPC;
+// the commit-status wait is bounded by the caller's drain context.
+// onBroadcast fires at the actual broadcast moment (just before the
+// Submit RPC) with the txID, so submit_ts_ms/tx_hash in raw events
+// represent the broadcast, never dispatch or endorsement.
+func (g *gatewayFabricClient) SubmitAction(ctx context.Context, actionJSON string, onBroadcast func(txID string, broadcastTsMs int64)) (TxResult, error) {
 	var res TxResult
 	proposal, err := g.contract.NewProposal("SubmitAction", client.WithArguments(actionJSON))
 	if err != nil {
 		return res, &phaseError{phase: "endorse", err: err}
 	}
-	res.TxID = proposal.TransactionID()
 
 	endorseCtx, cancel := context.WithTimeout(ctx, g.submitTimeout)
 	endorsed, err := proposal.EndorseWithContext(endorseCtx)
@@ -235,8 +256,19 @@ func (g *gatewayFabricClient) SubmitAction(ctx context.Context, actionJSON strin
 		return res, &phaseError{phase: "endorse", err: err}
 	}
 	res.Payload = endorsed.Result()
+	txID := endorsed.TransactionID()
 
-	commit, err := g.submitWithRetry(ctx, endorsed)
+	// Actual broadcast moment: record evidence, then issue the one Submit.
+	broadcastTsMs := time.Now().UnixMilli()
+	res.Broadcast = true
+	res.BroadcastTsMs = broadcastTsMs
+	res.TxID = txID
+	if onBroadcast != nil {
+		onBroadcast(txID, broadcastTsMs)
+	}
+	submitCtx, cancel := context.WithTimeout(ctx, g.submitTimeout)
+	commit, err := endorsed.SubmitWithContext(submitCtx)
+	cancel()
 	if err != nil {
 		return res, &phaseError{phase: "submit", err: err}
 	}
@@ -244,10 +276,9 @@ func (g *gatewayFabricClient) SubmitAction(ctx context.Context, actionJSON strin
 		res.TxID = commit.TransactionID()
 	}
 
+	backoff := commitStatusBackoffInitial
 	for {
-		attemptCtx, cancel := context.WithTimeout(ctx, g.commitAttemptTimeout)
-		status, serr := commit.StatusWithContext(attemptCtx)
-		cancel()
+		status, serr := commit.StatusWithContext(ctx)
 		if serr == nil {
 			res.Code = status.Code
 			res.BlockNumber = status.BlockNumber
@@ -259,40 +290,20 @@ func (g *gatewayFabricClient) SubmitAction(ctx context.Context, actionJSON strin
 		if ctx.Err() != nil {
 			return res, &phaseError{phase: "commit_status", err: ctx.Err()}
 		}
-		// Commit not observed within one attempt (ordering stalled or the
-		// submitting leader was lost): re-submit the same endorsed envelope
-		// so the txID can commit under the new leader, then wait again.
-		if retryCommit, rerr := g.submitOnce(ctx, endorsed); rerr == nil && retryCommit != nil {
-			commit = retryCommit
+		if isDefinitiveStatusErr(serr) {
+			return res, &phaseError{phase: "commit_status", err: serr}
 		}
-	}
-}
-
-func (g *gatewayFabricClient) submitOnce(ctx context.Context, endorsed *client.Transaction) (*client.Commit, error) {
-	submitCtx, cancel := context.WithTimeout(ctx, g.commitAttemptTimeout)
-	defer cancel()
-	return endorsed.SubmitWithContext(submitCtx)
-}
-
-func (g *gatewayFabricClient) submitWithRetry(ctx context.Context, endorsed *client.Transaction) (*client.Commit, error) {
-	deadline := time.Now().Add(submitRetryBudget)
-	var lastErr error
-	for {
-		commit, err := g.submitOnce(ctx, endorsed)
-		if err == nil {
-			return commit, nil
-		}
-		lastErr = err
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if !time.Now().Before(deadline) {
-			return nil, lastErr
-		}
+		// Transient (server-side deadline while the tx is still pending,
+		// Unavailable while a peer/orderer recovers, ...): re-poll the SAME
+		// txID after bounded backoff. Never rebroadcast.
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(time.Second):
+			return res, &phaseError{phase: "commit_status", err: ctx.Err()}
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+		if backoff > commitStatusBackoffMax {
+			backoff = commitStatusBackoffMax
 		}
 	}
 }

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const ActionsPerTx = 1
@@ -30,6 +32,8 @@ const (
 	ErrorDependencyFailed  = "dependency_failed"
 	ErrorDependencyTimeout = "dependency_timeout"
 	ErrorMissingResult     = "missing_action_result"
+	ErrorCommitStatus      = "commit_status_timeout"
+	ErrorEndorseTimeout    = "endorse_timeout"
 )
 
 type Config struct {
@@ -82,11 +86,17 @@ type parsedAction struct {
 // TxResult is the outcome of one Fabric transaction: the chaincode result
 // payload plus the commit validation code. Code is meaningful only when the
 // returned error is nil (the transaction committed, valid or not).
+// Broadcast/BroadcastTsMs/TxID describe the actual orderer broadcast
+// attempt (the Submit RPC), never proposal creation or endorsement: they
+// are set only once the broadcast is attempted, and BroadcastTsMs is taken
+// at that moment inside the client (see the onBroadcast callback).
 type TxResult struct {
-	Payload     []byte
-	Code        peer.TxValidationCode
-	BlockNumber uint64
-	TxID        string
+	Payload       []byte
+	Code          peer.TxValidationCode
+	BlockNumber   uint64
+	TxID          string
+	Broadcast     bool
+	BroadcastTsMs int64
 }
 
 // phaseError tags a failure with the gateway phase that produced it so the
@@ -102,7 +112,12 @@ func (e *phaseError) Unwrap() error { return e.err }
 
 type FabricClient interface {
 	BootstrapKeys(ctx context.Context, keysJSON string) error
-	SubmitAction(ctx context.Context, actionJSON string) (TxResult, error)
+	// SubmitAction executes exactly one action as one transaction. The
+	// onBroadcast callback (may be nil) is invoked at the actual broadcast
+	// moment with the transaction ID and timestamp, before the Submit RPC
+	// is issued, so the runner can preserve submit evidence even if the
+	// caller's drain deadline expires while the client is still waiting.
+	SubmitAction(ctx context.Context, actionJSON string, onBroadcast func(txID string, broadcastTsMs int64)) (TxResult, error)
 	Close() error
 }
 
@@ -110,6 +125,18 @@ type Outcome struct {
 	Status       string
 	ErrorCode    string
 	RejectReason uint8
+}
+
+// isTimeoutErr recognizes both a local context deadline and a gRPC
+// DeadlineExceeded status (the Gateway SDK wraps RPC failures in
+// EndorseError/SubmitError/CommitStatusError, whose GRPCStatus carries
+// the code; the Go context sentinel alone misses those).
+func isTimeoutErr(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	st, ok := status.FromError(err)
+	return ok && st.Code() == codes.DeadlineExceeded
 }
 
 // mapTxResult is the single pure mapping from a Fabric transaction result to
@@ -124,7 +151,7 @@ func mapTxResult(res TxResult, err error) Outcome {
 		if errors.As(err, &pe) {
 			phase = pe.phase
 		}
-		if errors.Is(err, context.DeadlineExceeded) {
+		if isTimeoutErr(err) {
 			return Outcome{Status: StatusTimeout, ErrorCode: phase + "_timeout"}
 		}
 		return Outcome{Status: StatusError, ErrorCode: phase + "_error"}
@@ -210,6 +237,19 @@ type slot struct {
 	doneCh    chan struct{}
 	status    string
 	hasStatus bool
+	// dispatchState tracks submission evidence independently of the final
+	// event so a drain-expiry sweep cannot erase a real broadcast:
+	// pending (not yet past the dependency gate) -> dispatching (client
+	// call in flight, no broadcast yet) -> broadcast (onBroadcast fired).
+	dispatchState string
+	submitMs      int64
+	txID          string
+}
+
+type submissionInfo struct {
+	state    string
+	submitMs int64
+	txID     string
 }
 
 type outcomeRegistry struct {
@@ -305,10 +345,64 @@ func (reg *outcomeRegistry) statusOf(actionID string) (string, bool) {
 	return s.status, s.hasStatus
 }
 
-func (reg *outcomeRegistry) finalizeUnfinished(makeEvent func(action TraceAction) RawEvent, actions []parsedAction) {
+func (reg *outcomeRegistry) markDispatching(actionID string) {
+	reg.mu.Lock()
+	s, ok := reg.slots[actionID]
+	reg.mu.Unlock()
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	if s.dispatchState == "" {
+		s.dispatchState = "dispatching"
+	}
+	s.mu.Unlock()
+}
+
+func (reg *outcomeRegistry) recordBroadcast(actionID, txID string, submitMs int64) func(string, int64) {
+	return func(cbTxID string, cbSubmitMs int64) {
+		id := txID
+		if cbTxID != "" {
+			id = cbTxID
+		}
+		ts := submitMs
+		if cbSubmitMs > 0 {
+			ts = cbSubmitMs
+		}
+		reg.mu.Lock()
+		s, ok := reg.slots[actionID]
+		reg.mu.Unlock()
+		if !ok {
+			return
+		}
+		s.mu.Lock()
+		s.dispatchState = "broadcast"
+		s.txID = id
+		s.submitMs = ts
+		s.mu.Unlock()
+	}
+}
+
+func (reg *outcomeRegistry) submission(actionID string) submissionInfo {
+	reg.mu.Lock()
+	s, ok := reg.slots[actionID]
+	reg.mu.Unlock()
+	if !ok {
+		return submissionInfo{state: "pending"}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.dispatchState
+	if state == "" {
+		state = "pending"
+	}
+	return submissionInfo{state: state, submitMs: s.submitMs, txID: s.txID}
+}
+
+func (reg *outcomeRegistry) finalizeUnfinished(makeEvent func(action TraceAction, sub submissionInfo) RawEvent, actions []parsedAction) {
 	for _, pa := range actions {
 		if _, ok := reg.statusOf(pa.action.ActionID); !ok {
-			reg.finalize(pa.action.ActionID, makeEvent(pa.action))
+			reg.finalize(pa.action.ActionID, makeEvent(pa.action, reg.submission(pa.action.ActionID)))
 		}
 	}
 }
@@ -467,9 +561,20 @@ func (r *runner) run(ctx context.Context) error {
 	select {
 	case <-doneCh:
 	case <-runCtx.Done():
-		reg.finalizeUnfinished(func(action TraceAction) RawEvent {
+		// Preserve actual submission evidence: a broadcast transaction keeps
+		// its txID/timestamp as commit_status_timeout, a transaction still
+		// endorsing is endorse_timeout with no submit evidence, and one
+		// that never passed its dependency gate is dependency_timeout.
+		reg.finalizeUnfinished(func(action TraceAction, sub submissionInfo) RawEvent {
 			now := r.cfg.nowMs()
-			return baseEvent(action, 0, now, StatusTimeout, "commit_status_timeout", "", 0, 0, traceStartMs, windowEndMs)
+			switch sub.state {
+			case "broadcast":
+				return baseEvent(action, sub.submitMs, now, StatusTimeout, ErrorCommitStatus, sub.txID, 0, 0, traceStartMs, windowEndMs)
+			case "dispatching":
+				return baseEvent(action, 0, now, StatusTimeout, ErrorEndorseTimeout, "", 0, 0, traceStartMs, windowEndMs)
+			default:
+				return baseEvent(action, 0, now, StatusTimeout, ErrorDependencyTimeout, "", 0, 0, traceStartMs, windowEndMs)
+			}
 		}, timed)
 	}
 	<-doneCh
@@ -565,7 +670,8 @@ func (r *runner) runWarmupAction(ctx context.Context, reg *outcomeRegistry, pa p
 	}
 	txCtx, cancel := context.WithTimeout(ctx, r.cfg.DrainTimeout)
 	defer cancel()
-	res, err := r.fc.SubmitAction(txCtx, pa.raw)
+	reg.markDispatching(action.ActionID)
+	res, err := r.fc.SubmitAction(txCtx, pa.raw, reg.recordBroadcast(action.ActionID, "", 0))
 	outcome := mapTxResult(res, err)
 	if err != nil {
 		if outcome.Status == StatusTimeout {
@@ -612,10 +718,26 @@ func (r *runner) runTimedAction(ctx context.Context, reg *outcomeRegistry, pa pa
 		}
 	}
 
-	submitMs := r.cfg.nowMs()
-	res, err := r.fc.SubmitAction(ctx, pa.raw)
+	reg.markDispatching(action.ActionID)
+	res, err := r.fc.SubmitAction(ctx, pa.raw, reg.recordBroadcast(action.ActionID, "", 0))
 	observeMs := r.cfg.nowMs()
 	outcome := mapTxResult(res, err)
-	ev := baseEvent(action, submitMs, observeMs, outcome.Status, outcome.ErrorCode, res.TxID, int64(res.BlockNumber), outcome.RejectReason, traceStartMs, windowEndMs)
+	// Submit evidence comes from the actual broadcast moment recorded by
+	// the client callback; fall back to the returned TxResult only for
+	// clients that report Broadcast without invoking the callback.
+	sub := reg.submission(action.ActionID)
+	submitMs := sub.submitMs
+	txHash := sub.txID
+	if submitMs == 0 && res.Broadcast {
+		submitMs = res.BroadcastTsMs
+	}
+	if txHash == "" && res.Broadcast {
+		txHash = res.TxID
+	}
+	if sub.state != "broadcast" && !res.Broadcast {
+		submitMs = 0
+		txHash = ""
+	}
+	ev := baseEvent(action, submitMs, observeMs, outcome.Status, outcome.ErrorCode, txHash, int64(res.BlockNumber), outcome.RejectReason, traceStartMs, windowEndMs)
 	reg.finalize(action.ActionID, ev)
 }
