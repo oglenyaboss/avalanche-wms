@@ -27,12 +27,22 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SEMINAR_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 LEASE_SH="$SEMINAR_DIR/scripts/docker-lease.sh"
-NETEM_SH="$SEMINAR_DIR/scripts/netem.sh"
 FABRIC_COMPOSE="$SCRIPT_DIR/compose.yaml"
 PHASE_TIMEOUT="${FABRIC_PHASE_TIMEOUT:-900}"
 RUNNER_TIMEOUT_SEC="${FABRIC_RUNNER_TIMEOUT_SEC:-900}"
 
 abs_path() { python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$1"; }
+
+# paths_overlap <a> <b>: rc=0 when canonicalized paths are equal or one
+# is inside the other. Defined early: the output/trace disjointness gate
+# below runs before the lease and before ANY write to either tree.
+paths_overlap() {
+    python3 - "$1" "$2" <<'PYEOF'
+import os, sys
+a = os.path.realpath(sys.argv[1]); b = os.path.realpath(sys.argv[2])
+sys.exit(0 if (a == b or a.startswith(b + os.sep) or b.startswith(a + os.sep)) else 1)
+PYEOF
+}
 
 # --- argument parsing -----------------------------------------------------------
 PROFILE=""; MODE=""; TRACE_DIR_ARG=""; OUT_DIR_ARG=""
@@ -95,7 +105,17 @@ PROJECT="$(printf '%s' "$PROJECT_RAW" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-
 export SEMINAR_PROJECT="$PROJECT"
 TRACE_DIR="$(abs_path "$TRACE_DIR_ARG")"
 OUT_DIR="$(abs_path "$OUT_DIR_ARG")"
-RUNTIME_DIR="$(abs_path "$SEMINAR_DIR/.runtime/$PROJECT")"
+# Fresh runtime per invocation: a reused runtime from an older #121
+# topology generation carries incompatible crypto-config (fabric_up
+# skips cryptogen when crypto-config/ exists).
+RUNTIME_DIR="$(abs_path "$SEMINAR_DIR/.runtime/${PROJECT}-$(date +%Y%m%d%H%M%S)-$$")"
+# Output/trace disjointness BEFORE lease, archive, or any write: an
+# overlapping out_dir could place evidence (or deletes) inside the
+# frozen canonical trace tree.
+if paths_overlap "$TRACE_DIR" "$OUT_DIR"; then
+    echo "run.sh: out_dir $OUT_DIR overlaps trace_dir $TRACE_DIR; refusing to write" >&2
+    exit 2
+fi
 
 ancestor_is_lease() {
     local pid="$$" depth=0 t0 t1 t2 rest
@@ -140,35 +160,51 @@ archive_stale_evidence() {
     # Any archival failure aborts the attempt (return 1): a stale
     # trace-start.json must never survive into a new measurement, and
     # terminal evidence from a previous attempt is never overwritten.
-    local stale="" f n=1 dest
+    # The whole set is moved with rollback: if any mv fails midway, the
+    # already-moved files are put back so no attempt is split.
+    local stale="" f n=1 dest moved=""
     for f in trace-start.json raw-events.jsonl run-summary.json manifest.json \
         node-metrics.csv fault.json fault-record.json \
         platform_meta.json netem.json input-validation.json \
         fabric-runner.log kill1.log kill1-gate.log kill1-target.log kill1-target.txt \
         collect-metrics.log teardown.log runreport.log runreport-build.log build.log \
         fabric-up.log fabric-check.log input-validation.log tools-build.log \
-        netem-apply.log netem-clear.log netem-restore-check.log kill1-survivor-gate.log; do
+        netem-apply.log netem-clear.log netem-restore-check.log kill1-survivor-gate.log \
+        measurement-classify.log metrics-series.log; do
         [ -e "$OUT_DIR/$f" ] && stale="$stale $f"
     done
     [ -n "$stale" ] || return 0
     while [ -e "$OUT_DIR/attempts/attempt-$n" ]; do n=$((n + 1)); done
     dest="$OUT_DIR/attempts/attempt-$n"
-    mkdir -p "$dest" || { log "archive failed: cannot create $dest"; return 1; }
+    if ! mkdir -p "$dest" 2>/dev/null || [ ! -d "$dest" ] || ! : >"$dest/.write-probe" 2>/dev/null; then
+        log "archive failed: cannot create writable $dest"
+        return 1
+    fi
+    rm -f "$dest/.write-probe"
     for f in $stale; do
-        mv "$OUT_DIR/$f" "$dest/" || { log "archive failed: cannot move $f to $dest"; return 1; }
+        if ! mv "$OUT_DIR/$f" "$dest/"; then
+            log "archive failed: cannot move $f to $dest; rolling back"
+            for g in $moved; do mv "$dest/$g" "$OUT_DIR/" 2>/dev/null || true; done
+            rmdir "$dest" 2>/dev/null || true
+            return 1
+        fi
+        moved="$moved $f"
     done
     log "archived stale evidence:$stale -> attempts/attempt-$n"
     return 0
 }
 STALE_ARCHIVE_FAILED=0
 if ! archive_stale_evidence; then
-    STALE_ARCHIVE_FAILED=1
-    log "stale evidence archival failed; aborting before any measurement"
+    # Abort BEFORE any further write to this output directory (no
+    # platform_meta, no manifest finalize, no teardown logs): the old
+    # marker/manifest/summary/raw evidence stays byte-identical and the
+    # caller can repair the archive blockage and retry cleanly.
+    echo "run.sh: stale evidence archival failed for $OUT_DIR; aborting without writing to it" >&2
+    exit 1
 fi
 
 # --- state -------------------------------------------------------------------------
 STAGE_STATUS="ok"; STAGE_REASON=""
-if [ "$STALE_ARCHIVE_FAILED" = "1" ]; then STAGE_STATUS="failed_preflight"; STAGE_REASON="stale_evidence_archive_failed"; fi
 PREFLIGHT_OK=0; MEASURE_OK=1; TEARDOWN_OK=0
 CLUSTER_UP=0; COLLECTOR_PID=""; KILL1_PID=""
 NETEM_APPLIED=0; NETEM_JSON="$OUT_DIR/netem.json"
@@ -184,17 +220,6 @@ fail_stage() {
     if [ "$STAGE_STATUS" = "ok" ]; then STAGE_STATUS="$1"; fi
     [ -n "$STAGE_REASON" ] || STAGE_REASON="$2"
     log "stage=$1 reason=$2"
-}
-
-# paths_overlap <a> <b>: rc=0 when canonicalized paths are equal or one
-# is inside the other (used to keep check-trace staging disjoint from the
-# canonical trace_dir before any recursive delete).
-paths_overlap() {
-    python3 - "$1" "$2" <<'PYEOF'
-import os, sys
-a = os.path.realpath(sys.argv[1]); b = os.path.realpath(sys.argv[2])
-sys.exit(0 if (a == b or a.startswith(b + os.sep) or b.startswith(a + os.sep)) else 1)
-PYEOF
 }
 
 # run_timed_fn <timeout-sec> <logfile> <fn> <args...> (preflight.sh pattern:
@@ -667,6 +692,8 @@ current_leader() {
             v="$(metric_val "$text" consensus_etcdraft_is_leader)"
             if [ "$v" = "1" ]; then printf 'orderer%s' "$n"; return 0; fi
         else
+            v="$(metric_val "$text" consensus_BFT_is_leader)"
+            if [ "$v" = "1" ]; then printf 'orderer%s' "$n"; return 0; fi
             v="$(metric_val "$text" consensus_BFT_leader_id)"
             case "$v" in 1|2|3|4) printf 'orderer%s' "$v"; return 0 ;; esac
         fi
@@ -718,6 +745,46 @@ wait_netem_sidecar() { # wait_netem_sidecar <n>
     done
     return 1
 }
+node_alias() { # node_alias <ordererN>: host part of ports.json orderer address
+    python3 - "$RUNTIME_DIR/ports.json" "$1" <<'PYEOF'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+addr = d.get("orderers", {}).get(sys.argv[2], {}).get("address", "")
+print(addr.split(":")[0])
+PYEOF
+}
+tc_apply_delay() { # tc_apply_delay <sidecar> <delay_ms>: shape + verify qdisc
+    local sidecar="$1" delay="$2" iface="${NETEM_IFACE:-eth0}"
+    timeout 30 docker exec "$sidecar" tc qdisc replace dev "$iface" root netem delay "${delay}ms" >/dev/null 2>&1 || return 1
+    timeout 15 docker exec "$sidecar" tc qdisc show dev "$iface" 2>/dev/null | grep -q netem
+}
+tc_clear_delay() { # tc_clear_delay <sidecar>: remove shaping + verify absent
+    local sidecar="$1" iface="${NETEM_IFACE:-eth0}"
+    timeout 30 docker exec "$sidecar" tc qdisc del dev "$iface" root >/dev/null 2>&1 || return 1
+    ! timeout 15 docker exec "$sidecar" tc qdisc show dev "$iface" 2>/dev/null | grep -q netem
+}
+emit_netem_json() { # emit_netem_json <mode> <delay_ms> <expected_rtt_ms> <before> <during> <after> <error> <sidecars...>
+    python3 - "$NETEM_JSON" "$@" <<'PYEOF'
+import json, sys
+out, mode, delay, expected, before, during, after, err = sys.argv[1:9]
+sidecars = sys.argv[9:]
+def num(v):
+    try:
+        return int(v)
+    except Exception:
+        return None
+data = {"fault_type": mode, "dry_run": False, "netem_delay_ms": num(delay),
+        "netem_expected_rtt_added_ms": num(expected),
+        "netem_rtt_before_ms": num(before), "netem_rtt_during_ms": num(during),
+        "netem_rtt_after_ms": num(after), "error": err or None,
+        "netem_sidecars": sidecars}
+json.dump(data, open(out, "w"), indent=2)
+PYEOF
+}
+
 validate_netem_delta() {
     python3 - "$NETEM_JSON" "$MODE" <<'PYEOF'
 import json, sys
@@ -742,20 +809,39 @@ ping_avg_remote() { # ping_avg_remote <src-container> <dst-name> -> avg ms or rc
 if [ "$PREFLIGHT_OK" = "1" ]; then
     case "$MODE" in
         rtt50)
-            # +25ms egress on ALL FOUR orderers => +50ms RTT between any pair;
-            # netem.sh measures on the orderer1-netem -> orderer2-netem pair.
+            # +25ms egress on ALL FOUR orderers => +50ms RTT between any pair.
+            # Measurement pings use node aliases (ordererN.orgN.example.com
+            # from ports.json), never sidecar container names (#121 contract).
             CREATE_OK=1
             for n in 1 2 3 4; do wait_netem_sidecar "$n" || CREATE_OK=0; done
             NETEM_SIDECARS+=("${PROJECT}-orderer1-netem" "${PROJECT}-orderer2-netem" "${PROJECT}-orderer3-netem" "${PROJECT}-orderer4-netem")
             if [ "$CREATE_OK" = "1" ]; then
-                if NETEM_FAULT_JSON="$NETEM_JSON" bash "$NETEM_SH" apply-rtt50 \
-                    "${PROJECT}-orderer1-netem" "${PROJECT}-orderer2-netem" \
-                    "${PROJECT}-orderer3-netem" "${PROJECT}-orderer4-netem" \
-                    >"$OUT_DIR/netem-apply.log" 2>&1; then
-                    if validate_netem_delta; then NETEM_APPLIED=1; log "netem rtt50 applied+verified"
-                    else MEASURE_OK=0; fail_stage "failed_preflight" "netem_rtt50_delta_out_of_band"; fi
+                ALIAS2="$(node_alias orderer2)"
+                SC1="${PROJECT}-orderer1-netem"; SC2="${PROJECT}-orderer2-netem"
+                SC3="${PROJECT}-orderer3-netem"; SC4="${PROJECT}-orderer4-netem"
+                RTT_BEFORE="$(ping_avg_remote "$SC1" "$ALIAS2" || true)"
+                if [ -z "$RTT_BEFORE" ]; then
+                    emit_netem_json rtt50 25 50 "" "" "" ping_before_failed "$SC1" "$SC2" "$SC3" "$SC4"
+                    MEASURE_OK=0; fail_stage "failed_preflight" "netem_rtt50_failed"
                 else
-                    cat "$OUT_DIR/netem-apply.log"; MEASURE_OK=0; fail_stage "failed_preflight" "netem_rtt50_failed"
+                    APPLY_OK=1
+                    for sc in "$SC1" "$SC2" "$SC3" "$SC4"; do tc_apply_delay "$sc" 25 || APPLY_OK=0; done
+                    if [ "$APPLY_OK" != "1" ]; then
+                        for sc in "$SC1" "$SC2" "$SC3" "$SC4"; do tc_clear_delay "$sc" || true; done
+                        emit_netem_json rtt50 25 50 "$RTT_BEFORE" "" "" tc_apply_failed "$SC1" "$SC2" "$SC3" "$SC4"
+                        MEASURE_OK=0; fail_stage "failed_preflight" "netem_rtt50_failed"
+                    else
+                        RTT_DURING="$(ping_avg_remote "$SC1" "$ALIAS2" || true)"
+                        if [ -z "$RTT_DURING" ]; then
+                            for sc in "$SC1" "$SC2" "$SC3" "$SC4"; do tc_clear_delay "$sc" || true; done
+                            emit_netem_json rtt50 25 50 "$RTT_BEFORE" "" "" ping_during_failed "$SC1" "$SC2" "$SC3" "$SC4"
+                            MEASURE_OK=0; fail_stage "failed_preflight" "netem_rtt50_failed"
+                        else
+                            emit_netem_json rtt50 25 50 "$RTT_BEFORE" "$RTT_DURING" "" "" "$SC1" "$SC2" "$SC3" "$SC4"
+                            if validate_netem_delta; then NETEM_APPLIED=1; log "netem rtt50 applied+verified"
+                            else MEASURE_OK=0; fail_stage "failed_preflight" "netem_rtt50_delta_out_of_band"; fi
+                        fi
+                    fi
                 fi
             else
                 MEASURE_OK=0; fail_stage "failed_preflight" "netem_sidecar_create_failed"
@@ -763,9 +849,8 @@ if [ "$PREFLIGHT_OK" = "1" ]; then
             ;;
         slow200)
             # +200ms egress on ONE verified follower (selected NOW, not
-            # assumed orderer4: orderer4 may be the leader). The reference
-            # is the leader at selection time; the same pair is used for
-            # apply, clear, after-ping and the published fault record.
+            # assumed orderer4). Same pair (ref sidecar -> target alias)
+            # for before/during/after and the published fault record.
             SLOW_LEADER="$(current_leader || true)"
             if [ -z "$SLOW_LEADER" ]; then
                 MEASURE_OK=0; fail_stage "failed_preflight" "slow200_leader_resolution_failed"
@@ -779,13 +864,27 @@ EOF2
                 wait_netem_sidecar "$REF_N" || CREATE_OK=0
                 NETEM_SIDECARS+=("${PROJECT}-${SLOW200_TARGET}-netem" "${PROJECT}-${SLOW200_REF}-netem")
                 if [ "$CREATE_OK" = "1" ]; then
-                    if NETEM_FAULT_JSON="$NETEM_JSON" bash "$NETEM_SH" apply-slow200 \
-                        "${PROJECT}-${SLOW200_TARGET}-netem" "${PROJECT}-${SLOW200_REF}-netem" \
-                        >"$OUT_DIR/netem-apply.log" 2>&1; then
-                        if validate_netem_delta; then NETEM_APPLIED=1; log "netem slow200 applied+verified target=$SLOW200_TARGET ref=$SLOW200_REF"
-                        else MEASURE_OK=0; fail_stage "failed_preflight" "netem_slow200_delta_out_of_band"; fi
+                    TGT_SC="${PROJECT}-${SLOW200_TARGET}-netem"; REF_SC="${PROJECT}-${SLOW200_REF}-netem"
+                    TGT_ALIAS="$(node_alias "$SLOW200_TARGET")"
+                    RTT_BEFORE="$(ping_avg_remote "$REF_SC" "$TGT_ALIAS" || true)"
+                    if [ -z "$RTT_BEFORE" ]; then
+                        emit_netem_json slow200 200 200 "" "" "" ping_before_failed "$TGT_SC" "$REF_SC"
+                        MEASURE_OK=0; fail_stage "failed_preflight" "netem_slow200_failed"
+                    elif ! tc_apply_delay "$TGT_SC" 200; then
+                        tc_clear_delay "$TGT_SC" || true
+                        emit_netem_json slow200 200 200 "$RTT_BEFORE" "" "" tc_apply_failed "$TGT_SC" "$REF_SC"
+                        MEASURE_OK=0; fail_stage "failed_preflight" "netem_slow200_failed"
                     else
-                        cat "$OUT_DIR/netem-apply.log"; MEASURE_OK=0; fail_stage "failed_preflight" "netem_slow200_failed"
+                        RTT_DURING="$(ping_avg_remote "$REF_SC" "$TGT_ALIAS" || true)"
+                        if [ -z "$RTT_DURING" ]; then
+                            tc_clear_delay "$TGT_SC" || true
+                            emit_netem_json slow200 200 200 "$RTT_BEFORE" "" "" ping_during_failed "$TGT_SC" "$REF_SC"
+                            MEASURE_OK=0; fail_stage "failed_preflight" "netem_slow200_failed"
+                        else
+                            emit_netem_json slow200 200 200 "$RTT_BEFORE" "$RTT_DURING" "" "" "$TGT_SC" "$REF_SC"
+                            if validate_netem_delta; then NETEM_APPLIED=1; log "netem slow200 applied+verified target=$SLOW200_TARGET ref=$SLOW200_REF"
+                            else MEASURE_OK=0; fail_stage "failed_preflight" "netem_slow200_delta_out_of_band"; fi
+                        fi
                     fi
                 else
                     MEASURE_OK=0; fail_stage "failed_preflight" "netem_sidecar_create_failed"
@@ -1124,19 +1223,24 @@ if [ "$PREFLIGHT_OK" = "1" ] && [ "$MEASURE_OK" = "1" ]; then
 
     if [ "$NETEM_APPLIED" = "1" ]; then
         RESTORE_OK=1
+        : >"$OUT_DIR/netem-clear.log"
         case "$MODE" in
             rtt50)
-                bash "$NETEM_SH" clear "${PROJECT}-orderer1-netem" "${PROJECT}-orderer2-netem" \
-                    "${PROJECT}-orderer3-netem" "${PROJECT}-orderer4-netem" \
-                    >"$OUT_DIR/netem-clear.log" 2>&1 || RESTORE_OK=0
+                for sc in "${PROJECT}-orderer1-netem" "${PROJECT}-orderer2-netem" "${PROJECT}-orderer3-netem" "${PROJECT}-orderer4-netem"; do
+                    tc_clear_delay "$sc" >>"$OUT_DIR/netem-clear.log" 2>&1 || RESTORE_OK=0
+                done
                 ;;
             slow200)
-                bash "$NETEM_SH" clear "${PROJECT}-${SLOW200_TARGET}-netem" \
-                    >"$OUT_DIR/netem-clear.log" 2>&1 || RESTORE_OK=0
+                tc_clear_delay "${PROJECT}-${SLOW200_TARGET}-netem" >>"$OUT_DIR/netem-clear.log" 2>&1 || RESTORE_OK=0
                 ;;
         esac
-        if [ "$MODE" = "slow200" ] && [ "$RESTORE_OK" = "1" ]; then
-            AFTER_MS="$(ping_avg_remote "${PROJECT}-${SLOW200_REF}-netem" "${PROJECT}-${SLOW200_TARGET}-netem" || true)"
+        # After-ping on the SAME pair used at apply time (sidecar -> node alias).
+        if [ "$RESTORE_OK" = "1" ]; then
+            if [ "$MODE" = "slow200" ]; then
+                AFTER_MS="$(ping_avg_remote "${PROJECT}-${SLOW200_REF}-netem" "$(node_alias "$SLOW200_TARGET")" || true)"
+            else
+                AFTER_MS="$(ping_avg_remote "${PROJECT}-orderer1-netem" "$(node_alias orderer2)" || true)"
+            fi
             if [ -z "$AFTER_MS" ]; then RESTORE_OK=0; else
                 NETEM_AFTER_MS="$AFTER_MS" python3 - "$NETEM_JSON" <<'PYEOF' || RESTORE_OK=0
 import json, os, sys
@@ -1145,31 +1249,10 @@ try:
 except Exception:
     data = {}
 data["netem_rtt_after_ms"] = int(os.environ["NETEM_AFTER_MS"])
+data["error"] = None
 json.dump(data, open(sys.argv[1], "w"), indent=2)
 PYEOF
             fi
-        elif [ "$MODE" = "rtt50" ] && [ "$RESTORE_OK" = "1" ]; then
-            python3 - "$NETEM_JSON" "$OUT_DIR/netem-clear.log" <<'PYEOF' || RESTORE_OK=0
-import json, sys
-try:
-    data = json.load(open(sys.argv[1]))
-except Exception:
-    data = {}
-after = None; clear_err = None
-for line in open(sys.argv[2]):
-    line = line.strip()
-    if line.startswith("{"):
-        try:
-            obj = json.loads(line)
-        except Exception:
-            continue
-        if "netem_rtt_after_ms" in obj:
-            after = obj.get("netem_rtt_after_ms"); clear_err = obj.get("error")
-assert clear_err is None, "clear error %r" % clear_err
-assert after is not None, "clear produced no after RTT"
-data["netem_rtt_after_ms"] = after
-json.dump(data, open(sys.argv[1], "w"), indent=2)
-PYEOF
         fi
         if [ "$RESTORE_OK" = "1" ]; then
             python3 - "$NETEM_JSON" >"$OUT_DIR/netem-restore-check.log" 2>&1 <<'PYEOF' || RESTORE_OK=0

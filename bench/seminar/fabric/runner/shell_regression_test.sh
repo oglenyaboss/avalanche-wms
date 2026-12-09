@@ -473,5 +473,52 @@ assert cend - cstart < 15000, "collector run took %dms (serial fetches?)" % (cen
 PYEOF
 
 
+# ---------------------------------------------------------------- archive abort preserves evidence bytes (lead gap)
+OUTD="$WORK/blocked-out"; mkdir -p "$OUTD"
+printf '{"trace_start_ts_ms":111}\n' >"$OUTD/trace-start.json"
+printf '{"stage_status":"failed_measurement","keep":1}\n' >"$OUTD/manifest.json"
+printf '{"valid":false,"applied":79}\n' >"$OUTD/run-summary.json"
+printf '{"action_id":"old"}\n' >"$OUTD/raw-events.jsonl"
+: >"$OUTD/attempts"
+( cd "$OUTD" && sha256sum trace-start.json manifest.json run-summary.json raw-events.jsonl ) >"$WORK/blocked-before.sums"
+find "$OUTD" -maxdepth 1 -type f -printf '%f\n' | sort >"$WORK/blocked-before.list"
+SEMINAR_DOCKER_LEASE_HELD=1 SEMINAR_PROJECT="proj-blockedtest" timeout 30 bash "$RUN_SH" raft baseline "$TRACE_FIX" "$OUTD" --preset smoke >"$WORK/blocked.log" 2>&1
+brc=$?
+( cd "$OUTD" && sha256sum -c "$WORK/blocked-before.sums" >/dev/null 2>&1 ) && bsums=ok || bsums=bad
+find "$OUTD" -maxdepth 1 -type f -printf '%f\n' | sort >"$WORK/blocked-after.list"
+if [ "$brc" = "1" ] && [ "$bsums" = "ok" ] && cmp -s "$WORK/blocked-before.list" "$WORK/blocked-after.list"; then
+    pass "archive-blocked wrapper aborts rc=1 without writing output (old evidence byte-identical, no new files)"
+else
+    fail "archive-blocked wrapper rc=$brc sums=$bsums list_diff=$(diff "$WORK/blocked-before.list" "$WORK/blocked-after.list" 2>/dev/null)"
+fi
+
+# Overlap gate: out_dir inside trace_dir rejected before lease/archive/writes
+OVTRACE="$WORK/ovtrace"; mkdir -p "$OVTRACE"
+printf 'sentinel\n' >"$OVTRACE/trace.jsonl"
+timeout 30 bash "$RUN_SH" raft baseline "$OVTRACE" "$OVTRACE/out" --preset smoke >"$WORK/overlap.log" 2>&1
+ovrc=$?
+if [ "$ovrc" = "2" ] && [ ! -e "$OVTRACE/out" ] && [ "$(cat "$OVTRACE/trace.jsonl")" = "sentinel" ]; then
+    pass "output/trace overlap rejected rc=2 before any write (out dir never created)"
+else
+    fail "overlap gate rc=$ovrc out_exists=$([ -e "$OVTRACE/out" ] && echo yes || echo no)"
+fi
+
+# Native alias extraction for netem (ports.json orderer address host part)
+rm -f "$WORK/fns.sh"; extract node_alias
+. "$WORK/fns.sh"
+RUNTIME_DIR="$WORK/fake-rt-collect"
+al="$(node_alias orderer3)"
+[ "$al" = "orderer3.org3.example.com" ] || al="$(node_alias orderer3)"
+# fixture ports.json uses no address field -> empty is acceptable there; write a native-shaped one:
+python3 - "$WORK/native-ports.json" <<'PYEOF'
+import json, sys
+json.dump({"orderers": {f"orderer{n}": {"address": f"orderer{n}.org{n}.example.com:7050", "operations_host": "127.0.0.1", "operations_port": 19000 + n} for n in (1, 2, 3, 4)}}, open(sys.argv[1], "w"))
+PYEOF
+mkdir -p "$WORK/fake-rt-native"; cp "$WORK/native-ports.json" "$WORK/fake-rt-native/ports.json"
+RUNTIME_DIR="$WORK/fake-rt-native"
+al="$(node_alias orderer3)"
+[ "$al" = "orderer3.org3.example.com" ] && pass "node_alias extracts orderer3.org3.example.com from ports.json address" || fail "node_alias got=$al"
+
+
 echo "---"
 if [ "$FAIL" = "0" ]; then echo "SHELL REGRESSION PASS"; exit 0; else echo "SHELL REGRESSION FAIL"; exit 1; fi

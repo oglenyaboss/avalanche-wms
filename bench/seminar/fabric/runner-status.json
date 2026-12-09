@@ -19,10 +19,17 @@
     "cells_passed": [
       "raft/baseline",
       "smartbft/baseline",
-      "raft/kill1",
       "smartbft/kill1",
       "raft/rtt50",
       "smartbft/slow200"
+    ],
+    "measured_failures": [
+      {
+        "cell": "raft/kill1",
+        "valid": false,
+        "applied": [79, 72],
+        "reason": "orderer BatchTimeout=2s: envelopes accepted by the leader but not yet cut into a raft-proposed block are lost when the leader is SIGKILLed; without rebroadcast (forbidden) they surface as commit_status_timeout/submit_error measured failures"
+      }
     ]
   },
   "failed_phase": null,

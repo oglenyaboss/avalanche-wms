@@ -185,6 +185,8 @@ while [ "$STOP" = "0" ]; do
             if [ "$i" -lt 4 ]; then
                 v="$(metric_value "$(cat "$WORKDIR/node${i}.txt")" "consensus_etcdraft_is_leader" || true)"
                 [ "$v" = "1" ] && IS_LEADER="orderer$((i + 1))"
+                vb="$(metric_value "$(cat "$WORKDIR/node${i}.txt")" "consensus_BFT_is_leader" || true)"
+                [ "$vb" = "1" ] && IS_LEADER="orderer$((i + 1))"
                 if [ -z "$BFT_LEADER_VAL" ]; then
                     BFT_LEADER_VAL="$(metric_value "$(cat "$WORKDIR/node${i}.txt")" "consensus_BFT_leader_id" || true)"
                 fi
