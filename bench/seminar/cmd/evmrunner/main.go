@@ -26,6 +26,7 @@ type options struct {
 	outDir            string
 	submitTimeout     time.Duration
 	drainTimeout      time.Duration
+	durationMs        int64
 	bootstrapAndProbe bool
 	skipBootstrap     bool
 }
@@ -43,6 +44,7 @@ func parseOptions(args []string) (options, evmrunner.Config, error) {
 	fs.StringVar(&opts.outDir, "out-dir", "", "output directory for trace-start.json, raw-events.jsonl, probe-result.json")
 	fs.DurationVar(&opts.submitTimeout, "submit-timeout", evmrunner.DefaultSubmitTimeout, "per-submission RPC timeout")
 	fs.DurationVar(&opts.drainTimeout, "drain-timeout", evmrunner.DefaultDrainTimeout, "receipt drain timeout")
+	fs.Int64Var(&opts.durationMs, "duration-ms", 0, "timed window duration in ms (0 = infer from trace offsets)")
 	fs.BoolVar(&opts.bootstrapAndProbe, "bootstrap-and-probe", false, "register org, register 5 keys, verify getKey, run probes")
 	fs.BoolVar(&opts.skipBootstrap, "skip-bootstrap", false, "verify operator keys, run warmup then timed trace")
 	if err := fs.Parse(args); err != nil {
@@ -81,6 +83,7 @@ func parseOptions(args []string) (options, evmrunner.Config, error) {
 		OutDir:            opts.outDir,
 		SubmitTimeout:     opts.submitTimeout,
 		DrainTimeout:      opts.drainTimeout,
+		DurationMs:        opts.durationMs,
 		BootstrapAndProbe: opts.bootstrapAndProbe,
 		SkipBootstrap:     opts.skipBootstrap,
 	}
