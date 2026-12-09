@@ -27,6 +27,7 @@ type Options struct {
 	FaultDurationMaxSec      *float64
 	DrainCutoffSec           float64
 	DurationMs               int64
+	FaultOutPath             string
 }
 
 func TolerancesFor(expectedOffsetSec, expectedDurationSec float64) (offsetTolSec, durationMinSec, durationMaxSec float64) {
@@ -92,7 +93,7 @@ func MaxBlockStallSec(rows []common.NodeMetricRow) *float64 {
 }
 
 func maxBlockStallMs(rows []common.NodeMetricRow) (int64, bool) {
-	seriesByKey := map[string][]common.NodeMetricRow{}
+	var series []common.NodeMetricRow
 	for _, row := range rows {
 		if row.Role != "validator" && row.Role != "orderer" {
 			continue
@@ -100,38 +101,69 @@ func maxBlockStallMs(rows []common.NodeMetricRow) (int64, bool) {
 		if row.Height == nil {
 			continue
 		}
-		key := row.Role + "|" + row.NodeID
-		seriesByKey[key] = append(seriesByKey[key], row)
+		series = append(series, row)
 	}
-	if len(seriesByKey) == 0 {
+	if len(series) < 2 {
+		return 0, false
+	}
+	sort.SliceStable(series, func(i, j int) bool { return series[i].TsMs < series[j].TsMs })
+	if series[len(series)-1].TsMs == series[0].TsMs {
 		return 0, false
 	}
 	var best int64
-	found := false
-	for _, series := range seriesByKey {
-		sort.SliceStable(series, func(i, j int) bool { return series[i].TsMs < series[j].TsMs })
-		for i := 0; i < len(series); {
-			j := i
-			for j+1 < len(series) && *series[j+1].Height == *series[i].Height {
-				j++
+	var curMax int64
+	var lastGrowthTs int64
+	started := false
+	for _, row := range series {
+		h := *row.Height
+		if !started {
+			curMax = h
+			lastGrowthTs = row.TsMs
+			started = true
+			continue
+		}
+		if h > curMax {
+			if cand := row.TsMs - lastGrowthTs; cand > best {
+				best = cand
 			}
-			var candidate int64
-			if j+1 < len(series) {
-				candidate = series[j+1].TsMs - series[i].TsMs
-			} else {
-				candidate = series[j].TsMs - series[i].TsMs
-			}
-			if candidate < 0 {
-				candidate = 0
-			}
-			if !found || candidate > best {
-				best = candidate
-				found = true
-			}
-			i = j + 1
+			curMax = h
+			lastGrowthTs = row.TsMs
 		}
 	}
-	return best, found
+	if cand := series[len(series)-1].TsMs - lastGrowthTs; cand > best {
+		best = cand
+	}
+	return best, true
+}
+
+func validatorSeriesMeasurable(rows []common.NodeMetricRow, traceStartMs *int64, windowEndMs int64) bool {
+	if MaxBlockStallSec(rows) == nil {
+		return false
+	}
+	if traceStartMs == nil {
+		return true
+	}
+	var firstTs, lastTs int64
+	found := false
+	for _, row := range rows {
+		if row.Role != "validator" && row.Role != "orderer" {
+			continue
+		}
+		if !found || row.TsMs < firstTs {
+			firstTs = row.TsMs
+		}
+		if !found || row.TsMs > lastTs {
+			lastTs = row.TsMs
+		}
+		found = true
+	}
+	if !found {
+		return false
+	}
+	if windowEndMs <= 0 {
+		return true
+	}
+	return lastTs >= *traceStartMs && firstTs <= windowEndMs
 }
 
 func readTraceActions(path string) ([]common.TraceAction, error) {
@@ -340,18 +372,135 @@ func presetDrainCutoffSec(preset string) float64 {
 	}
 }
 
+type Result struct {
+	Summary        common.RunSummary
+	Fault          *common.FaultRecord
+	OverlapTxCount int64
+	HasFault       bool
+}
+
+func ComputeFaultOverlap(fault *common.FaultRecord, raw []common.RawEvent) int64 {
+	if fault == nil || fault.ActualStopTsMs == nil || fault.ActualStartTsMs == nil {
+		return 0
+	}
+	stopMs := *fault.ActualStopTsMs
+	startMs := *fault.ActualStartTsMs
+	var overlap int64
+	for _, ev := range raw {
+		if ev.Phase != "" && ev.Phase != common.PhaseTimed {
+			continue
+		}
+		if ev.SubmitTsMs >= stopMs && ev.SubmitTsMs <= startMs {
+			overlap++
+		}
+	}
+	return overlap
+}
+
+const scheduleSkewMs = 1000
+
+func eventTimelineValid(ev common.RawEvent, action common.TraceAction, traceStartMs *int64) bool {
+	if ev.Status == "" {
+		return false
+	}
+	switch ev.Status {
+	case "applied", "rejected", "invalid_mvcc":
+		if ev.SubmitTsMs <= 0 || ev.ObserveTsMs < ev.SubmitTsMs {
+			return false
+		}
+	default:
+		if ev.SubmitTsMs > 0 && ev.ObserveTsMs < ev.SubmitTsMs {
+			return false
+		}
+	}
+	if traceStartMs != nil {
+		scheduledAt := *traceStartMs + action.ScheduledOffsetMs
+		if ev.SubmitTsMs > 0 && ev.SubmitTsMs < scheduledAt-scheduleSkewMs {
+			return false
+		}
+		if ev.ObserveTsMs > 0 && ev.ObserveTsMs < scheduledAt-scheduleSkewMs {
+			return false
+		}
+	}
+	return true
+}
+
+func classifyWindow(ev common.RawEvent, traceStartMs *int64, windowEndMs int64, fault *common.FaultRecord) string {
+	anchor := ev.SubmitTsMs
+	if anchor == 0 {
+		anchor = ev.ObserveTsMs
+	}
+	if traceStartMs == nil {
+		if ev.Window != "" && ev.Window != "timed" {
+			return ev.Window
+		}
+		return "pre"
+	}
+	if fault != nil && fault.ActualStopTsMs != nil && fault.ActualStartTsMs != nil {
+		stopMs := *fault.ActualStopTsMs
+		startMs := *fault.ActualStartTsMs
+		switch {
+		case anchor < stopMs:
+			return "pre"
+		case anchor <= startMs:
+			return "fault"
+		case windowEndMs > 0 && anchor >= windowEndMs:
+			return "drain"
+		default:
+			return "post"
+		}
+	}
+	if windowEndMs > 0 && anchor >= windowEndMs {
+		return "drain"
+	}
+	return "pre"
+}
+
 func Compute(opts Options) (common.RunSummary, error) {
-	trace, err := readTraceActions(opts.TracePath)
-	if err != nil {
-		return common.RunSummary{}, err
+	result, err := ComputeDetailed(opts)
+	return result.Summary, err
+}
+
+func ComputeDetailed(opts Options) (Result, error) {
+	var reasons []string
+	addReason := func(reason string) {
+		for _, existing := range reasons {
+			if existing == reason {
+				return
+			}
+		}
+		reasons = append(reasons, reason)
 	}
-	raw, err := readRawEvents(opts.RawPath)
-	if err != nil {
-		return common.RunSummary{}, err
+
+	trace, traceErr := readTraceActions(opts.TracePath)
+	if traceErr != nil {
+		if os.IsNotExist(traceErr) {
+			addReason("missing_trace")
+		} else {
+			addReason("invalid_trace")
+		}
+		trace = nil
 	}
-	manifest, err := readManifest(opts.ManifestPath)
-	if err != nil {
-		return common.RunSummary{}, err
+	raw, rawErr := readRawEvents(opts.RawPath)
+	if rawErr != nil {
+		if os.IsNotExist(rawErr) {
+			addReason("missing_raw_events")
+		} else {
+			addReason("invalid_raw_events")
+		}
+		raw = nil
+	} else if len(raw) == 0 {
+		addReason("empty_raw_events")
+	}
+	manifest, manifestErr := readManifest(opts.ManifestPath)
+	manifestPresent := manifestErr == nil
+	if manifestErr != nil {
+		if os.IsNotExist(manifestErr) {
+			addReason("missing_manifest")
+		} else {
+			addReason("invalid_manifest")
+		}
+		manifest = common.RunManifest{}
 	}
 	var metricRows []common.NodeMetricRow
 	metricsMissing := opts.MetricsPath == ""
@@ -361,7 +510,8 @@ func Compute(opts Options) (common.RunSummary, error) {
 		} else if os.IsNotExist(rerr) {
 			metricsMissing = true
 		} else {
-			return common.RunSummary{}, rerr
+			metricsMissing = true
+			addReason("invalid_node_metrics")
 		}
 	}
 	var fault *common.FaultRecord
@@ -370,11 +520,12 @@ func Compute(opts Options) (common.RunSummary, error) {
 		if ferr == nil {
 			var fr common.FaultRecord
 			if uerr := json.Unmarshal(data, &fr); uerr != nil {
-				return common.RunSummary{}, fmt.Errorf("parse %s: %w", opts.FaultPath, uerr)
+				addReason("invalid_fault_record")
+			} else {
+				fault = &fr
 			}
-			fault = &fr
 		} else if !os.IsNotExist(ferr) {
-			return common.RunSummary{}, ferr
+			addReason("invalid_fault_record")
 		}
 	}
 	if fault == nil {
@@ -401,6 +552,10 @@ func Compute(opts Options) (common.RunSummary, error) {
 	if drainCutoffSec <= 0 {
 		drainCutoffSec = presetDrainCutoffSec(preset)
 	}
+	var windowEndMs int64
+	if manifest.TraceStartTsMs != nil {
+		windowEndMs = *manifest.TraceStartTsMs + durationMs
+	}
 
 	summary := common.RunSummary{
 		SchemaVersion:   common.SchemaVersion,
@@ -410,56 +565,48 @@ func Compute(opts Options) (common.RunSummary, error) {
 		DrainCutoffSec:  drainCutoffSec,
 		WindowBreakdown: map[string]common.WindowBreakdownEntry{},
 	}
-	var reasons []string
-	addReason := func(reason string) {
-		for _, existing := range reasons {
-			if existing == reason {
-				return
-			}
-		}
-		reasons = append(reasons, reason)
-	}
 
-	if manifest.StageStatus != common.StageOK {
+	if manifestPresent && manifest.StageStatus != common.StageOK {
 		addReason("stage_status_not_ok")
 	}
-	if len(trace) == 0 {
+	if traceErr == nil && len(trace) == 0 {
 		addReason("empty_trace")
 	}
-	traceIDs := map[string]int{}
+	traceByID := map[string]common.TraceAction{}
+	timedTraceByID := map[string]common.TraceAction{}
 	for _, action := range trace {
-		traceIDs[action.ActionID]++
-	}
-	for id, count := range traceIDs {
-		_ = id
-		if count > 1 {
+		if _, dup := traceByID[action.ActionID]; dup {
 			addReason("duplicate_trace_action_ids")
-			break
+		}
+		traceByID[action.ActionID] = action
+		if action.Phase == "" || action.Phase == common.PhaseTimed {
+			timedTraceByID[action.ActionID] = action
 		}
 	}
 
-	summary.ExpectedActions = len(trace)
-	if manifest.ExpectedTimedActions > 0 {
-		if manifest.ExpectedTimedActions != len(trace) {
+	if manifestPresent && manifest.ExpectedTimedActions > 0 {
+		summary.ExpectedActions = manifest.ExpectedTimedActions
+		if manifest.ExpectedTimedActions != len(timedTraceByID) && len(timedTraceByID) > 0 {
 			addReason("expected_timed_actions_mismatch")
 		}
-		summary.ExpectedActions = manifest.ExpectedTimedActions
+		if len(timedTraceByID) == 0 && traceErr == nil {
+			addReason("expected_timed_actions_mismatch")
+		}
+	} else {
+		addReason("invalid_expected_timed_actions")
+		summary.ExpectedActions = len(timedTraceByID)
 	}
 
-	if len(raw) == 0 {
-		addReason("empty_raw_events")
-	}
-	rawCountByID := map[string]int{}
+	rawTimedCountByID := map[string]int{}
 	submittedIDs := map[string]bool{}
 	for _, ev := range raw {
-		rawCountByID[ev.ActionID]++
-		if ev.SubmitTsMs > 0 {
-			submittedIDs[ev.ActionID] = true
+		if ev.Phase == "" || ev.Phase == common.PhaseTimed {
+			rawTimedCountByID[ev.ActionID]++
 		}
 	}
 	missing := false
-	for _, action := range trace {
-		if rawCountByID[action.ActionID] == 0 {
+	for id := range timedTraceByID {
+		if rawTimedCountByID[id] == 0 {
 			missing = true
 			break
 		}
@@ -467,77 +614,88 @@ func Compute(opts Options) (common.RunSummary, error) {
 	if missing {
 		addReason("missing_action_ids")
 	}
-	for _, count := range rawCountByID {
+	for _, count := range rawTimedCountByID {
 		if count > 1 {
 			addReason("duplicate_action_ids")
 			break
 		}
 	}
 	unknown := false
-	for id := range rawCountByID {
-		if _, ok := traceIDs[id]; !ok {
-			unknown = true
-			break
+	for id := range rawTimedCountByID {
+		if _, ok := timedTraceByID[id]; !ok {
+			if _, inTrace := traceByID[id]; !inTrace {
+				unknown = true
+				break
+			}
 		}
 	}
 	if unknown {
 		addReason("unknown_action_ids")
 	}
-	summary.UniqueSubmitted = len(submittedIDs)
 
 	var submitSamples []float64
 	var scheduleSamples []float64
 	var maxObserveMs int64
 	hasObserve := false
 	for _, ev := range raw {
-		window := ev.Window
-		if window == "" {
-			if ev.Phase != "" {
-				window = ev.Phase
-			} else {
-				window = "timed"
-			}
+		action, inTimedTrace := timedTraceByID[ev.ActionID]
+		_, inTrace := traceByID[ev.ActionID]
+		if !inTimedTrace && !inTrace {
+			continue
 		}
-		entry := summary.WindowBreakdown[window]
-		statusBucket(&entry, ev.Status)
-		summary.WindowBreakdown[window] = entry
-		switch ev.Status {
-		case "applied":
-			summary.Applied++
-		case "rejected":
-			summary.Rejected++
-		case "invalid_mvcc":
-			summary.InvalidMvcc++
-		case "timeout":
-			summary.Timeouts++
-		case "error":
-			summary.Errors++
+		counted := false
+		switch {
+		case !inTimedTrace:
+			addReason("non_timed_raw_events")
+		case ev.Phase != "" && ev.Phase != common.PhaseTimed:
+			addReason("non_timed_raw_events")
+		case !eventTimelineValid(ev, action, manifest.TraceStartTsMs):
+			addReason("invalid_event_timeline")
 		default:
-			summary.Errors++
-			addReason("unknown_raw_status")
+			counted = true
 		}
-		if ev.Status == "applied" {
-			if ev.ObserveTsMs > 0 && ev.SubmitTsMs > 0 && ev.ObserveTsMs >= ev.SubmitTsMs {
+		window := classifyWindow(ev, manifest.TraceStartTsMs, windowEndMs, fault)
+		entry := summary.WindowBreakdown[window]
+		if counted {
+			statusBucket(&entry, ev.Status)
+			if ev.SubmitTsMs > 0 {
+				submittedIDs[ev.ActionID] = true
+			}
+			switch ev.Status {
+			case "applied":
+				summary.Applied++
 				submitSamples = append(submitSamples, float64(ev.ObserveTsMs-ev.SubmitTsMs))
-			} else if ev.ConfirmLatencyMs > 0 {
-				submitSamples = append(submitSamples, float64(ev.ConfirmLatencyMs))
-			}
-			if manifest.TraceStartTsMs != nil && ev.ObserveTsMs > 0 {
-				scheduled := *manifest.TraceStartTsMs + ev.ScheduledOffsetMs
-				if ev.ObserveTsMs >= scheduled {
-					scheduleSamples = append(scheduleSamples, float64(ev.ObserveTsMs-scheduled))
-				} else if ev.E2EFromScheduleMs > 0 {
-					scheduleSamples = append(scheduleSamples, float64(ev.E2EFromScheduleMs))
+				if manifest.TraceStartTsMs != nil {
+					scheduled := *manifest.TraceStartTsMs + action.ScheduledOffsetMs
+					if ev.ObserveTsMs >= scheduled {
+						scheduleSamples = append(scheduleSamples, float64(ev.ObserveTsMs-scheduled))
+					}
 				}
-			} else if ev.E2EFromScheduleMs > 0 {
-				scheduleSamples = append(scheduleSamples, float64(ev.E2EFromScheduleMs))
+			case "rejected":
+				summary.Rejected++
+			case "invalid_mvcc":
+				summary.InvalidMvcc++
+			case "timeout":
+				summary.Timeouts++
+			case "error":
+				summary.Errors++
+			default:
+				summary.Errors++
+				addReason("unknown_raw_status")
 			}
-			if ev.ObserveTsMs > 0 && (!hasObserve || ev.ObserveTsMs > maxObserveMs) {
-				maxObserveMs = ev.ObserveTsMs
-				hasObserve = true
+			if (ev.Status == "applied" || ev.Status == "rejected" || ev.Status == "invalid_mvcc") && ev.ObserveTsMs > 0 {
+				if !hasObserve || ev.ObserveTsMs > maxObserveMs {
+					maxObserveMs = ev.ObserveTsMs
+					hasObserve = true
+				}
 			}
+		} else {
+			statusBucket(&entry, "error")
+			summary.Errors++
 		}
+		summary.WindowBreakdown[window] = entry
 	}
+	summary.UniqueSubmitted = len(submittedIDs)
 	if summary.Applied != summary.ExpectedActions {
 		addReason("applied_count_mismatch")
 	}
@@ -547,7 +705,6 @@ func Compute(opts Options) (common.RunSummary, error) {
 	if manifest.TraceStartTsMs == nil {
 		addReason("missing_trace_start_ts_ms")
 	} else if hasObserve {
-		windowEndMs := *manifest.TraceStartTsMs + durationMs
 		var drainMs int64
 		if maxObserveMs > windowEndMs {
 			drainMs = maxObserveMs - windowEndMs
@@ -563,11 +720,13 @@ func Compute(opts Options) (common.RunSummary, error) {
 		addReason("missing_validator_metrics")
 	} else {
 		summary.MaxBlockStallSec = MaxBlockStallSec(metricRows)
-		if summary.MaxBlockStallSec == nil {
+		if !validatorSeriesMeasurable(metricRows, manifest.TraceStartTsMs, windowEndMs) {
+			summary.MaxBlockStallSec = nil
 			addReason("missing_validator_metrics")
 		}
 	}
-	summary.PollsPerBlock = pollsPerBlock(metricRows)
+	intervalStart, intervalEnd := pollsInterval(metricRows, manifest, fault, durationMs)
+	summary.PollsPerBlock = pollsPerBlock(metricRows, intervalStart, intervalEnd)
 
 	expectedOffset := opts.ExpectedFaultOffsetSec
 	expectedDuration := opts.ExpectedFaultDurationSec
@@ -576,6 +735,7 @@ func Compute(opts Options) (common.RunSummary, error) {
 		faultType = fault.FaultType
 	}
 	isKill1 := manifest.Mode == "kill1" || faultType == "kill1" || expectedOffset > 0 || expectedDuration > 0
+	overlap := ComputeFaultOverlap(fault, raw)
 	if isKill1 {
 		if expectedOffset <= 0 && expectedDuration <= 0 {
 			switch preset {
@@ -585,7 +745,7 @@ func Compute(opts Options) (common.RunSummary, error) {
 				expectedOffset, expectedDuration = 6, 6
 			}
 		}
-		checkKill1Fault(fault, manifest, raw, expectedOffset, expectedDuration, opts, addReason)
+		checkKill1Fault(fault, manifest, overlap, expectedOffset, expectedDuration, opts, addReason)
 	}
 
 	summary.InvalidReasons = reasons
@@ -593,50 +753,90 @@ func Compute(opts Options) (common.RunSummary, error) {
 		summary.InvalidReasons = []string{}
 	}
 	summary.Valid = len(summary.InvalidReasons) == 0
-	return summary, nil
+
+	result := Result{
+		Summary:        summary,
+		OverlapTxCount: overlap,
+		HasFault:       fault != nil,
+	}
+	if fault != nil {
+		faultCopy := *fault
+		faultCopy.OverlapTxCount = &overlap
+		result.Fault = &faultCopy
+	}
+	return result, nil
 }
 
-func pollsPerBlock(rows []common.NodeMetricRow) *float64 {
-	var minHeight, maxHeight int64
-	hasHeight := false
-	var minPolls, maxPolls int64
-	hasPolls := false
+func pollsInterval(rows []common.NodeMetricRow, manifest common.RunManifest, fault *common.FaultRecord, durationMs int64) (int64, int64) {
+	if fault != nil && fault.ActualStopTsMs != nil && fault.ActualStartTsMs != nil {
+		return *fault.ActualStopTsMs, *fault.ActualStartTsMs
+	}
+	if manifest.TraceStartTsMs != nil {
+		return *manifest.TraceStartTsMs, *manifest.TraceStartTsMs + durationMs
+	}
+	if len(rows) == 0 {
+		return 0, 0
+	}
+	lo, hi := rows[0].TsMs, rows[0].TsMs
 	for _, row := range rows {
-		if (row.Role == "validator" || row.Role == "orderer") && row.Height != nil {
-			if !hasHeight || *row.Height < minHeight {
-				minHeight = *row.Height
-			}
-			if !hasHeight || *row.Height > maxHeight {
-				maxHeight = *row.Height
-			}
-			hasHeight = true
+		if row.TsMs < lo {
+			lo = row.TsMs
 		}
-		if row.PollsTotal != nil {
-			if !hasPolls || *row.PollsTotal < minPolls {
-				minPolls = *row.PollsTotal
-			}
-			if !hasPolls || *row.PollsTotal > maxPolls {
-				maxPolls = *row.PollsTotal
-			}
-			hasPolls = true
+		if row.TsMs > hi {
+			hi = row.TsMs
 		}
 	}
-	if !hasHeight || !hasPolls {
+	return lo, hi
+}
+
+func pollsPerBlock(rows []common.NodeMetricRow, intervalStartMs, intervalEndMs int64) *float64 {
+	type candidate struct {
+		rows          []common.NodeMetricRow
+		acceptedDelta int64
+		pollsDelta    int64
+	}
+	byNode := map[string][]common.NodeMetricRow{}
+	for _, row := range rows {
+		if row.Role != "validator" && row.Role != "orderer" {
+			continue
+		}
+		if row.PollsTotal == nil || row.AcceptedBlocksTotal == nil {
+			continue
+		}
+		if intervalEndMs > 0 && (row.TsMs < intervalStartMs || row.TsMs > intervalEndMs) {
+			continue
+		}
+		key := row.Role + "|" + row.NodeID
+		byNode[key] = append(byNode[key], row)
+	}
+	var best *candidate
+	for _, series := range byNode {
+		if len(series) == 0 {
+			continue
+		}
+		sort.SliceStable(series, func(i, j int) bool { return series[i].TsMs < series[j].TsMs })
+		first := series[0]
+		last := series[len(series)-1]
+		cand := &candidate{
+			rows:          series,
+			acceptedDelta: *last.AcceptedBlocksTotal - *first.AcceptedBlocksTotal,
+			pollsDelta:    *last.PollsTotal - *first.PollsTotal,
+		}
+		if best == nil || len(cand.rows) > len(best.rows) || (len(cand.rows) == len(best.rows) && cand.acceptedDelta > best.acceptedDelta) {
+			best = cand
+		}
+	}
+	if best == nil || best.acceptedDelta <= 0 {
 		return nil
 	}
-	deltaBlocks := maxHeight - minHeight
-	if deltaBlocks == 0 {
-		return nil
-	}
-	deltaPolls := maxPolls - minPolls
-	v := float64(deltaPolls) / float64(deltaBlocks)
+	v := float64(best.pollsDelta) / float64(best.acceptedDelta)
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return nil
 	}
 	return &v
 }
 
-func checkKill1Fault(fault *common.FaultRecord, manifest common.RunManifest, raw []common.RawEvent, expectedOffsetSec, expectedDurationSec float64, opts Options, addReason func(string)) {
+func checkKill1Fault(fault *common.FaultRecord, manifest common.RunManifest, overlap int64, expectedOffsetSec, expectedDurationSec float64, opts Options, addReason func(string)) {
 	if fault == nil {
 		addReason("fault_record_missing")
 		return
@@ -652,6 +852,19 @@ func checkKill1Fault(fault *common.FaultRecord, manifest common.RunManifest, raw
 	}
 	if fault.ActualStartTsMs == nil {
 		addReason("fault_start_missing")
+	}
+	if fault.ActualStopTsMs != nil && fault.ActualStartTsMs != nil {
+		stopMs := *fault.ActualStopTsMs
+		startMs := *fault.ActualStartTsMs
+		if fault.ObservedLossTsMs != nil && (*fault.ObservedLossTsMs < stopMs || *fault.ObservedLossTsMs > startMs) {
+			addReason("fault_loss_out_of_range")
+		}
+		if fault.ResyncTsMs != nil && *fault.ResyncTsMs < startMs {
+			addReason("fault_resync_before_start")
+		}
+		if overlap == 0 {
+			addReason("fault_overlap_tx_count_zero")
+		}
 	}
 	if fault.ActualStopTsMs == nil || fault.ActualStartTsMs == nil {
 		return
@@ -687,25 +900,14 @@ func checkKill1Fault(fault *common.FaultRecord, manifest common.RunManifest, raw
 			}
 		}
 	}
-	var overlap int64
-	for _, ev := range raw {
-		if ev.Phase != "" && ev.Phase != common.PhaseTimed {
-			continue
-		}
-		if ev.SubmitTsMs >= stopMs && ev.SubmitTsMs <= startMs {
-			overlap++
-		}
-	}
-	if overlap == 0 {
-		addReason("fault_overlap_tx_count_zero")
-	}
 }
 
 func Write(opts Options, outPath string) (common.RunSummary, error) {
-	summary, err := Compute(opts)
+	result, err := ComputeDetailed(opts)
 	if err != nil {
-		return summary, err
+		return result.Summary, err
 	}
+	summary := result.Summary
 	data, err := json.MarshalIndent(summary, "", "  ")
 	if err != nil {
 		return summary, err
@@ -722,5 +924,26 @@ func Write(opts Options, outPath string) (common.RunSummary, error) {
 	if err := os.Rename(tmpPath, outPath); err != nil {
 		return summary, err
 	}
+	if opts.FaultOutPath != "" && result.Fault != nil {
+		faultData, ferr := json.MarshalIndent(result.Fault, "", "  ")
+		if ferr != nil {
+			return summary, ferr
+		}
+		faultData = append(faultData, '\n')
+		if ferr := writeFileAtomic(filepath.Dir(opts.FaultOutPath), opts.FaultOutPath, faultData); ferr != nil {
+			return summary, ferr
+		}
+	}
 	return summary, nil
+}
+
+func writeFileAtomic(dir, path string, data []byte) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
 }

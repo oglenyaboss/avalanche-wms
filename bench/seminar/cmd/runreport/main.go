@@ -19,6 +19,7 @@ type options struct {
 	drainCutoffSec   float64
 	durationMs       int64
 	out              string
+	faultOut         string
 }
 
 func parseOptions(args []string) (options, report.Options, error) {
@@ -34,6 +35,7 @@ func parseOptions(args []string) (options, report.Options, error) {
 	fs.Float64Var(&opts.drainCutoffSec, "drain-cutoff-sec", 0, "drain cutoff in seconds (0 = preset default)")
 	fs.Int64Var(&opts.durationMs, "duration-ms", 0, "timed window duration in ms (0 = preset default)")
 	fs.StringVar(&opts.out, "out", "", "output run-summary.json")
+	fs.StringVar(&opts.faultOut, "fault-out", "", "output fault record JSON with recomputed overlap_tx_count (optional)")
 	if err := fs.Parse(args); err != nil {
 		return opts, report.Options{}, err
 	}
@@ -59,6 +61,7 @@ func parseOptions(args []string) (options, report.Options, error) {
 		ExpectedFaultDurationSec: opts.expectedDuration,
 		DrainCutoffSec:           opts.drainCutoffSec,
 		DurationMs:               opts.durationMs,
+		FaultOutPath:             opts.faultOut,
 	}
 	return opts, repOpts, nil
 }
