@@ -1,4 +1,6 @@
 # Channel configuration for the seminar Fabric network (Fabric v3.1.5, V3_0).
+# Four independent domains Org1..Org4: each runs one peer (OrgNMSP) and one
+# orderer (OrgNOrdererMSP, separate keys/CA per role).
 # Top-level Capabilities.Channel is merged directly into
 # ChannelDefaults.Capabilities (sampleconfig/configtx.yaml:99,450-451);
 # there is deliberately no extra "Channel" nesting level and no global
@@ -6,28 +8,85 @@
 # OrdererEndpoints instead.
 
 Organizations:
-  - &OrdererOrg
-    Name: OrdererOrg
-    ID: OrdererMSP
-    MSPDir: crypto-config/ordererOrganizations/example.com/msp
-    Policies: &OrdererOrgPolicies
+  - &Org1OrdererOrg
+    Name: Org1Orderer
+    ID: Org1OrdererMSP
+    MSPDir: crypto-config/ordererOrganizations/org1.example.com/msp
+    Policies: &Org1OrdererOrgPolicies
       Readers:
         Type: Signature
-        Rule: "OR('OrdererMSP.member')"
+        Rule: "OR('Org1OrdererMSP.member')"
       Writers:
         Type: Signature
-        Rule: "OR('OrdererMSP.member')"
+        Rule: "OR('Org1OrdererMSP.member')"
       Admins:
         Type: Signature
-        Rule: "OR('OrdererMSP.admin')"
+        Rule: "OR('Org1OrdererMSP.admin')"
       Endorsement:
         Type: Signature
-        Rule: "OR('OrdererMSP.member')"
+        Rule: "OR('Org1OrdererMSP.member')"
     OrdererEndpoints:
-      - "orderer1.example.com:7050"
-      - "orderer2.example.com:7050"
-      - "orderer3.example.com:7050"
-      - "orderer4.example.com:7050"
+      - "orderer1.org1.example.com:7050"
+
+  - &Org2OrdererOrg
+    Name: Org2Orderer
+    ID: Org2OrdererMSP
+    MSPDir: crypto-config/ordererOrganizations/org2.example.com/msp
+    Policies: &Org2OrdererOrgPolicies
+      Readers:
+        Type: Signature
+        Rule: "OR('Org2OrdererMSP.member')"
+      Writers:
+        Type: Signature
+        Rule: "OR('Org2OrdererMSP.member')"
+      Admins:
+        Type: Signature
+        Rule: "OR('Org2OrdererMSP.admin')"
+      Endorsement:
+        Type: Signature
+        Rule: "OR('Org2OrdererMSP.member')"
+    OrdererEndpoints:
+      - "orderer2.org2.example.com:7050"
+
+  - &Org3OrdererOrg
+    Name: Org3Orderer
+    ID: Org3OrdererMSP
+    MSPDir: crypto-config/ordererOrganizations/org3.example.com/msp
+    Policies: &Org3OrdererOrgPolicies
+      Readers:
+        Type: Signature
+        Rule: "OR('Org3OrdererMSP.member')"
+      Writers:
+        Type: Signature
+        Rule: "OR('Org3OrdererMSP.member')"
+      Admins:
+        Type: Signature
+        Rule: "OR('Org3OrdererMSP.admin')"
+      Endorsement:
+        Type: Signature
+        Rule: "OR('Org3OrdererMSP.member')"
+    OrdererEndpoints:
+      - "orderer3.org3.example.com:7050"
+
+  - &Org4OrdererOrg
+    Name: Org4Orderer
+    ID: Org4OrdererMSP
+    MSPDir: crypto-config/ordererOrganizations/org4.example.com/msp
+    Policies: &Org4OrdererOrgPolicies
+      Readers:
+        Type: Signature
+        Rule: "OR('Org4OrdererMSP.member')"
+      Writers:
+        Type: Signature
+        Rule: "OR('Org4OrdererMSP.member')"
+      Admins:
+        Type: Signature
+        Rule: "OR('Org4OrdererMSP.admin')"
+      Endorsement:
+        Type: Signature
+        Rule: "OR('Org4OrdererMSP.member')"
+    OrdererEndpoints:
+      - "orderer4.org4.example.com:7050"
 
   - &Org1
     Name: Org1
@@ -47,10 +106,10 @@ Organizations:
         Type: Signature
         Rule: "OR('Org1MSP.member')"
     OrdererEndpoints:
-      - "orderer1.example.com:7050"
-      - "orderer2.example.com:7050"
-      - "orderer3.example.com:7050"
-      - "orderer4.example.com:7050"
+      - "orderer1.org1.example.com:7050"
+      - "orderer2.org2.example.com:7050"
+      - "orderer3.org3.example.com:7050"
+      - "orderer4.org4.example.com:7050"
     AnchorPeers:
       - Host: peer0.org1.example.com
         Port: 7051
@@ -73,10 +132,10 @@ Organizations:
         Type: Signature
         Rule: "OR('Org2MSP.member')"
     OrdererEndpoints:
-      - "orderer1.example.com:7050"
-      - "orderer2.example.com:7050"
-      - "orderer3.example.com:7050"
-      - "orderer4.example.com:7050"
+      - "orderer1.org1.example.com:7050"
+      - "orderer2.org2.example.com:7050"
+      - "orderer3.org3.example.com:7050"
+      - "orderer4.org4.example.com:7050"
     AnchorPeers:
       - Host: peer0.org2.example.com
         Port: 7051
@@ -99,10 +158,10 @@ Organizations:
         Type: Signature
         Rule: "OR('Org3MSP.member')"
     OrdererEndpoints:
-      - "orderer1.example.com:7050"
-      - "orderer2.example.com:7050"
-      - "orderer3.example.com:7050"
-      - "orderer4.example.com:7050"
+      - "orderer1.org1.example.com:7050"
+      - "orderer2.org2.example.com:7050"
+      - "orderer3.org3.example.com:7050"
+      - "orderer4.org4.example.com:7050"
     AnchorPeers:
       - Host: peer0.org3.example.com
         Port: 7051
@@ -125,10 +184,10 @@ Organizations:
         Type: Signature
         Rule: "OR('Org4MSP.member')"
     OrdererEndpoints:
-      - "orderer1.example.com:7050"
-      - "orderer2.example.com:7050"
-      - "orderer3.example.com:7050"
-      - "orderer4.example.com:7050"
+      - "orderer1.org1.example.com:7050"
+      - "orderer2.org2.example.com:7050"
+      - "orderer3.org3.example.com:7050"
+      - "orderer4.org4.example.com:7050"
     AnchorPeers:
       - Host: peer0.org4.example.com
         Port: 7051
@@ -172,22 +231,22 @@ Orderer: &OrdererDefaults
   MaxChannels: 0
   EtcdRaft:
     Consenters:
-      - Host: orderer1.example.com
+      - Host: orderer1.org1.example.com
         Port: 7050
-        ClientTLSCert: crypto-config/ordererOrganizations/example.com/orderers/orderer1.example.com/tls/server.crt
-        ServerTLSCert: crypto-config/ordererOrganizations/example.com/orderers/orderer1.example.com/tls/server.crt
-      - Host: orderer2.example.com
+        ClientTLSCert: crypto-config/ordererOrganizations/org1.example.com/orderers/orderer1.org1.example.com/tls/server.crt
+        ServerTLSCert: crypto-config/ordererOrganizations/org1.example.com/orderers/orderer1.org1.example.com/tls/server.crt
+      - Host: orderer2.org2.example.com
         Port: 7050
-        ClientTLSCert: crypto-config/ordererOrganizations/example.com/orderers/orderer2.example.com/tls/server.crt
-        ServerTLSCert: crypto-config/ordererOrganizations/example.com/orderers/orderer2.example.com/tls/server.crt
-      - Host: orderer3.example.com
+        ClientTLSCert: crypto-config/ordererOrganizations/org2.example.com/orderers/orderer2.org2.example.com/tls/server.crt
+        ServerTLSCert: crypto-config/ordererOrganizations/org2.example.com/orderers/orderer2.org2.example.com/tls/server.crt
+      - Host: orderer3.org3.example.com
         Port: 7050
-        ClientTLSCert: crypto-config/ordererOrganizations/example.com/orderers/orderer3.example.com/tls/server.crt
-        ServerTLSCert: crypto-config/ordererOrganizations/example.com/orderers/orderer3.example.com/tls/server.crt
-      - Host: orderer4.example.com
+        ClientTLSCert: crypto-config/ordererOrganizations/org3.example.com/orderers/orderer3.org3.example.com/tls/server.crt
+        ServerTLSCert: crypto-config/ordererOrganizations/org3.example.com/orderers/orderer3.org3.example.com/tls/server.crt
+      - Host: orderer4.org4.example.com
         Port: 7050
-        ClientTLSCert: crypto-config/ordererOrganizations/example.com/orderers/orderer4.example.com/tls/server.crt
-        ServerTLSCert: crypto-config/ordererOrganizations/example.com/orderers/orderer4.example.com/tls/server.crt
+        ClientTLSCert: crypto-config/ordererOrganizations/org4.example.com/orderers/orderer4.org4.example.com/tls/server.crt
+        ServerTLSCert: crypto-config/ordererOrganizations/org4.example.com/orderers/orderer4.org4.example.com/tls/server.crt
     Options:
       TickInterval: 500ms
       ElectionTick: 10
@@ -195,7 +254,6 @@ Orderer: &OrdererDefaults
       MaxInflightBlocks: 5
       SnapshotIntervalSize: 16 MB
   Organizations:
-    - *OrdererOrg
   Policies:
     Readers:
       Type: ImplicitMeta
@@ -233,7 +291,10 @@ Profiles:
       <<: *OrdererDefaults
       OrdererType: etcdraft
       Organizations:
-        - *OrdererOrg
+        - *Org1OrdererOrg
+        - *Org2OrdererOrg
+        - *Org3OrdererOrg
+        - *Org4OrdererOrg
     Application:
       <<: *ApplicationDefaults
       Organizations:
@@ -252,49 +313,52 @@ Profiles:
         AbsoluteMaxBytes: 10 MB
       ConsenterMapping:
         - ID: 1
-          Host: orderer1.example.com
+          Host: orderer1.org1.example.com
           Port: 7050
-          MSPID: OrdererMSP
-          Identity: crypto-config/ordererOrganizations/example.com/orderers/orderer1.example.com/msp/signcerts/orderer1.example.com-cert.pem
-          ClientTLSCert: crypto-config/ordererOrganizations/example.com/orderers/orderer1.example.com/tls/server.crt
-          ServerTLSCert: crypto-config/ordererOrganizations/example.com/orderers/orderer1.example.com/tls/server.crt
+          MSPID: Org1OrdererMSP
+          Identity: crypto-config/ordererOrganizations/org1.example.com/orderers/orderer1.org1.example.com/msp/signcerts/orderer1.org1.example.com-cert.pem
+          ClientTLSCert: crypto-config/ordererOrganizations/org1.example.com/orderers/orderer1.org1.example.com/tls/server.crt
+          ServerTLSCert: crypto-config/ordererOrganizations/org1.example.com/orderers/orderer1.org1.example.com/tls/server.crt
         - ID: 2
-          Host: orderer2.example.com
+          Host: orderer2.org2.example.com
           Port: 7050
-          MSPID: OrdererMSP
-          Identity: crypto-config/ordererOrganizations/example.com/orderers/orderer2.example.com/msp/signcerts/orderer2.example.com-cert.pem
-          ClientTLSCert: crypto-config/ordererOrganizations/example.com/orderers/orderer2.example.com/tls/server.crt
-          ServerTLSCert: crypto-config/ordererOrganizations/example.com/orderers/orderer2.example.com/tls/server.crt
+          MSPID: Org2OrdererMSP
+          Identity: crypto-config/ordererOrganizations/org2.example.com/orderers/orderer2.org2.example.com/msp/signcerts/orderer2.org2.example.com-cert.pem
+          ClientTLSCert: crypto-config/ordererOrganizations/org2.example.com/orderers/orderer2.org2.example.com/tls/server.crt
+          ServerTLSCert: crypto-config/ordererOrganizations/org2.example.com/orderers/orderer2.org2.example.com/tls/server.crt
         - ID: 3
-          Host: orderer3.example.com
+          Host: orderer3.org3.example.com
           Port: 7050
-          MSPID: OrdererMSP
-          Identity: crypto-config/ordererOrganizations/example.com/orderers/orderer3.example.com/msp/signcerts/orderer3.example.com-cert.pem
-          ClientTLSCert: crypto-config/ordererOrganizations/example.com/orderers/orderer3.example.com/tls/server.crt
-          ServerTLSCert: crypto-config/ordererOrganizations/example.com/orderers/orderer3.example.com/tls/server.crt
+          MSPID: Org3OrdererMSP
+          Identity: crypto-config/ordererOrganizations/org3.example.com/orderers/orderer3.org3.example.com/msp/signcerts/orderer3.org3.example.com-cert.pem
+          ClientTLSCert: crypto-config/ordererOrganizations/org3.example.com/orderers/orderer3.org3.example.com/tls/server.crt
+          ServerTLSCert: crypto-config/ordererOrganizations/org3.example.com/orderers/orderer3.org3.example.com/tls/server.crt
         - ID: 4
-          Host: orderer4.example.com
+          Host: orderer4.org4.example.com
           Port: 7050
-          MSPID: OrdererMSP
-          Identity: crypto-config/ordererOrganizations/example.com/orderers/orderer4.example.com/msp/signcerts/orderer4.example.com-cert.pem
-          ClientTLSCert: crypto-config/ordererOrganizations/example.com/orderers/orderer4.example.com/tls/server.crt
-          ServerTLSCert: crypto-config/ordererOrganizations/example.com/orderers/orderer4.example.com/tls/server.crt
+          MSPID: Org4OrdererMSP
+          Identity: crypto-config/ordererOrganizations/org4.example.com/orderers/orderer4.org4.example.com/msp/signcerts/orderer4.org4.example.com-cert.pem
+          ClientTLSCert: crypto-config/ordererOrganizations/org4.example.com/orderers/orderer4.org4.example.com/tls/server.crt
+          ServerTLSCert: crypto-config/ordererOrganizations/org4.example.com/orderers/orderer4.org4.example.com/tls/server.crt
       SmartBFT:
         RequestBatchMaxCount: 500
         RequestBatchMaxBytes: 10485760
         RequestBatchMaxInterval: 200ms
-        RequestForwardTimeout: 5s
-        RequestComplainTimeout: 20s
+        RequestForwardTimeout: 1s
+        RequestComplainTimeout: 2s
         RequestAutoRemoveTimeout: 3m0s
-        ViewChangeResendInterval: 5s
-        ViewChangeTimeout: 20s
-        LeaderHeartbeatTimeout: 1m0s
+        ViewChangeResendInterval: 500ms
+        ViewChangeTimeout: 3s
+        LeaderHeartbeatTimeout: 2s
         CollectTimeout: 1s
         IncomingMessageBufferSize: 200
         RequestPoolSize: 100000
-        LeaderHeartbeatCount: 10
+        LeaderHeartbeatCount: 2
       Organizations:
-        - *OrdererOrg
+        - *Org1OrdererOrg
+        - *Org2OrdererOrg
+        - *Org3OrdererOrg
+        - *Org4OrdererOrg
     Application:
       <<: *ApplicationDefaults
       Organizations:

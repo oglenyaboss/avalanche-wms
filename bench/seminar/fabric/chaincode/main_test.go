@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -25,10 +26,14 @@ import (
 // interface, which keeps accidental reliance on wider APIs loud.
 type mockStub struct {
 	shim.ChaincodeStubInterface
-	state map[string][]byte
+	state   map[string][]byte
+	failGet map[string]bool
 }
 
 func (m *mockStub) GetState(key string) ([]byte, error) {
+	if m.failGet != nil && m.failGet[key] {
+		return nil, errors.New("injected GetState failure for " + key)
+	}
 	v, ok := m.state[key]
 	if !ok {
 		return nil, nil

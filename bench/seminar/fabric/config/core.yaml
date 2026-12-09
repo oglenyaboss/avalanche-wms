@@ -51,6 +51,13 @@ peer:
       vscc:
         name: DefaultValidation
         library:
+  discovery:
+    enabled: true
+  gateway:
+    enabled: true
+    endorsementTimeout: 30s
+    broadcastTimeout: 30s
+    dialTimeout: 2m
   profile:
     enabled: false
   logging:
@@ -90,8 +97,8 @@ ledger:
   history:
     historyDatabase: leveldb
 operations:
-  listenAddress: 127.0.0.1:9443
+  listenAddress: 0.0.0.0:9443
   tls:
     enabled: false
 metrics:
-  provider: disabled
+  provider: prometheus
