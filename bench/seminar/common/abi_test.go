@@ -108,6 +108,48 @@ func eventTopic(sig string) common.Hash {
 	return crypto.Keccak256Hash([]byte(sig))
 }
 
+func TestUnpackGetKeyRealLayout160Bytes(t *testing.T) {
+	var qx, qy [32]byte
+	for i := range qx {
+		qx[i] = byte(i + 1)
+		qy[i] = byte(200 - i)
+	}
+	var orgID [16]byte
+	copy(orgID[:], []byte{0xde, 0xad, 0xbe, 0xef, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b})
+
+	// Real eth_call layout for getKey's single tuple return, built by hand:
+	// qx(32) | qy(32) | orgId bytes16 left-aligned word | role uint8 word | active bool word.
+	data := make([]byte, 0, 160)
+	data = append(data, qx[:]...)
+	data = append(data, qy[:]...)
+	data = append(data, wordBytes16(orgID)...)
+	data = append(data, wordUint(2)...)
+	data = append(data, wordUint(1)...)
+	if len(data) != 160 {
+		t.Fatalf("layout len=%d want 160", len(data))
+	}
+	got, err := UnpackGetKey(data)
+	if err != nil {
+		t.Fatalf("UnpackGetKey on real 160-byte response: %v", err)
+	}
+	if got.Qx != qx || got.Qy != qy || got.OrgId != orgID || got.Role != 2 || !got.Active {
+		t.Fatalf("decoded %+v want qx/qy/org role=2 active=true", got)
+	}
+
+	unknown := make([]byte, 160)
+	got, err = UnpackGetKey(unknown)
+	if err != nil {
+		t.Fatalf("unknown key zero tuple must decode: %v", err)
+	}
+	if got.Role != 0 || got.Active {
+		t.Fatalf("unknown key decoded as %+v", got)
+	}
+
+	if _, err := UnpackGetKey(data[:159]); err == nil {
+		t.Fatal("truncated getKey response must error")
+	}
+}
+
 func TestDecodeGoldenLogs(t *testing.T) {
 	wmsAddr := common.HexToAddress("0x1111111111111111111111111111111111111111")
 	registryAddr := common.HexToAddress("0x2222222222222222222222222222222222222222")

@@ -85,8 +85,7 @@ func PackGetKey(keyID [32]byte) ([]byte, error) {
 
 func UnpackGetKey(data []byte) (GetKeyResult, error) {
 	var out GetKeyResult
-	method := registryABI.Methods["getKey"]
-	values, err := method.Outputs.Unpack(data)
+	values, err := registryABI.Unpack("getKey", data)
 	if err != nil {
 		return out, err
 	}
@@ -100,9 +99,10 @@ func UnpackGetKey(data []byte) (GetKeyResult, error) {
 		Role   uint8
 		Active bool
 	}
-	var tuple keyTuple
-	if err := method.Outputs.Copy(&tuple, values); err != nil {
-		return out, err
+	converted := abi.ConvertType(values[0], new(keyTuple))
+	tuple, ok := converted.(*keyTuple)
+	if !ok || tuple == nil {
+		return out, fmt.Errorf("getKey: unexpected tuple type %T", converted)
 	}
 	out = GetKeyResult{Qx: tuple.Qx, Qy: tuple.Qy, OrgId: tuple.OrgId, Role: tuple.Role, Active: tuple.Active}
 	return out, nil
