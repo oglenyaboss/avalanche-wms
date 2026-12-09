@@ -1,0 +1,301 @@
+# Seminar Fabric network: Org1..Org4 (one peer each) + OrdererOrg
+# (orderer1..orderer4). Images hyperledger/fabric-{peer,orderer}:3.1.5.
+# Host ports are dynamic loopback ports ("127.0.0.1::7051"); fabric_up
+# records the allocated host ports in <runtime_dir>/ports.json for #123.
+# SEMINAR_RUNTIME_DIR (set by lib.sh) holds configtx.yaml/core.yaml/
+# orderer.yaml, crypto-config/ and channel-artifacts/ for this profile.
+# SEMINAR_PROJECT labels every container and volume for docker-lease
+# verify-clean; never touch containers/volumes of other projects.
+
+x-common-labels: &common-labels
+  seminar.bench: "true"
+  seminar.project: ${SEMINAR_PROJECT:-seminar-fabric}
+
+x-peer-env: &peer-env
+  CORE_PEER_TLS_ENABLED: "true"
+  CORE_PEER_PROFILE_ENABLED: "false"
+  CORE_PEER_GOSSIP_BOOTSTRAP: peer0.org1.example.com:7051,peer0.org2.example.com:7051,peer0.org3.example.com:7051,peer0.org4.example.com:7051
+  CORE_PEER_GOSSIP_USELEADERELECTION: "true"
+  CORE_PEER_VM_ENDPOINT: unix:///var/run/docker.sock
+  CORE_VM_DOCKER_HOSTCONFIG_NETWORKMODE: ${SEMINAR_PROJECT:-seminar-fabric}-fabric-net
+
+x-orderer-env: &orderer-env
+  ORDERER_GENERAL_LISTENADDRESS: 0.0.0.0
+  ORDERER_GENERAL_LISTENPORT: "7050"
+  ORDERER_GENERAL_TLS_ENABLED: "true"
+  ORDERER_ADMIN_LISTENADDRESS: 0.0.0.0:9443
+  ORDERER_ADMIN_TLS_ENABLED: "true"
+  ORDERER_GENERAL_BOOTSTRAPFILE: ""
+  ORDERER_FILELEDGER_LOCATION: /var/hyperledger/production/orderer
+
+services:
+  peer0-org1:
+    image: hyperledger/fabric-peer:3.1.5
+    hostname: peer0.org1.example.com
+    labels: *common-labels
+    environment:
+      <<: *peer-env
+      CORE_PEER_ADDRESS: peer0.org1.example.com:7051
+      CORE_PEER_ID: peer0.org1.example.com
+      CORE_PEER_GOSSIP_EXTERNALENDPOINT: peer0.org1.example.com:7051
+      CORE_PEER_LOCALMSPID: Org1MSP
+      CORE_PEER_MSPCONFIGPATH: ${SEMINAR_RUNTIME_DIR}/crypto-config/peerOrganizations/org1.example.com/peers/peer0.org1.example.com/msp
+      CORE_PEER_TLS_CERT_FILE: ${SEMINAR_RUNTIME_DIR}/crypto-config/peerOrganizations/org1.example.com/peers/peer0.org1.example.com/tls/server.crt
+      CORE_PEER_TLS_KEY_FILE: ${SEMINAR_RUNTIME_DIR}/crypto-config/peerOrganizations/org1.example.com/peers/peer0.org1.example.com/tls/server.key
+      CORE_PEER_TLS_ROOTCERT_FILE: ${SEMINAR_RUNTIME_DIR}/crypto-config/peerOrganizations/org1.example.com/peers/peer0.org1.example.com/tls/ca.crt
+    ports:
+      - "127.0.0.1::7051"
+    volumes:
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/crypto-config:${SEMINAR_RUNTIME_DIR}/crypto-config:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/crypto-config:/var/hyperledger/crypto:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/channel-artifacts:/var/hyperledger/channel-artifacts:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/core.yaml:/etc/hyperledger/fabric/core.yaml:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+      - peer0-org1-data:/var/hyperledger/production
+    networks:
+      fabric-net:
+        aliases: [peer0.org1.example.com]
+
+  peer0-org2:
+    image: hyperledger/fabric-peer:3.1.5
+    hostname: peer0.org2.example.com
+    labels: *common-labels
+    environment:
+      <<: *peer-env
+      CORE_PEER_ADDRESS: peer0.org2.example.com:7051
+      CORE_PEER_ID: peer0.org2.example.com
+      CORE_PEER_GOSSIP_EXTERNALENDPOINT: peer0.org2.example.com:7051
+      CORE_PEER_LOCALMSPID: Org2MSP
+      CORE_PEER_MSPCONFIGPATH: ${SEMINAR_RUNTIME_DIR}/crypto-config/peerOrganizations/org2.example.com/peers/peer0.org2.example.com/msp
+      CORE_PEER_TLS_CERT_FILE: ${SEMINAR_RUNTIME_DIR}/crypto-config/peerOrganizations/org2.example.com/peers/peer0.org2.example.com/tls/server.crt
+      CORE_PEER_TLS_KEY_FILE: ${SEMINAR_RUNTIME_DIR}/crypto-config/peerOrganizations/org2.example.com/peers/peer0.org2.example.com/tls/server.key
+      CORE_PEER_TLS_ROOTCERT_FILE: ${SEMINAR_RUNTIME_DIR}/crypto-config/peerOrganizations/org2.example.com/peers/peer0.org2.example.com/tls/ca.crt
+    ports:
+      - "127.0.0.1::7051"
+    volumes:
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/crypto-config:${SEMINAR_RUNTIME_DIR}/crypto-config:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/crypto-config:/var/hyperledger/crypto:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/channel-artifacts:/var/hyperledger/channel-artifacts:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/core.yaml:/etc/hyperledger/fabric/core.yaml:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+      - peer0-org2-data:/var/hyperledger/production
+    networks:
+      fabric-net:
+        aliases: [peer0.org2.example.com]
+
+  peer0-org3:
+    image: hyperledger/fabric-peer:3.1.5
+    hostname: peer0.org3.example.com
+    labels: *common-labels
+    environment:
+      <<: *peer-env
+      CORE_PEER_ADDRESS: peer0.org3.example.com:7051
+      CORE_PEER_ID: peer0.org3.example.com
+      CORE_PEER_GOSSIP_EXTERNALENDPOINT: peer0.org3.example.com:7051
+      CORE_PEER_LOCALMSPID: Org3MSP
+      CORE_PEER_MSPCONFIGPATH: ${SEMINAR_RUNTIME_DIR}/crypto-config/peerOrganizations/org3.example.com/peers/peer0.org3.example.com/msp
+      CORE_PEER_TLS_CERT_FILE: ${SEMINAR_RUNTIME_DIR}/crypto-config/peerOrganizations/org3.example.com/peers/peer0.org3.example.com/tls/server.crt
+      CORE_PEER_TLS_KEY_FILE: ${SEMINAR_RUNTIME_DIR}/crypto-config/peerOrganizations/org3.example.com/peers/peer0.org3.example.com/tls/server.key
+      CORE_PEER_TLS_ROOTCERT_FILE: ${SEMINAR_RUNTIME_DIR}/crypto-config/peerOrganizations/org3.example.com/peers/peer0.org3.example.com/tls/ca.crt
+    ports:
+      - "127.0.0.1::7051"
+    volumes:
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/crypto-config:${SEMINAR_RUNTIME_DIR}/crypto-config:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/crypto-config:/var/hyperledger/crypto:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/channel-artifacts:/var/hyperledger/channel-artifacts:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/core.yaml:/etc/hyperledger/fabric/core.yaml:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+      - peer0-org3-data:/var/hyperledger/production
+    networks:
+      fabric-net:
+        aliases: [peer0.org3.example.com]
+
+  peer0-org4:
+    image: hyperledger/fabric-peer:3.1.5
+    hostname: peer0.org4.example.com
+    labels: *common-labels
+    environment:
+      <<: *peer-env
+      CORE_PEER_ADDRESS: peer0.org4.example.com:7051
+      CORE_PEER_ID: peer0.org4.example.com
+      CORE_PEER_GOSSIP_EXTERNALENDPOINT: peer0.org4.example.com:7051
+      CORE_PEER_LOCALMSPID: Org4MSP
+      CORE_PEER_MSPCONFIGPATH: ${SEMINAR_RUNTIME_DIR}/crypto-config/peerOrganizations/org4.example.com/peers/peer0.org4.example.com/msp
+      CORE_PEER_TLS_CERT_FILE: ${SEMINAR_RUNTIME_DIR}/crypto-config/peerOrganizations/org4.example.com/peers/peer0.org4.example.com/tls/server.crt
+      CORE_PEER_TLS_KEY_FILE: ${SEMINAR_RUNTIME_DIR}/crypto-config/peerOrganizations/org4.example.com/peers/peer0.org4.example.com/tls/server.key
+      CORE_PEER_TLS_ROOTCERT_FILE: ${SEMINAR_RUNTIME_DIR}/crypto-config/peerOrganizations/org4.example.com/peers/peer0.org4.example.com/tls/ca.crt
+    ports:
+      - "127.0.0.1::7051"
+    volumes:
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/crypto-config:${SEMINAR_RUNTIME_DIR}/crypto-config:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/crypto-config:/var/hyperledger/crypto:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/channel-artifacts:/var/hyperledger/channel-artifacts:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/core.yaml:/etc/hyperledger/fabric/core.yaml:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+      - peer0-org4-data:/var/hyperledger/production
+    networks:
+      fabric-net:
+        aliases: [peer0.org4.example.com]
+
+  orderer1:
+    image: hyperledger/fabric-orderer:3.1.5
+    hostname: orderer1.example.com
+    labels: *common-labels
+    environment:
+      <<: *orderer-env
+      ORDERER_GENERAL_LOCALMSPID: OrdererMSP
+      ORDERER_GENERAL_LOCALMSPDIR: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer1.example.com/msp
+      ORDERER_GENERAL_TLS_CERTIFICATE: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer1.example.com/tls/server.crt
+      ORDERER_GENERAL_TLS_PRIVATEKEY: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer1.example.com/tls/server.key
+      ORDERER_GENERAL_TLS_ROOTCAS: "[/var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer1.example.com/tls/ca.crt]"
+      ORDERER_GENERAL_TLS_CLIENTROOTCAS: "[/var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer1.example.com/tls/ca.crt]"
+      ORDERER_ADMIN_TLS_CERTIFICATE: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer1.example.com/tls/server.crt
+      ORDERER_ADMIN_TLS_PRIVATEKEY: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer1.example.com/tls/server.key
+      ORDERER_ADMIN_TLS_CLIENTROOTCAS: "[/var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer1.example.com/msp/cacerts/ca.example.com-cert.pem]"
+    ports:
+      - "127.0.0.1::7050"
+    volumes:
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/crypto-config:${SEMINAR_RUNTIME_DIR}/crypto-config:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/crypto-config:/var/hyperledger/crypto:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/channel-artifacts:/var/hyperledger/channel-artifacts:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/orderer.yaml:/etc/hyperledger/fabric/orderer.yaml:ro
+      - orderer1-data:/var/hyperledger/production
+    networks:
+      fabric-net:
+        aliases: [orderer1.example.com]
+
+  orderer2:
+    image: hyperledger/fabric-orderer:3.1.5
+    hostname: orderer2.example.com
+    labels: *common-labels
+    environment:
+      <<: *orderer-env
+      ORDERER_GENERAL_LOCALMSPID: OrdererMSP
+      ORDERER_GENERAL_LOCALMSPDIR: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer2.example.com/msp
+      ORDERER_GENERAL_TLS_CERTIFICATE: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer2.example.com/tls/server.crt
+      ORDERER_GENERAL_TLS_PRIVATEKEY: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer2.example.com/tls/server.key
+      ORDERER_GENERAL_TLS_ROOTCAS: "[/var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer2.example.com/tls/ca.crt]"
+      ORDERER_GENERAL_TLS_CLIENTROOTCAS: "[/var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer2.example.com/tls/ca.crt]"
+      ORDERER_ADMIN_TLS_CERTIFICATE: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer2.example.com/tls/server.crt
+      ORDERER_ADMIN_TLS_PRIVATEKEY: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer2.example.com/tls/server.key
+      ORDERER_ADMIN_TLS_CLIENTROOTCAS: "[/var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer2.example.com/msp/cacerts/ca.example.com-cert.pem]"
+    ports:
+      - "127.0.0.1::7050"
+    volumes:
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/crypto-config:${SEMINAR_RUNTIME_DIR}/crypto-config:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/crypto-config:/var/hyperledger/crypto:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/channel-artifacts:/var/hyperledger/channel-artifacts:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/orderer.yaml:/etc/hyperledger/fabric/orderer.yaml:ro
+      - orderer2-data:/var/hyperledger/production
+    networks:
+      fabric-net:
+        aliases: [orderer2.example.com]
+
+  orderer3:
+    image: hyperledger/fabric-orderer:3.1.5
+    hostname: orderer3.example.com
+    labels: *common-labels
+    environment:
+      <<: *orderer-env
+      ORDERER_GENERAL_LOCALMSPID: OrdererMSP
+      ORDERER_GENERAL_LOCALMSPDIR: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer3.example.com/msp
+      ORDERER_GENERAL_TLS_CERTIFICATE: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer3.example.com/tls/server.crt
+      ORDERER_GENERAL_TLS_PRIVATEKEY: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer3.example.com/tls/server.key
+      ORDERER_GENERAL_TLS_ROOTCAS: "[/var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer3.example.com/tls/ca.crt]"
+      ORDERER_GENERAL_TLS_CLIENTROOTCAS: "[/var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer3.example.com/tls/ca.crt]"
+      ORDERER_ADMIN_TLS_CERTIFICATE: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer3.example.com/tls/server.crt
+      ORDERER_ADMIN_TLS_PRIVATEKEY: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer3.example.com/tls/server.key
+      ORDERER_ADMIN_TLS_CLIENTROOTCAS: "[/var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer3.example.com/msp/cacerts/ca.example.com-cert.pem]"
+    ports:
+      - "127.0.0.1::7050"
+    volumes:
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/crypto-config:${SEMINAR_RUNTIME_DIR}/crypto-config:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/crypto-config:/var/hyperledger/crypto:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/channel-artifacts:/var/hyperledger/channel-artifacts:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/orderer.yaml:/etc/hyperledger/fabric/orderer.yaml:ro
+      - orderer3-data:/var/hyperledger/production
+    networks:
+      fabric-net:
+        aliases: [orderer3.example.com]
+
+  orderer4:
+    image: hyperledger/fabric-orderer:3.1.5
+    hostname: orderer4.example.com
+    labels: *common-labels
+    environment:
+      <<: *orderer-env
+      ORDERER_GENERAL_LOCALMSPID: OrdererMSP
+      ORDERER_GENERAL_LOCALMSPDIR: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer4.example.com/msp
+      ORDERER_GENERAL_TLS_CERTIFICATE: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer4.example.com/tls/server.crt
+      ORDERER_GENERAL_TLS_PRIVATEKEY: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer4.example.com/tls/server.key
+      ORDERER_GENERAL_TLS_ROOTCAS: "[/var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer4.example.com/tls/ca.crt]"
+      ORDERER_GENERAL_TLS_CLIENTROOTCAS: "[/var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer4.example.com/tls/ca.crt]"
+      ORDERER_ADMIN_TLS_CERTIFICATE: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer4.example.com/tls/server.crt
+      ORDERER_ADMIN_TLS_PRIVATEKEY: /var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer4.example.com/tls/server.key
+      ORDERER_ADMIN_TLS_CLIENTROOTCAS: "[/var/hyperledger/crypto/ordererOrganizations/example.com/orderers/orderer4.example.com/msp/cacerts/ca.example.com-cert.pem]"
+    ports:
+      - "127.0.0.1::7050"
+    volumes:
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/crypto-config:${SEMINAR_RUNTIME_DIR}/crypto-config:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/crypto-config:/var/hyperledger/crypto:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/channel-artifacts:/var/hyperledger/channel-artifacts:ro
+      - ${SEMINAR_RUNTIME_DIR:?SEMINAR_RUNTIME_DIR required}/orderer.yaml:/etc/hyperledger/fabric/orderer.yaml:ro
+      - orderer4-data:/var/hyperledger/production
+    networks:
+      fabric-net:
+        aliases: [orderer4.example.com]
+
+  # Optional netem sidecars (profile "netem"): share the netns of one peer
+  # each so bench/seminar/scripts/netem.sh can tc-delay that peer. They are
+  # never started in kill1 mode (docker kill/start recreates the netns).
+  netem-peer0-org1:
+    image: ubuntu:24.04
+    profiles: [netem]
+    network_mode: service:peer0-org1
+    labels: *common-labels
+    depends_on: [peer0-org1]
+    command: ["sleep", "infinity"]
+  netem-peer0-org2:
+    image: ubuntu:24.04
+    profiles: [netem]
+    network_mode: service:peer0-org2
+    labels: *common-labels
+    depends_on: [peer0-org2]
+    command: ["sleep", "infinity"]
+  netem-peer0-org3:
+    image: ubuntu:24.04
+    profiles: [netem]
+    network_mode: service:peer0-org3
+    labels: *common-labels
+    depends_on: [peer0-org3]
+    command: ["sleep", "infinity"]
+  netem-peer0-org4:
+    image: ubuntu:24.04
+    profiles: [netem]
+    network_mode: service:peer0-org4
+    labels: *common-labels
+    depends_on: [peer0-org4]
+    command: ["sleep", "infinity"]
+
+networks:
+  fabric-net:
+    name: ${SEMINAR_PROJECT:-seminar-fabric}-fabric-net
+    labels: *common-labels
+
+volumes:
+  peer0-org1-data:
+    labels: *common-labels
+  peer0-org2-data:
+    labels: *common-labels
+  peer0-org3-data:
+    labels: *common-labels
+  peer0-org4-data:
+    labels: *common-labels
+  orderer1-data:
+    labels: *common-labels
+  orderer2-data:
+    labels: *common-labels
+  orderer3-data:
+    labels: *common-labels
+  orderer4-data:
+    labels: *common-labels

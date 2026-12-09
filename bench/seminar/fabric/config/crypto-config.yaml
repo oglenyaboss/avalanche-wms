@@ -1,0 +1,47 @@
+# Crypto material layout for the seminar Fabric network:
+# 4 peer organizations (Org1..Org4, one peer0 + one admin each) and one
+# orderer organization (OrdererOrg, orderer1..orderer4 + one admin).
+# Generated material lives only under bench/seminar/.runtime/<project>/.
+# EnableNodeOUs is required so peer/client/admin certs classify into the
+# OrgXMSP.peer/.member/.admin principals used by the endorsement policy.
+PeerOrgs:
+  - Name: Org1
+    EnableNodeOUs: true
+    Domain: org1.example.com
+    Template:
+      Count: 1
+    Users:
+      Count: 1
+  - Name: Org2
+    EnableNodeOUs: true
+    Domain: org2.example.com
+    Template:
+      Count: 1
+    Users:
+      Count: 1
+  - Name: Org3
+    EnableNodeOUs: true
+    Domain: org3.example.com
+    Template:
+      Count: 1
+    Users:
+      Count: 1
+  - Name: Org4
+    EnableNodeOUs: true
+    Domain: org4.example.com
+    Template:
+      Count: 1
+    Users:
+      Count: 1
+
+OrdererOrgs:
+  - Name: OrdererOrg
+    EnableNodeOUs: true
+    Domain: example.com
+    Specs:
+      - Hostname: orderer1
+      - Hostname: orderer2
+      - Hostname: orderer3
+      - Hostname: orderer4
+    Users:
+      Count: 1

@@ -1,0 +1,80 @@
+# Orderer overrides. The compose environment (ORDERER_*) takes precedence;
+# this file is mounted over /etc/hyperledger/fabric/orderer.yaml in orderer
+# containers. JB: no bootstrap/genesis file is configured - channels are
+# created through the channel participation API (osnadmin channel join).
+General:
+  ListenAddress: 0.0.0.0
+  ListenPort: 7050
+  TLS:
+    Enabled: false
+    PrivateKey: ""
+    Certificate: ""
+    RootCAs: []
+    ClientAuthRequired: false
+    ClientRootCAs: []
+  Keepalive:
+    ServerMinInterval: 60s
+    ServerInterval: 7200s
+    ServerTimeout: 20s
+  Cluster:
+    SendBufferSize: 100
+    ClientCertificate: ""
+    ClientPrivateKey: ""
+    ListenPort:
+    ListenAddress:
+    ServerCertificate: ""
+    ServerPrivateKey: ""
+    ReplicationPolicy:
+  LocalMSPDir: ""
+  LocalMSPID: ""
+  Profile:
+    Enabled: false
+    Address: 0.0.0.0:6060
+  BCCSP:
+    Default: SW
+    SW:
+      Hash: SHA2
+      Security: 256
+      FileKeyStore:
+        KeyStore:
+    PKCS11:
+      Library:
+      Label:
+      Pin:
+      Hash:
+      Security: 256
+      FileKeyStore:
+        KeyStore:
+  Authentication:
+    TimeWindow: 15m
+FileLedger:
+  Location: /var/hyperledger/production/orderer
+Operations:
+  ListenAddress: 127.0.0.1:8443
+  TLS:
+    Enabled: false
+    Certificate: ""
+    PrivateKey: ""
+    ClientAuthRequired: false
+    ClientRootCAs: []
+Metrics:
+  Provider: disabled
+  Statsd:
+    Network: udp
+    Address: 127.0.0.1:8125
+    WriteInterval: 30s
+    Prefix: ""
+Admin:
+  ListenAddress: 127.0.0.1:9443
+  TLS:
+    Enabled: true
+    Certificate: ""
+    PrivateKey: ""
+    ClientAuthRequired: true
+    ClientRootCAs: []
+ChannelParticipation:
+  Enabled: true
+  MaxRequestBodySize: 1 MB
+Consensus:
+  WALDir: /var/hyperledger/production/orderer/etcdraft/wal
+  SnapDir: /var/hyperledger/production/orderer/etcdraft/snapshot

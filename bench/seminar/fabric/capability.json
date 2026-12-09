@@ -1,0 +1,27 @@
+{
+  "status": "ready",
+  "fabric_version": "3.1.5",
+  "checked_at_sha": "2ac3bac",
+  "project": "seminar-fabric-preflight",
+  "channel_id": "warehouse",
+  "chaincode": "seminar",
+  "endorsement_policy": "OutOf(3, 'Org1MSP.peer', 'Org2MSP.peer', 'Org3MSP.peer', 'Org4MSP.peer')",
+  "profiles": {
+    "raft": {
+      "ready": true,
+      "consensus": "etcdraft",
+      "peers": 4,
+      "orderers": 4
+    },
+    "smartbft": {
+      "ready": true,
+      "consensus": "BFT",
+      "peers": 4,
+      "orderers": 4
+    }
+  },
+  "raft_ready": true,
+  "smartbft_ready": true,
+  "failed_phase": null,
+  "reason": null
+}
