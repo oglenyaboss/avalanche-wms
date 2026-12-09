@@ -5,6 +5,7 @@ DRY_RUN=0
 IFACE="${NETEM_IFACE:-eth0}"
 PING_COUNT="${NETEM_PING_COUNT:-5}"
 PING_TIMEOUT="${NETEM_PING_TIMEOUT_SEC:-2}"
+TIMEOUT_GRACE_SEC="${NETEM_TIMEOUT_GRACE_SEC:-5}"
 
 usage() {
     echo "usage: netem.sh [--dry-run] apply-rtt50 <sidecars...> | apply-slow200 <slow> <peer> | clear <sidecars...> | kill1-cycle <target> <peer> <trace_start_file> <offset_sec> <duration_sec> <out_fault_json>" >&2
@@ -27,11 +28,11 @@ now_ms() {
 bounded() {
     local secs="$1"
     shift
-    if command -v timeout >/dev/null 2>&1; then
-        timeout "$secs" "$@"
-    else
-        "$@"
+    if ! command -v timeout >/dev/null 2>&1; then
+        echo "netem.sh: GNU timeout is required for bounded execution" >&2
+        return 127
     fi
+    timeout -k "${TIMEOUT_GRACE_SEC}s" "${secs}s" "$@"
 }
 
 docker_exec_bounded() {
@@ -68,18 +69,24 @@ ping_avg_ms() {
 }
 
 emit_netem_json() {
-    local fault_type="$1" delay_ms="$2" expected_rtt="$3" before="$4" during="$5" after="$6"
-    shift 6
-    local sidecars_json
+    local fault_type="$1" delay_ms="$2" expected_rtt="$3" before="$4" during="$5" after="$6" error_msg="$7"
+    shift 7
+    local sidecars_json error_json
     sidecars_json="$(json_array "$@")"
+    if [ -n "$error_msg" ]; then
+        error_json="\"$(json_escape "$error_msg")\""
+    else
+        error_json="null"
+    fi
     local json
-    json="$(printf '{"fault_type":"%s","dry_run":%s,"netem_delay_ms":%s,"netem_expected_rtt_added_ms":%s,"netem_rtt_before_ms":%s,"netem_rtt_during_ms":%s,"netem_rtt_after_ms":%s,"netem_sidecars":%s}' \
+    json="$(printf '{"fault_type":"%s","dry_run":%s,"netem_delay_ms":%s,"netem_expected_rtt_added_ms":%s,"netem_rtt_before_ms":%s,"netem_rtt_during_ms":%s,"netem_rtt_after_ms":%s,"error":%s,"netem_sidecars":%s}' \
         "$(json_escape "$fault_type")" "$([ "$DRY_RUN" = "1" ] && echo true || echo false)" \
         "$([ -n "$delay_ms" ] && echo "$delay_ms" || echo null)" \
         "$([ -n "$expected_rtt" ] && echo "$expected_rtt" || echo null)" \
         "$([ -n "$before" ] && echo "$before" || echo null)" \
         "$([ -n "$during" ] && echo "$during" || echo null)" \
         "$([ -n "$after" ] && echo "$after" || echo null)" \
+        "$error_json" \
         "$sidecars_json")"
     printf '%s\n' "$json"
     if [ -n "${NETEM_FAULT_JSON:-}" ] && [ "$DRY_RUN" != "1" ]; then
@@ -94,18 +101,28 @@ tc_replace() {
 
 tc_delete() {
     local sidecar="$1"
-    docker_exec_bounded "$sidecar" tc qdisc del dev "$IFACE" root || true
+    docker_exec_bounded "$sidecar" tc qdisc del dev "$IFACE" root
 }
 
-tc_has_netem() {
+tc_state() {
     local sidecar="$1" out
-    out="$(docker_exec_bounded "$sidecar" tc qdisc show dev "$IFACE" 2>/dev/null)" || return 1
-    printf '%s' "$out" | grep -q netem
+    out="$(docker_exec_bounded "$sidecar" tc qdisc show dev "$IFACE" 2>/dev/null)" || return 2
+    if printf '%s' "$out" | grep -q netem; then
+        return 0
+    fi
+    return 1
+}
+
+tc_rollback() {
+    local s
+    for s in "$@"; do
+        tc_delete "$s" || true
+    done
 }
 
 apply_rtt50() {
-    if [ "$#" -lt 1 ]; then
-        echo "apply-rtt50 requires at least one sidecar" >&2
+    if [ "$#" -lt 2 ]; then
+        echo "apply-rtt50 requires at least two sidecars (measurement pair)" >&2
         return 2
     fi
     if [ "$DRY_RUN" = "1" ]; then
@@ -114,27 +131,41 @@ apply_rtt50() {
             cmds="${cmds}docker exec ${s} tc qdisc replace dev ${IFACE} root netem delay 25ms; "
         done
         echo "dry-run apply-rtt50 delay=25ms per_node_delay=25ms expected_rtt_added_ms=50 commands: ${cmds}"
-        emit_netem_json "rtt50" 25 50 "" "" "" "$@"
+        emit_netem_json "rtt50" 25 50 "" "" "" "" "$@"
         return 0
     fi
-    local before="" during=""
-    if [ "$#" -ge 2 ]; then
-        before="$(ping_avg_ms "$1" "$2" || true)"
+    local before during
+    if ! before="$(ping_avg_ms "$1" "$2")"; then
+        echo "netem.sh: ping before apply-rtt50 failed (${1} -> ${2})" >&2
+        emit_netem_json "rtt50" 25 50 "" "" "" "ping_before_failed" "$@"
+        return 1
     fi
     local s
     for s in "$@"; do
-        tc_replace "$s" 25 || return 1
-    done
-    for s in "$@"; do
-        if ! tc_has_netem "$s"; then
-            echo "netem.sh: netem qdisc not present on $s after apply-rtt50" >&2
+        if ! tc_replace "$s" 25; then
+            echo "netem.sh: tc replace failed on $s" >&2
+            tc_rollback "$@"
+            emit_netem_json "rtt50" 25 50 "$before" "" "" "tc_apply_failed" "$@"
             return 1
         fi
     done
-    if [ "$#" -ge 2 ]; then
-        during="$(ping_avg_ms "$1" "$2" || true)"
+    for s in "$@"; do
+        tc_state "$s"
+        local rc=$?
+        if [ "$rc" != "0" ]; then
+            echo "netem.sh: netem qdisc not confirmed on $s after apply-rtt50 (state rc=${rc})" >&2
+            tc_rollback "$@"
+            emit_netem_json "rtt50" 25 50 "$before" "" "" "tc_verify_failed" "$@"
+            return 1
+        fi
+    done
+    if ! during="$(ping_avg_ms "$1" "$2")"; then
+        echo "netem.sh: ping during apply-rtt50 failed (${1} -> ${2})" >&2
+        tc_rollback "$@"
+        emit_netem_json "rtt50" 25 50 "$before" "" "" "ping_during_failed" "$@"
+        return 1
     fi
-    emit_netem_json "rtt50" 25 50 "$before" "$during" "" "$@"
+    emit_netem_json "rtt50" 25 50 "$before" "$during" "" "" "$@"
 }
 
 apply_slow200() {
@@ -145,18 +176,35 @@ apply_slow200() {
     local slow="$1" peer="$2"
     if [ "$DRY_RUN" = "1" ]; then
         echo "dry-run apply-slow200 delay=200ms expected_rtt_added_ms=200 commands: docker exec ${slow} tc qdisc replace dev ${IFACE} root netem delay 200ms"
-        emit_netem_json "slow200" 200 200 "" "" "" "$slow" "$peer"
+        emit_netem_json "slow200" 200 200 "" "" "" "" "$slow" "$peer"
         return 0
     fi
     local before during
-    before="$(ping_avg_ms "$peer" "$slow" || true)"
-    tc_replace "$slow" 200 || return 1
-    if ! tc_has_netem "$slow"; then
-        echo "netem.sh: netem qdisc not present on $slow after apply-slow200" >&2
+    if ! before="$(ping_avg_ms "$peer" "$slow")"; then
+        echo "netem.sh: ping before apply-slow200 failed (${peer} -> ${slow})" >&2
+        emit_netem_json "slow200" 200 200 "" "" "" "ping_before_failed" "$slow" "$peer"
         return 1
     fi
-    during="$(ping_avg_ms "$peer" "$slow" || true)"
-    emit_netem_json "slow200" 200 200 "$before" "$during" "" "$slow" "$peer"
+    if ! tc_replace "$slow" 200; then
+        echo "netem.sh: tc replace failed on $slow" >&2
+        emit_netem_json "slow200" 200 200 "$before" "" "" "tc_apply_failed" "$slow" "$peer"
+        return 1
+    fi
+    tc_state "$slow"
+    local rc=$?
+    if [ "$rc" != "0" ]; then
+        echo "netem.sh: netem qdisc not confirmed on $slow after apply-slow200 (state rc=${rc})" >&2
+        tc_delete "$slow" || true
+        emit_netem_json "slow200" 200 200 "$before" "" "" "tc_verify_failed" "$slow" "$peer"
+        return 1
+    fi
+    if ! during="$(ping_avg_ms "$peer" "$slow")"; then
+        echo "netem.sh: ping during apply-slow200 failed (${peer} -> ${slow})" >&2
+        tc_delete "$slow" || true
+        emit_netem_json "slow200" 200 200 "$before" "" "" "ping_during_failed" "$slow" "$peer"
+        return 1
+    fi
+    emit_netem_json "slow200" 200 200 "$before" "$during" "" "" "$slow" "$peer"
 }
 
 clear_netem() {
@@ -170,28 +218,44 @@ clear_netem() {
             cmds="${cmds}docker exec ${s} tc qdisc del dev ${IFACE} root; "
         done
         echo "dry-run clear commands: ${cmds}"
-        emit_netem_json "clear" "" "" "" "" "" "$@"
+        emit_netem_json "clear" "" "" "" "" "" "" "$@"
         return 0
     fi
-    local s
+    local s rc failed=0 fail_error=""
     for s in "$@"; do
-        tc_delete "$s"
+        if ! tc_delete "$s"; then
+            echo "netem.sh: tc qdisc del failed on $s" >&2
+            failed=1
+            fail_error="tc_delete_failed"
+        fi
     done
     for s in "$@"; do
-        if tc_has_netem "$s"; then
+        tc_state "$s"
+        rc=$?
+        if [ "$rc" = "2" ]; then
+            echo "netem.sh: cannot inspect qdisc on $s after clear" >&2
+            failed=1
+            fail_error="tc_inspect_failed"
+        elif [ "$rc" = "0" ]; then
             echo "netem.sh: netem qdisc still present on $s after clear" >&2
-            return 1
+            failed=1
+            fail_error="tc_still_present"
         fi
     done
     local after=""
-    if [ "$#" -ge 2 ]; then
-        after="$(ping_avg_ms "$1" "$2" || true)"
+    if [ "$#" -ge 2 ] && [ "$failed" = "0" ]; then
+        if ! after="$(ping_avg_ms "$1" "$2")"; then
+            echo "netem.sh: ping after clear failed (${1} -> ${2})" >&2
+            failed=1
+            fail_error="ping_after_failed"
+        fi
     fi
-    emit_netem_json "clear" "" "" "" "" "$after" "$@"
+    emit_netem_json "clear" "" "" "" "" "$after" "$fail_error" "$@"
+    return "$failed"
 }
 
 rpc_block_height() {
-    local url="${KILL1_RPC_URL:-}"
+    local url="$1"
     if [ -z "$url" ]; then
         return 1
     fi
@@ -211,37 +275,64 @@ container_running() {
     [ "$state" = "true" ]
 }
 
-loss_probe_healthy() {
-    local target="$1" peer="$2"
+loss_probe_status() {
+    local target="$1" peer="$2" rpc_reachable_before="$3" rc
     if [ -n "${KILL1_LOSS_PROBE_CMD:-}" ]; then
         bounded "${KILL1_PROBE_TIMEOUT_SEC:-10}" bash -c "$KILL1_LOSS_PROBE_CMD" >/dev/null 2>&1
-        return $?
+        rc=$?
+        if [ "$rc" = "0" ]; then
+            return 0
+        elif [ "$rc" = "1" ]; then
+            return 1
+        fi
+        return 2
     fi
     if [ -n "${KILL1_RPC_URL:-}" ]; then
-        rpc_block_height >/dev/null 2>&1
-        return $?
+        if [ "$rpc_reachable_before" != "1" ]; then
+            return 2
+        fi
+        if rpc_block_height "${KILL1_RPC_URL}" >/dev/null 2>&1; then
+            return 0
+        fi
+        return 1
     fi
     bounded 10 docker exec "$peer" ping -c 1 -W 1 "$target" >/dev/null 2>&1
+    rc=$?
+    if [ "$rc" = "0" ]; then
+        return 0
+    elif [ "$rc" = "1" ]; then
+        return 1
+    fi
+    return 2
 }
 
-resync_probe_ready() {
-    local target="$1" peer="$2" height_before="$3"
+resync_probe_status() {
+    local target="$1" height_before="$2" rc
     if [ -n "${KILL1_RESYNC_PROBE_CMD:-}" ]; then
         bounded "${KILL1_PROBE_TIMEOUT_SEC:-10}" bash -c "$KILL1_RESYNC_PROBE_CMD" >/dev/null 2>&1
-        return $?
+        rc=$?
+        if [ "$rc" = "0" ]; then
+            return 0
+        fi
+        return 1
+    fi
+    if [ -z "${KILL1_RPC_URL:-}" ] || [ -z "${KILL1_PEER_RPC_URL:-}" ]; then
+        return 2
     fi
     if ! container_running "$target"; then
         return 1
     fi
-    if [ -n "${KILL1_RPC_URL:-}" ]; then
-        local height
-        height="$(rpc_block_height)" || return 1
-        if [ -n "$height_before" ] && [ "$height" -lt "$height_before" ]; then
-            return 1
-        fi
+    local height peer_height tol
+    height="$(rpc_block_height "${KILL1_RPC_URL}")" || return 1
+    peer_height="$(rpc_block_height "${KILL1_PEER_RPC_URL}")" || return 1
+    tol="${KILL1_CATCHUP_BLOCK_TOLERANCE:-1}"
+    if [ -n "$height_before" ] && [ "$height" -lt "$height_before" ]; then
+        return 1
+    fi
+    if [ "$height" -ge $((peer_height - tol)) ]; then
         return 0
     fi
-    bounded 10 docker exec "$peer" ping -c 1 -W 1 "$target" >/dev/null 2>&1
+    return 1
 }
 
 fmt_opt() { if [ -n "$1" ]; then printf '%s' "$1"; else printf 'null'; fi; }
@@ -323,55 +414,103 @@ kill1_cycle() {
     fi
 
     local signal_ms=$((trace_start_ms + offset_sec * 1000))
-    local height_before=""
-    height_before="$(rpc_block_height || true)"
 
     sleep_until_ms "$signal_ms"
 
-    bounded "${KILL1_DOCKER_TIMEOUT_SEC:-30}" docker kill -s SIGKILL "$target" >/dev/null 2>&1 || true
-    local stop_ms
-    stop_ms="$(now_ms)"
+    local height_before="" rpc_reachable_before=0
+    if [ -n "${KILL1_RPC_URL:-}" ]; then
+        if height_before="$(rpc_block_height "${KILL1_RPC_URL}")"; then
+            rpc_reachable_before=1
+        else
+            height_before=""
+        fi
+    fi
 
-    local loss_ms=""
-    local loss_deadline_ms=$((stop_ms + duration_sec * 1000 + 30000))
-    while [ -z "$loss_ms" ]; do
-        if ! loss_probe_healthy "$target" "$peer"; then
-            loss_ms="$(now_ms)"
-            break
+    local docker_timeout="${KILL1_DOCKER_TIMEOUT_SEC:-30}"
+    local kill_rc=0
+    bounded "$docker_timeout" docker kill -s SIGKILL "$target" >/dev/null 2>&1 || kill_rc=$?
+    local stop_ms=""
+    if [ "$kill_rc" = "0" ] && ! container_running "$target"; then
+        stop_ms="$(now_ms)"
+    else
+        echo "kill1-cycle: SIGKILL not delivered to ${target} (rc=${kill_rc}, running=$(container_running "$target" && echo yes || echo no))" >&2
+        if ! container_running "$target"; then
+            bounded "$docker_timeout" docker start "$target" >/dev/null 2>&1 || true
         fi
-        if [ "$(now_ms)" -ge "$loss_deadline_ms" ]; then
-            break
-        fi
-        sleep "${KILL1_POLL_INTERVAL_SEC:-0.5}"
-    done
+        write_fault_json "$out_json" "$signal_ms" "" "" "" "" "kill_not_delivered"
+        return 1
+    fi
 
     local start_target_ms=$((stop_ms + duration_sec * 1000))
-    sleep_until_ms "$start_target_ms"
-    bounded "${KILL1_DOCKER_TIMEOUT_SEC:-30}" docker start "$target" >/dev/null 2>&1 || true
-    local start_ms
-    start_ms="$(now_ms)"
-
-    local resync_ms=""
-    local resync_timeout="${KILL1_RESYNC_TIMEOUT_SEC:-180}"
-    local resync_deadline_ms=$((start_ms + resync_timeout * 1000))
-    while [ -z "$resync_ms" ]; do
-        if resync_probe_ready "$target" "$peer" "$height_before"; then
-            resync_ms="$(now_ms)"
+    local loss_ms="" loss_unavailable=0 probe_rc
+    while [ -z "$loss_ms" ] && [ "$(now_ms)" -lt "$start_target_ms" ]; do
+        loss_probe_status "$target" "$peer" "$rpc_reachable_before"
+        probe_rc=$?
+        if [ "$probe_rc" = "1" ]; then
+            loss_ms="$(now_ms)"
+            break
+        elif [ "$probe_rc" = "2" ]; then
+            loss_unavailable=1
+        fi
+        local poll_sleep_s="${KILL1_POLL_INTERVAL_SEC:-0.5}"
+        local now_after_probe remaining_ms sleep_sec
+        now_after_probe="$(now_ms)"
+        remaining_ms=$((start_target_ms - now_after_probe))
+        if [ "$remaining_ms" -le 0 ]; then
             break
         fi
-        if [ "$(now_ms)" -ge "$resync_deadline_ms" ]; then
-            break
-        fi
-        sleep "${KILL1_POLL_INTERVAL_SEC:-0.5}"
+        sleep_sec="$(awk -v cap="$remaining_ms" -v want="$poll_sleep_s" 'BEGIN {w=cap/1000; if (want < w) w=want; printf "%.3f", w}')"
+        sleep "$sleep_sec"
     done
 
+    sleep_until_ms "$start_target_ms"
+    local start_rc=0
+    bounded "$docker_timeout" docker start "$target" >/dev/null 2>&1 || start_rc=$?
+    local start_ms=""
+    if [ "$start_rc" != "0" ] || ! container_running "$target"; then
+        echo "kill1-cycle: docker start not delivered for ${target} (rc=${start_rc})" >&2
+        write_fault_json "$out_json" "$signal_ms" "$stop_ms" "$loss_ms" "" "" "start_not_delivered"
+        return 1
+    fi
+    start_ms="$(now_ms)"
+
+    local resync_ms="" resync_error=""
+    if [ -z "${KILL1_RESYNC_PROBE_CMD:-}" ] && [ -n "${KILL1_RPC_URL:-}" ] && [ -z "${KILL1_PEER_RPC_URL:-}" ]; then
+        resync_error="resync_peer_rpc_unset"
+    elif [ -z "${KILL1_RESYNC_PROBE_CMD:-}" ] && [ -z "${KILL1_RPC_URL:-}" ]; then
+        resync_error="resync_probe_unavailable"
+    else
+        local resync_timeout="${KILL1_RESYNC_TIMEOUT_SEC:-180}"
+        local resync_deadline_ms=$((start_ms + resync_timeout * 1000))
+        while [ -z "$resync_ms" ]; do
+            resync_probe_status "$target" "$height_before"
+            probe_rc=$?
+            if [ "$probe_rc" = "0" ]; then
+                resync_ms="$(now_ms)"
+                break
+            elif [ "$probe_rc" = "2" ]; then
+                resync_error="resync_probe_unavailable"
+                break
+            fi
+            if [ "$(now_ms)" -ge "$resync_deadline_ms" ]; then
+                break
+            fi
+            sleep "${KILL1_POLL_INTERVAL_SEC:-0.5}"
+        done
+        if [ -z "$resync_ms" ] && [ -z "$resync_error" ]; then
+            resync_error="resync_not_detected"
+        fi
+    fi
+
     local error_msg=""
-    if ! container_running "$target"; then
-        error_msg="container_not_running_after_start"
+    if [ -n "$resync_error" ] && [ "$resync_error" != "resync_not_detected" ]; then
+        error_msg="$resync_error"
+    elif [ -z "$loss_ms" ] && [ "$loss_unavailable" = "1" ]; then
+        error_msg="loss_probe_unavailable"
     elif [ -z "$loss_ms" ]; then
         error_msg="observed_loss_not_detected"
-    elif [ -z "$resync_ms" ]; then
-        error_msg="resync_not_detected"
+    elif [ -n "$resync_error" ]; then
+        error_msg="$resync_error"
     fi
     write_fault_json "$out_json" "$signal_ms" "$stop_ms" "$loss_ms" "$start_ms" "$resync_ms" "$error_msg"
     if [ -n "$error_msg" ]; then

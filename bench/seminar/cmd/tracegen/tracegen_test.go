@@ -267,6 +267,11 @@ func TestBootstrapAndProbes(t *testing.T) {
 	if err := common.VerifyTraceAction(probes.ValidReceive, probeQx, probeQy); err != nil {
 		t.Fatalf("valid probe must verify: %v", err)
 	}
+	wrongSigner := probes.ValidReceive
+	wrongSigner.KeyID = "0x0000000000000000000000000000000000000000000000000000000000000000"
+	if err := common.VerifyTraceAction(wrongSigner, probeQx, probeQy); err == nil || !strings.Contains(err.Error(), "key_id") {
+		t.Fatalf("probe with zeroed key_id must be rejected as key_id mismatch, got %v", err)
+	}
 	if err := common.VerifyTraceAction(probes.InvalidReceive, probeQx, probeQy); err == nil {
 		t.Fatal("invalid probe must not verify")
 	}

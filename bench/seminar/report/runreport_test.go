@@ -97,13 +97,15 @@ func growingMetrics(startTs int64, rows int, stepMs int64) []common.NodeMetricRo
 	for i := 0; i < rows; i++ {
 		height := int64(i)
 		polls := int64(i * 10)
+		accepted := int64(i)
 		out[i] = common.NodeMetricRow{
-			TsMs:       startTs + int64(i)*stepMs,
-			NodeID:     "v1",
-			Role:       "validator",
-			Height:     &height,
-			PollsTotal: &polls,
-			HealthOK:   true,
+			TsMs:                startTs + int64(i)*stepMs,
+			NodeID:              "v1",
+			Role:                "validator",
+			Height:              &height,
+			PollsTotal:          &polls,
+			AcceptedBlocksTotal: &accepted,
+			HealthOK:            true,
 		}
 	}
 	return out
@@ -114,13 +116,15 @@ func flatMetrics(startTs int64, rows int, stepMs int64) []common.NodeMetricRow {
 	for i := 0; i < rows; i++ {
 		height := int64(7)
 		polls := int64(i * 10)
+		accepted := int64(7)
 		out[i] = common.NodeMetricRow{
-			TsMs:       startTs + int64(i)*stepMs,
-			NodeID:     "v1",
-			Role:       "validator",
-			Height:     &height,
-			PollsTotal: &polls,
-			HealthOK:   true,
+			TsMs:                startTs + int64(i)*stepMs,
+			NodeID:              "v1",
+			Role:                "validator",
+			Height:              &height,
+			PollsTotal:          &polls,
+			AcceptedBlocksTotal: &accepted,
+			HealthOK:            true,
 		}
 	}
 	return out
@@ -427,4 +431,324 @@ func TestKill1InvalidCases(t *testing.T) {
 		}
 		assertReason(t, summary, "stage_status_not_ok")
 	})
+}
+
+func TestPreviousRunRawEventsRejected(t *testing.T) {
+	fx := validFixture(t)
+	for i := range fx.raw {
+		fx.raw[i].SubmitTsMs -= 2000000
+		fx.raw[i].ObserveTsMs -= 2000000
+	}
+	opts := writeFixture(t, fx)
+	summary, err := Compute(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Valid {
+		t.Fatal("want invalid for previous-run raw events")
+	}
+	assertReason(t, summary, "invalid_event_timeline")
+	if summary.Applied != 0 {
+		t.Fatalf("applied=%d want 0 (unvalidated rows must not count)", summary.Applied)
+	}
+}
+
+func TestWarmupPhaseRawEventsRejected(t *testing.T) {
+	fx := validFixture(t)
+	for i := range fx.raw {
+		fx.raw[i].Phase = common.PhaseWarmup
+	}
+	opts := writeFixture(t, fx)
+	summary, err := Compute(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Valid {
+		t.Fatal("want invalid for warmup-phase raw events")
+	}
+	assertReason(t, summary, "non_timed_raw_events")
+	if summary.Applied != 0 || summary.UniqueSubmitted != 0 {
+		t.Fatalf("applied=%d submitted=%d want 0/0", summary.Applied, summary.UniqueSubmitted)
+	}
+}
+
+func TestMissingRawFileMaterializesSummary(t *testing.T) {
+	fx := validFixture(t)
+	fx.manifest.StageStatus = common.StageFailedPreflight
+	opts := writeFixture(t, fx)
+	opts.RawPath = filepath.Join(fx.dir, "absent-raw.jsonl")
+	outPath := filepath.Join(fx.dir, "run-summary.json")
+	summary, err := Write(opts, outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Valid {
+		t.Fatal("want invalid summary for missing raw evidence")
+	}
+	assertReason(t, summary, "stage_status_not_ok")
+	assertReason(t, summary, "missing_raw_events")
+	if _, err := os.Stat(outPath); err != nil {
+		t.Fatalf("summary file must be written: %v", err)
+	}
+}
+
+func TestKillValidatorNotStall(t *testing.T) {
+	fx := validFixture(t)
+	var rows []common.NodeMetricRow
+	for i := 0; i < 70; i++ {
+		for _, node := range []string{"v1", "v2", "v3"} {
+			height := int64(i)
+			polls := int64(i * 10)
+			accepted := int64(i)
+			rows = append(rows, common.NodeMetricRow{
+				TsMs:                testTraceStart + int64(i)*1000,
+				NodeID:              node,
+				Role:                "validator",
+				Height:              &height,
+				PollsTotal:          &polls,
+				AcceptedBlocksTotal: &accepted,
+				HealthOK:            true,
+			})
+		}
+		if i < 5 {
+			height := int64(i)
+			polls := int64(i * 10)
+			accepted := int64(i)
+			rows = append(rows, common.NodeMetricRow{
+				TsMs:                testTraceStart + int64(i)*1000,
+				NodeID:              "v4",
+				Role:                "validator",
+				Height:              &height,
+				PollsTotal:          &polls,
+				AcceptedBlocksTotal: &accepted,
+				HealthOK:            true,
+			})
+		}
+	}
+	fx.metrics = rows
+	opts := writeFixture(t, fx)
+	summary, err := Compute(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.MaxBlockStallSec == nil || *summary.MaxBlockStallSec >= 5 {
+		t.Fatalf("stall=%v want <5 with peers advancing", summary.MaxBlockStallSec)
+	}
+}
+
+func TestPollsPerBlockIgnoresObserver(t *testing.T) {
+	fx := validFixture(t)
+	for i := 0; i < 5; i++ {
+		height := int64(1000 + i)
+		polls := int64(100000 + i*1000)
+		accepted := int64(5000 + i)
+		fx.metrics = append(fx.metrics, common.NodeMetricRow{
+			TsMs:                testTraceStart + int64(i)*1000,
+			NodeID:              "obs1",
+			Role:                "observer",
+			Height:              &height,
+			PollsTotal:          &polls,
+			AcceptedBlocksTotal: &accepted,
+			HealthOK:            true,
+		})
+	}
+	opts := writeFixture(t, fx)
+	summary, err := Compute(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.PollsPerBlock == nil || *summary.PollsPerBlock != 10 {
+		t.Fatalf("polls_per_block=%v want 10 from validator only", summary.PollsPerBlock)
+	}
+}
+
+func TestPollsPerBlockFaultIntervalDeltaZero(t *testing.T) {
+	fault := common.FaultRecord{
+		FaultType:        "kill1",
+		TargetNode:       "val4",
+		ObservedLossTsMs: int64ptr(testTraceStart + 60500),
+		ResyncTsMs:       int64ptr(testTraceStart + 121000),
+	}
+	fx := kill1Fixture(t, fault, common.StageOK)
+	stopOffset := int64(60000)
+	startOffset := int64(120000)
+	var rows []common.NodeMetricRow
+	for i := 0; i < 36; i++ {
+		offset := int64(i * 5000)
+		var accepted int64
+		switch {
+		case offset < stopOffset:
+			accepted = offset / 5000
+		case offset <= startOffset:
+			accepted = stopOffset / 5000
+		default:
+			accepted = stopOffset/5000 + (offset-startOffset)/5000
+		}
+		height := accepted
+		polls := int64(i * 10)
+		acc := accepted
+		rows = append(rows, common.NodeMetricRow{
+			TsMs:                testTraceStart + offset,
+			NodeID:              "v1",
+			Role:                "validator",
+			Height:              &height,
+			PollsTotal:          &polls,
+			AcceptedBlocksTotal: &acc,
+			HealthOK:            true,
+		})
+	}
+	fx.metrics = rows
+	opts := writeFixture(t, fx)
+	opts.ExpectedFaultOffsetSec = 60
+	opts.ExpectedFaultDurationSec = 60
+	summary, err := Compute(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.PollsPerBlock != nil {
+		t.Fatalf("polls_per_block=%v want null (zero accepted delta inside fault interval)", *summary.PollsPerBlock)
+	}
+}
+
+func TestKill1LossResyncOutOfRange(t *testing.T) {
+	fault := common.FaultRecord{
+		FaultType:        "kill1",
+		TargetNode:       "val4",
+		ObservedLossTsMs: int64ptr(1),
+		ResyncTsMs:       int64ptr(2),
+	}
+	fx := kill1Fixture(t, fault, common.StageOK)
+	opts := writeFixture(t, fx)
+	opts.ExpectedFaultOffsetSec = 60
+	opts.ExpectedFaultDurationSec = 60
+	summary, err := Compute(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Valid {
+		t.Fatal("want invalid for impossible loss/resync timestamps")
+	}
+	assertReason(t, summary, "fault_loss_out_of_range")
+	assertReason(t, summary, "fault_resync_before_start")
+}
+
+func TestSingleMetricsSampleNotMeasurable(t *testing.T) {
+	fx := validFixture(t)
+	fx.metrics = growingMetrics(testTraceStart, 1, 1000)
+	opts := writeFixture(t, fx)
+	summary, err := Compute(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.MaxBlockStallSec != nil {
+		t.Fatalf("stall=%v want nil for single sample", *summary.MaxBlockStallSec)
+	}
+	assertReason(t, summary, "missing_validator_metrics")
+	if summary.Valid {
+		t.Fatal("want invalid with single metrics sample")
+	}
+}
+
+func TestRejectedExtendsDrain(t *testing.T) {
+	fx := validFixture(t)
+	windowEnd := testTraceStart + 20000
+	fx.raw[4].Status = "rejected"
+	fx.raw[4].RejectReason = 3
+	fx.raw[4].ObserveTsMs = windowEnd + 2000
+	summaryRaw := fx.raw[4]
+	summaryRaw.ConfirmLatencyMs = summaryRaw.ObserveTsMs - summaryRaw.SubmitTsMs
+	fx.raw[4] = summaryRaw
+	opts := writeFixture(t, fx)
+	summary, err := Compute(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Rejected != 1 {
+		t.Fatalf("rejected=%d want 1", summary.Rejected)
+	}
+	if summary.DrainSec == nil || *summary.DrainSec != 2 {
+		t.Fatalf("drain_sec=%v want 2 (rejected receipt extends drain)", summary.DrainSec)
+	}
+}
+
+func TestFaultOutOverlapPersisted(t *testing.T) {
+	fault := common.FaultRecord{
+		FaultType:        "kill1",
+		TargetNode:       "val4",
+		ObservedLossTsMs: int64ptr(testTraceStart + 60500),
+		ResyncTsMs:       int64ptr(testTraceStart + 121000),
+	}
+	fx := kill1Fixture(t, fault, common.StageOK)
+	opts := writeFixture(t, fx)
+	opts.ExpectedFaultOffsetSec = 60
+	opts.ExpectedFaultDurationSec = 60
+	if got := ComputeFaultOverlap(fx.fault, fx.raw); got != 2 {
+		t.Fatalf("ComputeFaultOverlap=%d want 2", got)
+	}
+	opts.FaultOutPath = filepath.Join(fx.dir, "fault-final.json")
+	if _, err := Write(opts, filepath.Join(fx.dir, "run-summary.json")); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(opts.FaultOutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outFault common.FaultRecord
+	if err := json.Unmarshal(data, &outFault); err != nil {
+		t.Fatal(err)
+	}
+	if outFault.OverlapTxCount == nil || *outFault.OverlapTxCount != 2 {
+		t.Fatalf("fault-out overlap=%v want 2", outFault.OverlapTxCount)
+	}
+}
+
+func TestZeroExpectedActionsInvalid(t *testing.T) {
+	fx := validFixture(t)
+	fx.manifest.ExpectedTimedActions = 0
+	opts := writeFixture(t, fx)
+	summary, err := Compute(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Valid {
+		t.Fatal("want invalid for zero manifest expectation")
+	}
+	assertReason(t, summary, "invalid_expected_timed_actions")
+}
+
+func TestWindowClassification(t *testing.T) {
+	fault := common.FaultRecord{
+		FaultType:        "kill1",
+		TargetNode:       "val4",
+		ObservedLossTsMs: int64ptr(testTraceStart + 60500),
+		ResyncTsMs:       int64ptr(testTraceStart + 121000),
+	}
+	fx := kill1Fixture(t, fault, common.StageOK)
+	offsets := []int64{1000, 31000, 61000, 130000, 190000}
+	for i, offset := range offsets {
+		fx.trace[i].ScheduledOffsetMs = offset
+		submit := testTraceStart + offset + 5
+		fx.raw[i].ScheduledOffsetMs = offset
+		fx.raw[i].SubmitTsMs = submit
+		fx.raw[i].ObserveTsMs = submit + 10
+		fx.raw[i].ConfirmLatencyMs = 10
+		fx.raw[i].E2EFromScheduleMs = 15
+	}
+	opts := writeFixture(t, fx)
+	opts.ExpectedFaultOffsetSec = 60
+	opts.ExpectedFaultDurationSec = 60
+	summary, err := Compute(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks := map[string]int{"pre": 2, "fault": 1, "post": 1, "drain": 1}
+	for window, want := range checks {
+		entry, ok := summary.WindowBreakdown[window]
+		if !ok || entry.Applied != want {
+			t.Fatalf("window %s applied=%d (ok=%v) want %d; breakdown=%v", window, entry.Applied, ok, want, summary.WindowBreakdown)
+		}
+	}
+	if _, bad := summary.WindowBreakdown["timed"]; bad {
+		t.Fatalf("timed must not be a window bucket: %v", summary.WindowBreakdown)
+	}
 }
