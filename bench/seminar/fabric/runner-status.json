@@ -1,0 +1,37 @@
+{
+  "status": "ready",
+  "fabric_version": "3.1.5",
+  "gateway_version": "v1.10.1",
+  "runner": "fabric-gateway-go",
+  "actions_per_tx": 1,
+  "profiles": {
+    "raft": {
+      "ready": true,
+      "consensus": "etcdraft"
+    },
+    "smartbft": {
+      "ready": true,
+      "consensus": "BFT"
+    }
+  },
+  "smoke": {
+    "preset": "smoke",
+    "cells_passed": [
+      "raft/baseline",
+      "smartbft/baseline",
+      "smartbft/kill1",
+      "raft/rtt50",
+      "smartbft/slow200"
+    ],
+    "measured_failures": [
+      {
+        "cell": "raft/kill1",
+        "valid": false,
+        "applied": [79, 72],
+        "reason": "orderer BatchTimeout=2s: envelopes accepted by the leader but not yet cut into a raft-proposed block are lost when the leader is SIGKILLed; without rebroadcast (forbidden) they surface as commit_status_timeout/submit_error measured failures"
+      }
+    ]
+  },
+  "failed_phase": null,
+  "reason": null
+}
