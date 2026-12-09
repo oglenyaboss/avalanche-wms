@@ -1,0 +1,30 @@
+{
+  "status": "ready",
+  "fabric_version": "3.1.5",
+  "gateway_version": "v1.10.1",
+  "runner": "fabric-gateway-go",
+  "actions_per_tx": 1,
+  "profiles": {
+    "raft": {
+      "ready": true,
+      "consensus": "etcdraft"
+    },
+    "smartbft": {
+      "ready": true,
+      "consensus": "BFT"
+    }
+  },
+  "smoke": {
+    "preset": "smoke",
+    "cells_passed": [
+      "raft/baseline",
+      "smartbft/baseline",
+      "raft/kill1",
+      "smartbft/kill1",
+      "raft/rtt50",
+      "smartbft/slow200"
+    ]
+  },
+  "failed_phase": null,
+  "reason": null
+}
