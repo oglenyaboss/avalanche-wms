@@ -1,0 +1,190 @@
+# Isolated 4-validator Hyperledger Besu QBFT bench cluster (Osaka / P256VERIFY).
+# Generated keys + genesis live in bench/seminar/.runtime/<project>/ (see
+# gen-network.sh); nothing secret is committed. All containers and volumes
+# carry seminar.project=<project> labels so scripts/docker-lease.sh
+# verify-clean can police this project only.
+x-besu-labels: &besu-labels
+  seminar.bench: "true"
+  seminar.project: ${SEMINAR_PROJECT:-seminar-besu}
+
+x-besu-common: &besu-common
+  image: hyperledger/besu:26.11.3
+  ports:
+    - "127.0.0.1::8545"
+  labels: *besu-labels
+  volumes:
+    - ../.runtime/${SEMINAR_PROJECT:-seminar-besu}/genesis.json:/genesis/genesis.json:ro
+    - ../.runtime/${SEMINAR_PROJECT:-seminar-besu}/static-nodes.json:/genesis/static-nodes.json:ro
+
+services:
+  val1:
+    <<: *besu-common
+    container_name: ${SEMINAR_PROJECT:-seminar-besu}-val1
+    hostname: val1
+    networks:
+      bench:
+        ipv4_address: ${SEMINAR_BESU_IP_PREFIX:-172.28.120}.11
+    labels: *besu-labels
+    volumes:
+      - val1-data:/data
+      - ../.runtime/${SEMINAR_PROJECT:-seminar-besu}/genesis.json:/genesis/genesis.json:ro
+      - ../.runtime/${SEMINAR_PROJECT:-seminar-besu}/static-nodes.json:/genesis/static-nodes.json:ro
+      - ../.runtime/${SEMINAR_PROJECT:-seminar-besu}/val1:/keys/val1:ro
+    command:
+      - --data-path=/data
+      - --node-private-key-file=/keys/val1/key
+      - --genesis-file=/genesis/genesis.json
+      - --static-nodes-file=/genesis/static-nodes.json
+      - --network-id=${SEMINAR_CHAIN_ID:-31337}
+      - --min-gas-price=0
+      - --rpc-http-enabled
+      - --rpc-http-host=0.0.0.0
+      - --rpc-http-port=8545
+      - --rpc-http-api=ETH,NET,WEB3,QBFT,ADMIN,MINER
+      - --host-allowlist=*
+      - --p2p-port=30303
+
+  val2:
+    <<: *besu-common
+    container_name: ${SEMINAR_PROJECT:-seminar-besu}-val2
+    hostname: val2
+    networks:
+      bench:
+        ipv4_address: ${SEMINAR_BESU_IP_PREFIX:-172.28.120}.12
+    labels: *besu-labels
+    volumes:
+      - val2-data:/data
+      - ../.runtime/${SEMINAR_PROJECT:-seminar-besu}/genesis.json:/genesis/genesis.json:ro
+      - ../.runtime/${SEMINAR_PROJECT:-seminar-besu}/static-nodes.json:/genesis/static-nodes.json:ro
+      - ../.runtime/${SEMINAR_PROJECT:-seminar-besu}/val2:/keys/val2:ro
+    command:
+      - --data-path=/data
+      - --node-private-key-file=/keys/val2/key
+      - --genesis-file=/genesis/genesis.json
+      - --static-nodes-file=/genesis/static-nodes.json
+      - --network-id=${SEMINAR_CHAIN_ID:-31337}
+      - --min-gas-price=0
+      - --rpc-http-enabled
+      - --rpc-http-host=0.0.0.0
+      - --rpc-http-port=8545
+      - --rpc-http-api=ETH,NET,WEB3,QBFT,ADMIN,MINER
+      - --host-allowlist=*
+      - --p2p-port=30303
+
+  val3:
+    <<: *besu-common
+    container_name: ${SEMINAR_PROJECT:-seminar-besu}-val3
+    hostname: val3
+    networks:
+      bench:
+        ipv4_address: ${SEMINAR_BESU_IP_PREFIX:-172.28.120}.13
+    labels: *besu-labels
+    volumes:
+      - val3-data:/data
+      - ../.runtime/${SEMINAR_PROJECT:-seminar-besu}/genesis.json:/genesis/genesis.json:ro
+      - ../.runtime/${SEMINAR_PROJECT:-seminar-besu}/static-nodes.json:/genesis/static-nodes.json:ro
+      - ../.runtime/${SEMINAR_PROJECT:-seminar-besu}/val3:/keys/val3:ro
+    command:
+      - --data-path=/data
+      - --node-private-key-file=/keys/val3/key
+      - --genesis-file=/genesis/genesis.json
+      - --static-nodes-file=/genesis/static-nodes.json
+      - --network-id=${SEMINAR_CHAIN_ID:-31337}
+      - --min-gas-price=0
+      - --rpc-http-enabled
+      - --rpc-http-host=0.0.0.0
+      - --rpc-http-port=8545
+      - --rpc-http-api=ETH,NET,WEB3,QBFT,ADMIN,MINER
+      - --host-allowlist=*
+      - --p2p-port=30303
+
+  val4:
+    <<: *besu-common
+    container_name: ${SEMINAR_PROJECT:-seminar-besu}-val4
+    hostname: val4
+    networks:
+      bench:
+        ipv4_address: ${SEMINAR_BESU_IP_PREFIX:-172.28.120}.14
+    labels: *besu-labels
+    volumes:
+      - val4-data:/data
+      - ../.runtime/${SEMINAR_PROJECT:-seminar-besu}/genesis.json:/genesis/genesis.json:ro
+      - ../.runtime/${SEMINAR_PROJECT:-seminar-besu}/static-nodes.json:/genesis/static-nodes.json:ro
+      - ../.runtime/${SEMINAR_PROJECT:-seminar-besu}/val4:/keys/val4:ro
+    command:
+      - --data-path=/data
+      - --node-private-key-file=/keys/val4/key
+      - --genesis-file=/genesis/genesis.json
+      - --static-nodes-file=/genesis/static-nodes.json
+      - --network-id=${SEMINAR_CHAIN_ID:-31337}
+      - --min-gas-price=0
+      - --rpc-http-enabled
+      - --rpc-http-host=0.0.0.0
+      - --rpc-http-port=8545
+      - --rpc-http-api=ETH,NET,WEB3,QBFT,ADMIN,MINER
+      - --host-allowlist=*
+      - --p2p-port=30303
+
+  # Optional netem sidecars (profile "netem"): share the validator netns so
+  # tc/ping run on the validator's eth0. Never started in kill1 mode.
+  val1-netem:
+    profiles: ["netem"]
+    image: alpine:3.21
+    container_name: ${SEMINAR_PROJECT:-seminar-besu}-val1-netem
+    network_mode: "service:val1"
+    cap_add: ["NET_ADMIN"]
+    depends_on: ["val1"]
+    labels: *besu-labels
+    command: ["sh", "-c", "apk add --no-cache iproute2 iputils >/dev/null 2>&1 && sleep infinity"]
+
+  val2-netem:
+    profiles: ["netem"]
+    image: alpine:3.21
+    container_name: ${SEMINAR_PROJECT:-seminar-besu}-val2-netem
+    network_mode: "service:val2"
+    cap_add: ["NET_ADMIN"]
+    depends_on: ["val2"]
+    labels: *besu-labels
+    command: ["sh", "-c", "apk add --no-cache iproute2 iputils >/dev/null 2>&1 && sleep infinity"]
+
+  val3-netem:
+    profiles: ["netem"]
+    image: alpine:3.21
+    container_name: ${SEMINAR_PROJECT:-seminar-besu}-val3-netem
+    network_mode: "service:val3"
+    cap_add: ["NET_ADMIN"]
+    depends_on: ["val3"]
+    labels: *besu-labels
+    command: ["sh", "-c", "apk add --no-cache iproute2 iputils >/dev/null 2>&1 && sleep infinity"]
+
+  val4-netem:
+    profiles: ["netem"]
+    image: alpine:3.21
+    container_name: ${SEMINAR_PROJECT:-seminar-besu}-val4-netem
+    network_mode: "service:val4"
+    cap_add: ["NET_ADMIN"]
+    depends_on: ["val4"]
+    labels: *besu-labels
+    command: ["sh", "-c", "apk add --no-cache iproute2 iputils >/dev/null 2>&1 && sleep infinity"]
+
+volumes:
+  val1-data:
+    name: ${SEMINAR_PROJECT:-seminar-besu}-val1-data
+    labels: *besu-labels
+  val2-data:
+    name: ${SEMINAR_PROJECT:-seminar-besu}-val2-data
+    labels: *besu-labels
+  val3-data:
+    name: ${SEMINAR_PROJECT:-seminar-besu}-val3-data
+    labels: *besu-labels
+  val4-data:
+    name: ${SEMINAR_PROJECT:-seminar-besu}-val4-data
+    labels: *besu-labels
+
+networks:
+  bench:
+    name: ${SEMINAR_PROJECT:-seminar-besu}-net
+    labels: *besu-labels
+    ipam:
+      config:
+        - subnet: ${SEMINAR_BESU_IP_PREFIX:-172.28.120}.0/24
