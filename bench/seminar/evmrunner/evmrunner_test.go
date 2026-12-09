@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum"
 	ethcommon "github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -48,10 +49,11 @@ type mockLog struct {
 }
 
 type mockReceipt struct {
-	status uint64
-	block  uint64
-	logs   []mockLog
-	drop   bool
+	status    uint64
+	block     uint64
+	logs      []mockLog
+	drop      bool
+	readyAtMs int64
 }
 
 type sentTx struct {
@@ -62,20 +64,22 @@ type sentTx struct {
 }
 
 type mockChain struct {
-	mu           sync.Mutex
-	chainID      int64
-	notOwner     bool
-	orgExists    bool
-	orgID        [16]byte
-	nonce        uint64
-	block        uint64
-	adminKeyID   [32]byte
-	pubByKeyID   map[[32]byte][2][32]byte
-	keys         map[[32]byte]mockKey
-	items        map[[32]byte]uint8
-	receipts     map[ethcommon.Hash]mockReceipt
-	sends        []sentTx
-	dropActionID map[string]bool
+	mu                   sync.Mutex
+	chainID              int64
+	notOwner             bool
+	orgExists            bool
+	orgID                [16]byte
+	nonce                uint64
+	block                uint64
+	adminKeyID           [32]byte
+	pubByKeyID           map[[32]byte][2][32]byte
+	keys                 map[[32]byte]mockKey
+	items                map[[32]byte]uint8
+	receipts             map[ethcommon.Hash]mockReceipt
+	sends                []sentTx
+	dropActionID         map[string]bool
+	receiptDelayMs       int64
+	receiptDelayByAction map[string]int64
 }
 
 func newMockChain(fx *testFixture) *mockChain {
@@ -454,8 +458,14 @@ func (m *mockChain) handler() http.Handler {
 					drop = true
 				}
 			}
+			delay := m.receiptDelayMs
+			for _, id := range actionIDsInTx(&tx) {
+				if d, ok := m.receiptDelayByAction[id]; ok && d > delay {
+					delay = d
+				}
+			}
 			hash := tx.Hash()
-			m.receipts[hash] = mockReceipt{status: status, block: m.block, logs: logs, drop: drop}
+			m.receipts[hash] = mockReceipt{status: status, block: m.block, logs: logs, drop: drop, readyAtMs: time.Now().UnixMilli() + delay}
 			m.sends = append(m.sends, sentTx{tx: &tx, to: toCopy, selector: sel, atMs: time.Now().UnixMilli()})
 			m.mu.Unlock()
 			writeResult(hash.Hex())
@@ -466,7 +476,7 @@ func (m *mockChain) handler() http.Handler {
 			m.mu.Lock()
 			rec, ok := m.receipts[hash]
 			m.mu.Unlock()
-			if !ok || rec.drop {
+			if !ok || rec.drop || time.Now().UnixMilli() < rec.readyAtMs {
 				writeRawResult("null")
 				return
 			}
@@ -985,12 +995,281 @@ func TestReceiptTimeoutAndRejectedRecorded(t *testing.T) {
 	if receiveB.Status != StatusTimeout {
 		t.Fatalf("timedReceiveB status=%q want timeout", receiveB.Status)
 	}
+	if receiveB.SubmitTsMs <= 0 || receiveB.TxHash == "" {
+		t.Fatalf("timedReceiveB must retain real submission metadata: %+v", receiveB)
+	}
 	putAwayB := events[fx.byLabel["timedPutAwayB"].ActionID]
+	if putAwayB.SubmitTsMs != 0 || putAwayB.TxHash != "" {
+		t.Fatalf("timedPutAwayB was never submitted, must have zero submit/hash: %+v", putAwayB)
+	}
 	if putAwayB.Status == StatusApplied {
 		t.Fatalf("timedPutAwayB must not be applied when dependency timed out: %+v", putAwayB)
 	}
 	rejected := events[fx.byLabel["timedReceiveC"].ActionID]
 	if rejected.Status != StatusRejected || rejected.RejectReason != common.RejectReasonBadSignature {
 		t.Fatalf("timedReceiveC=%+v want rejected/3", rejected)
+	}
+}
+
+func TestUnpackGetKeyRole(t *testing.T) {
+	key := common.GetKeyResult{Role: 1, Active: true}
+	copy(key.Qx[:], bytes.Repeat([]byte{7}, 32))
+	data, err := common.RegistryABI().Methods["getKey"].Outputs.Pack(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := common.UnpackGetKey(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Role != 1 || !got.Active {
+		t.Fatalf("role=%d active=%v want 1/true", got.Role, got.Active)
+	}
+}
+
+type nonceRecoveryBackend struct {
+	mu        sync.Mutex
+	accepted  uint64
+	pending   []uint64
+	loseFirst bool
+	nonces    []uint64
+}
+
+func (b *nonceRecoveryBackend) ChainID(ctx context.Context) (*big.Int, error) {
+	return big.NewInt(99), nil
+}
+func (b *nonceRecoveryBackend) SuggestGasPrice(ctx context.Context) (*big.Int, error) {
+	return big.NewInt(1), nil
+}
+func (b *nonceRecoveryBackend) EstimateGas(ctx context.Context, call ethereum.CallMsg) (uint64, error) {
+	return 21000, nil
+}
+func (b *nonceRecoveryBackend) PendingNonceAt(ctx context.Context, account ethcommon.Address) (uint64, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.pending) > 0 {
+		v := b.pending[0]
+		b.pending = b.pending[1:]
+		return v, nil
+	}
+	return b.accepted, nil
+}
+func (b *nonceRecoveryBackend) SendTransaction(ctx context.Context, tx *types.Transaction) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.nonces = append(b.nonces, tx.Nonce())
+	if b.loseFirst {
+		b.loseFirst = false
+		b.accepted++
+		return fmt.Errorf("connection reset after acceptance")
+	}
+	b.accepted++
+	return nil
+}
+func (b *nonceRecoveryBackend) TransactionReceipt(ctx context.Context, h ethcommon.Hash) (*types.Receipt, error) {
+	return nil, ethereum.NotFound
+}
+func (b *nonceRecoveryBackend) CallContract(ctx context.Context, call ethereum.CallMsg, blockNumber *big.Int) ([]byte, error) {
+	return nil, fmt.Errorf("unused")
+}
+
+func TestNonceRecoveryAfterLostResponse(t *testing.T) {
+	ownerKey := common.DeployerKey(9)
+	newRunner := func(b *nonceRecoveryBackend) *runner {
+		return &runner{
+			backend: b,
+			chainID: big.NewInt(99),
+			owner:   crypto.PubkeyToAddress(ownerKey.PublicKey),
+			cfg: Config{
+				GasPolicy:     GasPolicyZero,
+				OwnerKey:      ownerKey,
+				SubmitTimeout: time.Second,
+				PollInterval:  time.Millisecond,
+				Now:           time.Now,
+			},
+		}
+	}
+	backend := &nonceRecoveryBackend{loseFirst: true}
+	r := newRunner(backend)
+	var errs []error
+	for i := 0; i < 3; i++ {
+		_, _, err := r.send(context.Background(), testRegistry, nil, 21000, "demo")
+		errs = append(errs, err)
+	}
+	if errs[0] == nil {
+		t.Fatal("first send must report the lost response")
+	}
+	if errs[1] != nil || errs[2] != nil {
+		t.Fatalf("subsequent sends must recover, got %v / %v", errs[1], errs[2])
+	}
+	want := []uint64{0, 1, 2}
+	if len(backend.nonces) != 3 {
+		t.Fatalf("nonces=%v want %v", backend.nonces, want)
+	}
+	for i := range want {
+		if backend.nonces[i] != want[i] {
+			t.Fatalf("nonces=%v want %v", backend.nonces, want)
+		}
+	}
+}
+
+type blockingChainBackend struct{}
+
+func (blockingChainBackend) ChainID(ctx context.Context) (*big.Int, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+func (blockingChainBackend) SuggestGasPrice(ctx context.Context) (*big.Int, error) {
+	return nil, fmt.Errorf("unused")
+}
+func (blockingChainBackend) EstimateGas(ctx context.Context, call ethereum.CallMsg) (uint64, error) {
+	return 0, fmt.Errorf("unused")
+}
+func (blockingChainBackend) PendingNonceAt(ctx context.Context, account ethcommon.Address) (uint64, error) {
+	return 0, fmt.Errorf("unused")
+}
+func (blockingChainBackend) SendTransaction(ctx context.Context, tx *types.Transaction) error {
+	return fmt.Errorf("unused")
+}
+func (blockingChainBackend) TransactionReceipt(ctx context.Context, h ethcommon.Hash) (*types.Receipt, error) {
+	return nil, ethereum.NotFound
+}
+func (blockingChainBackend) CallContract(ctx context.Context, call ethereum.CallMsg, blockNumber *big.Int) ([]byte, error) {
+	return nil, fmt.Errorf("unused")
+}
+
+func TestChainIDCallHonorsSubmitTimeout(t *testing.T) {
+	fx := buildFixture(t)
+	cfg := testConfig(fx, t.TempDir(), true, GasPolicyZero, time.Second)
+	cfg.SubmitTimeout = 200 * time.Millisecond
+	done := make(chan error, 1)
+	go func() { done <- Run(context.Background(), cfg, blockingChainBackend{}) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("want eth_chainId timeout error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run hung ignoring submit timeout on eth_chainId")
+	}
+}
+
+func TestWarmupDependencyFutureFails(t *testing.T) {
+	fx := buildFixture(t)
+	mock := newMockChain(fx)
+	server := httptest.NewServer(mock.handler())
+	defer server.Close()
+	backend := NewHTTPBackend(server.URL)
+	if err := Run(context.Background(), testConfig(fx, filepath.Join(t.TempDir(), "boot"), true, GasPolicyZero, 3*time.Second), backend); err != nil {
+		t.Fatal(err)
+	}
+	fx.warmup[1].DependsOnActionID = fx.timed[1].ActionID
+	writeJSONL(t, filepath.Join(fx.dir, "warmup.jsonl"), fx.warmup)
+	outDir := filepath.Join(t.TempDir(), "run")
+	err := Run(context.Background(), testConfig(fx, outDir, false, GasPolicyZero, 3*time.Second), backend)
+	if err == nil {
+		t.Fatal("warmup depending on a future timed action must fail")
+	}
+	if _, statErr := os.Stat(filepath.Join(outDir, "trace-start.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("trace-start.json must not exist, stat err=%v", statErr)
+	}
+}
+
+func TestWarmupPipelined(t *testing.T) {
+	fx := buildFixture(t)
+	seed := testSeed
+	for i := 0; i < 6; i++ {
+		items := makeItems(seed, 300+i*10, 2)
+		op := common.OperatorKey(seed, i%4+1)
+		action := signedAction(seed, fx.orgID, fmt.Sprintf("extra/%d", i), common.ActionReceive, common.PhaseWarmup, int64(100+i), int64(-3000+i*100), "", op, items)
+		fx.warmup = append(fx.warmup, action)
+	}
+	writeJSONL(t, filepath.Join(fx.dir, "warmup.jsonl"), fx.warmup)
+	mock := newMockChain(fx)
+	server := httptest.NewServer(mock.handler())
+	defer server.Close()
+	backend := NewHTTPBackend(server.URL)
+	if err := Run(context.Background(), testConfig(fx, filepath.Join(t.TempDir(), "boot"), true, GasPolicyZero, 5*time.Second), backend); err != nil {
+		t.Fatal(err)
+	}
+	mock.mu.Lock()
+	mock.receiptDelayMs = 150
+	mock.mu.Unlock()
+	runOut := filepath.Join(t.TempDir(), "run")
+	startedAt := time.Now()
+	foundAt := make(chan time.Time, 1)
+	go func() {
+		for {
+			if _, err := os.Stat(filepath.Join(runOut, "trace-start.json")); err == nil {
+				foundAt <- time.Now()
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	if err := Run(context.Background(), testConfig(fx, runOut, false, GasPolicyZero, 5*time.Second), backend); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case at := <-foundAt:
+		elapsed := at.Sub(startedAt)
+		if elapsed > 800*time.Millisecond {
+			t.Fatalf("warmup took %v; sequential receipt waits would exceed 800ms (8 actions x 150ms)", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("trace-start.json never appeared")
+	}
+}
+
+func TestPollStarvationWorkersOne(t *testing.T) {
+	fx := buildFixture(t)
+	mock := newMockChain(fx)
+	mock.dropActionID[fx.byLabel["timedPick"].ActionID] = true
+	server := httptest.NewServer(mock.handler())
+	defer server.Close()
+	backend := NewHTTPBackend(server.URL)
+	if err := Run(context.Background(), testConfig(fx, filepath.Join(t.TempDir(), "boot"), true, GasPolicyZero, 3*time.Second), backend); err != nil {
+		t.Fatal(err)
+	}
+	runOut := filepath.Join(t.TempDir(), "run")
+	cfg := testConfig(fx, runOut, false, GasPolicyZero, 300*time.Millisecond)
+	cfg.Workers = 1
+	if err := Run(context.Background(), cfg, backend); err != nil {
+		t.Fatal(err)
+	}
+	events := readRawEvents(t, filepath.Join(runOut, "raw-events.jsonl"))
+	receiveB := events[fx.byLabel["timedReceiveB"].ActionID]
+	if receiveB.Status != StatusApplied {
+		t.Fatalf("timedReceiveB status=%q err=%q (pool starved by missing timedPick receipt)", receiveB.Status, receiveB.ErrorCode)
+	}
+	putAwayB := events[fx.byLabel["timedPutAwayB"].ActionID]
+	if putAwayB.Status != StatusApplied {
+		t.Fatalf("timedPutAwayB status=%q err=%q", putAwayB.Status, putAwayB.ErrorCode)
+	}
+}
+
+func TestDrainAnchoredAtWindowEnd(t *testing.T) {
+	fx := buildFixture(t)
+	mock := newMockChain(fx)
+	mock.receiptDelayByAction = map[string]int64{fx.byLabel["timedReceiveB"].ActionID: 900}
+	server := httptest.NewServer(mock.handler())
+	defer server.Close()
+	backend := NewHTTPBackend(server.URL)
+	if err := Run(context.Background(), testConfig(fx, filepath.Join(t.TempDir(), "boot"), true, GasPolicyZero, 3*time.Second), backend); err != nil {
+		t.Fatal(err)
+	}
+	runOut := filepath.Join(t.TempDir(), "run")
+	cfg := testConfig(fx, runOut, false, GasPolicyZero, 200*time.Millisecond)
+	cfg.DurationMs = 1000
+	if err := Run(context.Background(), cfg, backend); err != nil {
+		t.Fatal(err)
+	}
+	events := readRawEvents(t, filepath.Join(runOut, "raw-events.jsonl"))
+	receiveB := events[fx.byLabel["timedReceiveB"].ActionID]
+	if receiveB.Status != StatusApplied {
+		t.Fatalf("timedReceiveB status=%q err=%q; receipt ready inside windowEnd+drain must be accepted", receiveB.Status, receiveB.ErrorCode)
+	}
+	if receiveB.Window != "drain" {
+		t.Fatalf("timedReceiveB window=%q want drain (observed after window end)", receiveB.Window)
 	}
 }

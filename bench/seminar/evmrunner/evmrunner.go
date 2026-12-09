@@ -62,6 +62,7 @@ type Config struct {
 	OutDir            string
 	SubmitTimeout     time.Duration
 	DrainTimeout      time.Duration
+	DurationMs        int64
 	BootstrapAndProbe bool
 	SkipBootstrap     bool
 	PollInterval      time.Duration
@@ -150,7 +151,9 @@ func Run(ctx context.Context, cfg Config, backend Backend) error {
 		return fmt.Errorf("evmrunner: unknown gas policy %q (want auto|zero)", cfg.GasPolicy)
 	}
 	r := &runner{cfg: cfg, backend: backend, owner: crypto.PubkeyToAddress(cfg.OwnerKey.PublicKey)}
-	chainID, err := backend.ChainID(ctx)
+	chainCtx, chainCancel := context.WithTimeout(ctx, cfg.SubmitTimeout)
+	defer chainCancel()
+	chainID, err := backend.ChainID(chainCtx)
 	if err != nil {
 		return fmt.Errorf("evmrunner: eth_chainId: %w", err)
 	}
@@ -256,18 +259,65 @@ func (r *runner) send(ctx context.Context, to ethcommon.Address, data []byte, mi
 	}
 	submitTsMs := r.nowMs()
 	if err := r.backend.SendTransaction(callCtx, signed); err != nil {
-		return ethcommon.Hash{}, 0, fmt.Errorf("send tx for %s: %w", label, err)
+		r.reconcileAfterSendError(ctx, nonce, err)
+		return signed.Hash(), submitTsMs, fmt.Errorf("send tx for %s: %w", label, err)
 	}
 	r.nonce++
 	return signed.Hash(), submitTsMs, nil
 }
 
+func (r *runner) reconcileAfterSendError(parent context.Context, attempted uint64, sendErr error) {
+	msg := strings.ToLower(sendErr.Error())
+	ctx, cancel := r.withTimeout(parent, r.cfg.SubmitTimeout)
+	defer cancel()
+	if strings.Contains(msg, "nonce too low") {
+		if pending, err := r.backend.PendingNonceAt(ctx, r.owner); err == nil {
+			r.nonce = pending
+			r.nonceSeeded = true
+		}
+		return
+	}
+	if strings.Contains(msg, "already known") {
+		if r.nonce == attempted {
+			r.nonce = attempted + 1
+		}
+		return
+	}
+	if pending, err := r.backend.PendingNonceAt(ctx, r.owner); err == nil && pending > attempted {
+		r.nonce = pending
+		r.nonceSeeded = true
+	}
+}
+
 func (r *runner) waitReceipt(ctx context.Context, txHash ethcommon.Hash, timeout time.Duration) (*types.Receipt, error) {
+	return r.waitReceiptPooled(ctx, txHash, timeout, nil)
+}
+
+func (r *runner) waitReceiptPooled(ctx context.Context, txHash ethcommon.Hash, timeout time.Duration, sem chan struct{}) (*types.Receipt, error) {
 	wctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	attemptBound := 4 * r.cfg.PollInterval
+	if attemptBound < time.Second {
+		attemptBound = time.Second
+	}
+	if attemptBound > 5*time.Second {
+		attemptBound = 5 * time.Second
+	}
 	var lastErr error
 	for {
-		receipt, err := r.backend.TransactionReceipt(wctx, txHash)
+		if sem != nil {
+			select {
+			case sem <- struct{}{}:
+			case <-wctx.Done():
+				return nil, fmt.Errorf("receipt timeout for %s: %w (last error: %v)", txHash.Hex(), context.DeadlineExceeded, lastErr)
+			}
+		}
+		attemptCtx, attemptCancel := context.WithTimeout(wctx, attemptBound)
+		receipt, err := r.backend.TransactionReceipt(attemptCtx, txHash)
+		attemptCancel()
+		if sem != nil {
+			<-sem
+		}
 		if err == nil {
 			return receipt, nil
 		}
@@ -300,24 +350,11 @@ func (r *runner) callGetKey(ctx context.Context, keyID [32]byte) (common.GetKeyR
 	if err != nil {
 		return common.GetKeyResult{}, fmt.Errorf("eth_call getKey(%s): %w", common.Hex32(keyID), err)
 	}
-	result, err := decodeGetKey(out)
+	result, err := common.UnpackGetKey(out)
 	if err != nil {
 		return common.GetKeyResult{}, fmt.Errorf("decode getKey(%s): %w", common.Hex32(keyID), err)
 	}
 	return result, nil
-}
-
-func decodeGetKey(data []byte) (common.GetKeyResult, error) {
-	var out common.GetKeyResult
-	if len(data) != 160 {
-		return out, fmt.Errorf("getKey: want 160 bytes, got %d", len(data))
-	}
-	copy(out.Qx[:], data[0:32])
-	copy(out.Qy[:], data[32:64])
-	copy(out.OrgId[:], data[64:80])
-	out.Role = data[95]
-	out.Active = data[159] != 0
-	return out, nil
 }
 
 func (r *runner) verifyKeys(ctx context.Context, keys []common.PublicKey, orgID string, stage string) error {
@@ -617,10 +654,13 @@ func (o *ProbeOutcome) ErrorCodeTxReverted() {
 }
 
 type slot struct {
-	mu     sync.Mutex
-	done   bool
-	event  common.RawEvent
-	doneCh chan struct{}
+	mu        sync.Mutex
+	done      bool
+	event     common.RawEvent
+	doneCh    chan struct{}
+	submitMs  int64
+	txHash    string
+	submitted bool
 }
 
 type outcomeRegistry struct {
@@ -705,6 +745,74 @@ func (reg *outcomeRegistry) waitFinal(ctx context.Context, actionID string) (str
 	}
 }
 
+func (reg *outcomeRegistry) hasSlot(actionID string) bool {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	_, ok := reg.slots[actionID]
+	return ok
+}
+
+func (reg *outcomeRegistry) recordSubmission(actionID string, submitMs int64, txHash string) {
+	reg.mu.Lock()
+	s, ok := reg.slots[actionID]
+	reg.mu.Unlock()
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	s.submitMs = submitMs
+	s.txHash = txHash
+	s.submitted = true
+	s.mu.Unlock()
+}
+
+func (reg *outcomeRegistry) submission(actionID string) (int64, string, bool) {
+	reg.mu.Lock()
+	s, ok := reg.slots[actionID]
+	reg.mu.Unlock()
+	if !ok {
+		return 0, "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.submitMs, s.txHash, s.submitted
+}
+
+func windowDurationMs(cfgDurationMs int64, timed []common.TraceAction) int64 {
+	if cfgDurationMs > 0 {
+		return cfgDurationMs
+	}
+	seen := map[int64]bool{}
+	var offsets []int64
+	for _, action := range timed {
+		off := action.ScheduledOffsetMs
+		if off < 0 || seen[off] {
+			continue
+		}
+		seen[off] = true
+		offsets = append(offsets, off)
+	}
+	if len(offsets) == 0 {
+		return 0
+	}
+	sort.Slice(offsets, func(i, j int) bool { return offsets[i] < offsets[j] })
+	maxOffset := offsets[len(offsets)-1]
+	if len(offsets) < 2 {
+		return maxOffset
+	}
+	minGap := int64(-1)
+	for i := 1; i < len(offsets); i++ {
+		gap := offsets[i] - offsets[i-1]
+		if gap > 0 && (minGap < 0 || gap < minGap) {
+			minGap = gap
+		}
+	}
+	if minGap <= 0 {
+		return maxOffset
+	}
+	return maxOffset + minGap
+}
+
 func (reg *outcomeRegistry) finalizeUnfinished(makeEvent func(action common.TraceAction) common.RawEvent, actions []common.TraceAction) {
 	for _, action := range actions {
 		reg.mu.Lock()
@@ -736,24 +844,13 @@ func (r *runner) replay(ctx context.Context) error {
 		return fmt.Errorf("load trace.jsonl: %w", err)
 	}
 
-	warmupStatuses := map[string]string{}
-	for _, action := range warmup {
-		if action.DependsOnActionID != "" {
-			if depStatus, ok := warmupStatuses[action.DependsOnActionID]; ok && depStatus != StatusApplied {
-				return fmt.Errorf("warmup seq=%d %s: dependency %s finished with status %s", action.Seq, action.ActionID, action.DependsOnActionID, depStatus)
-			}
-		}
-		outcome, err := r.submitAndWaitOne(ctx, action)
-		if err != nil {
-			return fmt.Errorf("warmup seq=%d %s: %w", action.Seq, action.ActionID, err)
-		}
-		warmupStatuses[action.ActionID] = outcome
-		if outcome != StatusApplied {
-			return fmt.Errorf("warmup seq=%d %s finished with status %s", action.Seq, action.ActionID, outcome)
-		}
+	warmupStatuses, err := r.runWarmup(ctx, warmup)
+	if err != nil {
+		return err
 	}
 
-	traceStartMs := r.nowMs()
+	startTime := r.cfg.Now()
+	traceStartMs := startTime.UnixMilli()
 	start := TraceStart{TraceStartTsMs: traceStartMs, PID: os.Getpid()}
 	startData, err := json.Marshal(start)
 	if err != nil {
@@ -768,13 +865,9 @@ func (r *runner) replay(ctx context.Context) error {
 	for _, action := range warmup {
 		reg.markExternal(action.ActionID, warmupStatuses[action.ActionID])
 	}
-	var maxOffset int64
-	for _, action := range timed {
-		if action.ScheduledOffsetMs > maxOffset {
-			maxOffset = action.ScheduledOffsetMs
-		}
-	}
-	drainDeadline := r.cfg.Now().Add(time.Duration(maxOffset)*time.Millisecond + r.cfg.DrainTimeout)
+	windowDurMs := windowDurationMs(r.cfg.DurationMs, timed)
+	windowEndMs := traceStartMs + windowDurMs
+	drainDeadline := startTime.Add(time.Duration(windowDurMs)*time.Millisecond + r.cfg.DrainTimeout)
 	runCtx, cancel := context.WithDeadline(ctx, drainDeadline)
 	defer cancel()
 
@@ -785,7 +878,7 @@ func (r *runner) replay(ctx context.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r.runTimedAction(runCtx, reg, action, traceStartMs, sem)
+			r.runTimedAction(runCtx, reg, action, traceStartMs, windowEndMs, sem)
 		}()
 	}
 
@@ -799,7 +892,12 @@ func (r *runner) replay(ctx context.Context) error {
 	case <-runCtx.Done():
 		reg.finalizeUnfinished(func(action common.TraceAction) common.RawEvent {
 			now := r.nowMs()
-			return baseEvent(action, now, now, StatusTimeout, ErrorReceiptTimeout, "", 0, traceStartMs)
+			submitMs, txHash, submitted := reg.submission(action.ActionID)
+			if !submitted {
+				submitMs = 0
+				txHash = ""
+			}
+			return baseEvent(action, submitMs, now, StatusTimeout, ErrorReceiptTimeout, txHash, 0, traceStartMs, windowEndMs)
 		}, timed)
 	}
 	<-doneCh
@@ -826,7 +924,7 @@ func (r *runner) replay(ctx context.Context) error {
 	return nil
 }
 
-func baseEvent(action common.TraceAction, submitMs, observeMs int64, status, errorCode, txHash string, blockNumber int64, traceStartMs int64) common.RawEvent {
+func baseEvent(action common.TraceAction, submitMs, observeMs int64, status, errorCode, txHash string, blockNumber int64, traceStartMs, windowEndMs int64) common.RawEvent {
 	ev := common.RawEvent{
 		SchemaVersion:     common.SchemaVersion,
 		ActionID:          action.ActionID,
@@ -839,7 +937,10 @@ func baseEvent(action common.TraceAction, submitMs, observeMs int64, status, err
 		BlockNumber:       blockNumber,
 		Status:            status,
 		ErrorCode:         errorCode,
-		Window:            "timed",
+		Window:            "pre",
+	}
+	if windowEndMs > 0 && observeMs >= windowEndMs {
+		ev.Window = "drain"
 	}
 	if observeMs > 0 && submitMs > 0 {
 		ev.ConfirmLatencyMs = observeMs - submitMs
@@ -850,21 +951,102 @@ func baseEvent(action common.TraceAction, submitMs, observeMs int64, status, err
 	return ev
 }
 
-func (r *runner) submitAndWaitOne(ctx context.Context, action common.TraceAction) (string, error) {
+func (r *runner) runWarmup(ctx context.Context, warmup []common.TraceAction) (map[string]string, error) {
+	seqByID := map[string]int64{}
+	for _, action := range warmup {
+		if _, dup := seqByID[action.ActionID]; dup {
+			return nil, fmt.Errorf("warmup seq=%d %s: duplicate action_id", action.Seq, action.ActionID)
+		}
+		seqByID[action.ActionID] = action.Seq
+	}
+	for _, action := range warmup {
+		if action.DependsOnActionID == "" {
+			continue
+		}
+		depSeq, ok := seqByID[action.DependsOnActionID]
+		if !ok {
+			return nil, fmt.Errorf("warmup seq=%d %s: dependency %s is not a known warmup action", action.Seq, action.ActionID, action.DependsOnActionID)
+		}
+		if depSeq >= action.Seq {
+			return nil, fmt.Errorf("warmup seq=%d %s: dependency %s is not an earlier warmup action", action.Seq, action.ActionID, action.DependsOnActionID)
+		}
+	}
+	reg := newOutcomeRegistry(warmup)
+	sem := make(chan struct{}, r.cfg.Workers)
+	var wg sync.WaitGroup
+	for i := range warmup {
+		action := warmup[i]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.runWarmupAction(ctx, reg, action, sem)
+		}()
+	}
+	wg.Wait()
+	statuses := map[string]string{}
+	for _, action := range warmup {
+		status, _ := reg.statusOf(action.ActionID)
+		statuses[action.ActionID] = status
+	}
+	for _, action := range warmup {
+		if statuses[action.ActionID] != StatusApplied {
+			return statuses, fmt.Errorf("warmup seq=%d %s finished with status %q", action.Seq, action.ActionID, statuses[action.ActionID])
+		}
+	}
+	return statuses, nil
+}
+
+func (reg *outcomeRegistry) statusOf(actionID string) (string, bool) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	status, ok := reg.statuses[actionID]
+	return status, ok
+}
+
+func warmupEvent(action common.TraceAction, status string) common.RawEvent {
+	return common.RawEvent{
+		SchemaVersion: common.SchemaVersion,
+		ActionID:      action.ActionID,
+		ActionType:    action.ActionType,
+		Phase:         common.PhaseWarmup,
+		Status:        status,
+	}
+}
+
+func (r *runner) runWarmupAction(ctx context.Context, reg *outcomeRegistry, action common.TraceAction, sem chan struct{}) {
+	if action.DependsOnActionID != "" {
+		depStatus, ok := reg.waitFinal(ctx, action.DependsOnActionID)
+		if !ok {
+			reg.finalize(action.ActionID, warmupEvent(action, StatusTimeout))
+			return
+		}
+		if depStatus != StatusApplied {
+			reg.finalize(action.ActionID, warmupEvent(action, StatusError))
+			return
+		}
+	}
 	data, err := common.PackApplyActionsFromTrace([]common.TraceAction{action})
 	if err != nil {
-		return StatusError, fmt.Errorf("pack: %w", err)
+		reg.finalize(action.ActionID, warmupEvent(action, StatusError))
+		return
 	}
-	txHash, _, err := r.send(ctx, r.cfg.WMS, data, ApplyActionsGasFloor([]common.TraceAction{action}), "warmup applyActions "+action.ActionID)
+	txHash, submitMs, err := r.send(ctx, r.cfg.WMS, data, ApplyActionsGasFloor([]common.TraceAction{action}), "warmup applyActions "+action.ActionID)
 	if err != nil {
-		return StatusError, err
+		if txHash != (ethcommon.Hash{}) {
+			reg.recordSubmission(action.ActionID, submitMs, txHash.Hex())
+		}
+		reg.finalize(action.ActionID, warmupEvent(action, StatusError))
+		return
 	}
-	receipt, err := r.waitReceipt(ctx, txHash, r.cfg.DrainTimeout)
+	reg.recordSubmission(action.ActionID, submitMs, txHash.Hex())
+	receipt, err := r.waitReceiptPooled(ctx, txHash, r.cfg.DrainTimeout, sem)
 	if err != nil {
-		return StatusTimeout, err
+		reg.finalize(action.ActionID, warmupEvent(action, StatusTimeout))
+		return
 	}
 	if receipt.Status != types.ReceiptStatusSuccessful {
-		return StatusError, fmt.Errorf("tx %s reverted (status=0)", txHash.Hex())
+		reg.finalize(action.ActionID, warmupEvent(action, StatusError))
+		return
 	}
 	for _, lg := range receipt.Logs {
 		decoded, derr := common.DecodeLog(r.cfg.WMS, r.cfg.Registry, *lg)
@@ -875,16 +1057,18 @@ func (r *runner) submitAndWaitOne(ctx context.Context, action common.TraceAction
 			continue
 		}
 		if decoded.Kind == "ActionApplied" {
-			return StatusApplied, nil
+			reg.finalize(action.ActionID, warmupEvent(action, StatusApplied))
+			return
 		}
 		if decoded.Kind == "ActionRejected" {
-			return StatusRejected, fmt.Errorf("tx %s rejected reason=%d (%s)", txHash.Hex(), decoded.Reason, common.RejectReasonName(decoded.Reason))
+			reg.finalize(action.ActionID, warmupEvent(action, StatusRejected))
+			return
 		}
 	}
-	return StatusError, fmt.Errorf("tx %s: missing ActionApplied/ActionRejected log", txHash.Hex())
+	reg.finalize(action.ActionID, warmupEvent(action, StatusError))
 }
 
-func (r *runner) runTimedAction(ctx context.Context, reg *outcomeRegistry, action common.TraceAction, traceStartMs int64, sem chan struct{}) {
+func (r *runner) runTimedAction(ctx context.Context, reg *outcomeRegistry, action common.TraceAction, traceStartMs, windowEndMs int64, sem chan struct{}) {
 	scheduledAtMs := traceStartMs + action.ScheduledOffsetMs
 	waitMs := scheduledAtMs - r.nowMs()
 	if waitMs > 0 {
@@ -894,21 +1078,26 @@ func (r *runner) runTimedAction(ctx context.Context, reg *outcomeRegistry, actio
 		case <-ctx.Done():
 			timer.Stop()
 			now := r.nowMs()
-			reg.finalize(action.ActionID, baseEvent(action, now, now, StatusTimeout, ErrorDependencyTimeout, "", 0, traceStartMs))
+			reg.finalize(action.ActionID, baseEvent(action, 0, now, StatusTimeout, ErrorDependencyTimeout, "", 0, traceStartMs, windowEndMs))
 			return
 		}
 	}
 
 	if action.DependsOnActionID != "" {
+		if !reg.hasSlot(action.DependsOnActionID) {
+			now := r.nowMs()
+			reg.finalize(action.ActionID, baseEvent(action, 0, now, StatusError, ErrorDependencyFailed, "", 0, traceStartMs, windowEndMs))
+			return
+		}
 		depStatus, ok := reg.waitFinal(ctx, action.DependsOnActionID)
 		if !ok {
 			now := r.nowMs()
-			reg.finalize(action.ActionID, baseEvent(action, now, now, StatusTimeout, ErrorDependencyTimeout, "", 0, traceStartMs))
+			reg.finalize(action.ActionID, baseEvent(action, 0, now, StatusTimeout, ErrorDependencyTimeout, "", 0, traceStartMs, windowEndMs))
 			return
 		}
 		if depStatus != StatusApplied {
 			now := r.nowMs()
-			reg.finalize(action.ActionID, baseEvent(action, now, now, StatusError, ErrorDependencyFailed, "", 0, traceStartMs))
+			reg.finalize(action.ActionID, baseEvent(action, 0, now, StatusError, ErrorDependencyFailed, "", 0, traceStartMs, windowEndMs))
 			return
 		}
 	}
@@ -916,35 +1105,30 @@ func (r *runner) runTimedAction(ctx context.Context, reg *outcomeRegistry, actio
 	data, err := common.PackApplyActionsFromTrace([]common.TraceAction{action})
 	if err != nil {
 		now := r.nowMs()
-		reg.finalize(action.ActionID, baseEvent(action, now, now, StatusError, ErrorSubmit, "", 0, traceStartMs))
+		reg.finalize(action.ActionID, baseEvent(action, 0, now, StatusError, ErrorSubmit, "", 0, traceStartMs, windowEndMs))
 		return
 	}
 	txHash, submitMs, err := r.send(ctx, r.cfg.WMS, data, ApplyActionsGasFloor([]common.TraceAction{action}), "timed applyActions "+action.ActionID)
 	if err != nil {
 		now := r.nowMs()
-		if submitMs == 0 {
-			submitMs = now
+		if txHash != (ethcommon.Hash{}) {
+			reg.recordSubmission(action.ActionID, submitMs, txHash.Hex())
+			reg.finalize(action.ActionID, baseEvent(action, submitMs, now, StatusError, ErrorSubmit, txHash.Hex(), 0, traceStartMs, windowEndMs))
+		} else {
+			reg.finalize(action.ActionID, baseEvent(action, 0, now, StatusError, ErrorSubmit, "", 0, traceStartMs, windowEndMs))
 		}
-		reg.finalize(action.ActionID, baseEvent(action, submitMs, now, StatusError, ErrorSubmit, "", 0, traceStartMs))
 		return
 	}
+	reg.recordSubmission(action.ActionID, submitMs, txHash.Hex())
 
-	select {
-	case sem <- struct{}{}:
-	case <-ctx.Done():
-		now := r.nowMs()
-		reg.finalize(action.ActionID, baseEvent(action, submitMs, now, StatusTimeout, ErrorReceiptTimeout, txHash.Hex(), 0, traceStartMs))
-		return
-	}
-	receipt, werr := r.waitReceipt(ctx, txHash, time.Until(deadlineOf(ctx, r.cfg.Now)))
-	<-sem
+	receipt, werr := r.waitReceiptPooled(ctx, txHash, time.Until(deadlineOf(ctx, r.cfg.Now)), sem)
 	observeMs := r.nowMs()
 	if werr != nil {
-		reg.finalize(action.ActionID, baseEvent(action, submitMs, observeMs, StatusTimeout, ErrorReceiptTimeout, txHash.Hex(), 0, traceStartMs))
+		reg.finalize(action.ActionID, baseEvent(action, submitMs, observeMs, StatusTimeout, ErrorReceiptTimeout, txHash.Hex(), 0, traceStartMs, windowEndMs))
 		return
 	}
 	if receipt.Status != types.ReceiptStatusSuccessful {
-		reg.finalize(action.ActionID, baseEvent(action, submitMs, observeMs, StatusError, ErrorTxReverted, txHash.Hex(), receipt.BlockNumber.Int64(), traceStartMs))
+		reg.finalize(action.ActionID, baseEvent(action, submitMs, observeMs, StatusError, ErrorTxReverted, txHash.Hex(), receipt.BlockNumber.Int64(), traceStartMs, windowEndMs))
 		return
 	}
 	for _, lg := range receipt.Logs {
@@ -956,17 +1140,17 @@ func (r *runner) runTimedAction(ctx context.Context, reg *outcomeRegistry, actio
 			continue
 		}
 		if decoded.Kind == "ActionApplied" {
-			reg.finalize(action.ActionID, baseEvent(action, submitMs, observeMs, StatusApplied, "", txHash.Hex(), receipt.BlockNumber.Int64(), traceStartMs))
+			reg.finalize(action.ActionID, baseEvent(action, submitMs, observeMs, StatusApplied, "", txHash.Hex(), receipt.BlockNumber.Int64(), traceStartMs, windowEndMs))
 			return
 		}
 		if decoded.Kind == "ActionRejected" {
-			ev := baseEvent(action, submitMs, observeMs, StatusRejected, "", txHash.Hex(), receipt.BlockNumber.Int64(), traceStartMs)
+			ev := baseEvent(action, submitMs, observeMs, StatusRejected, "", txHash.Hex(), receipt.BlockNumber.Int64(), traceStartMs, windowEndMs)
 			ev.RejectReason = decoded.Reason
 			reg.finalize(action.ActionID, ev)
 			return
 		}
 	}
-	reg.finalize(action.ActionID, baseEvent(action, submitMs, observeMs, StatusError, ErrorMissingLog, txHash.Hex(), receipt.BlockNumber.Int64(), traceStartMs))
+	reg.finalize(action.ActionID, baseEvent(action, submitMs, observeMs, StatusError, ErrorMissingLog, txHash.Hex(), receipt.BlockNumber.Int64(), traceStartMs, windowEndMs))
 }
 
 func deadlineOf(ctx context.Context, nowFn func() time.Time) time.Time {
