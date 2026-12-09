@@ -1,0 +1,6 @@
+{
+  "trie-clean-cache": 64,
+  "trie-dirty-cache": 64,
+  "snapshot-cache": 32,
+  "metrics-expensive-enabled": false
+}
