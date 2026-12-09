@@ -1284,7 +1284,7 @@ func renderSummaryMarkdown(s *AggregateSummary) string {
 	return b.String()
 }
 
-func writeFileAtomic(path string, data []byte) error {
+func writeAggregateFileAtomic(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -1358,7 +1358,7 @@ func Aggregate(opts AggregateOptions) (*AggregateSummary, error) {
 		}
 	}
 	for _, f := range files {
-		if err := writeFileAtomic(f.path, f.data); err != nil {
+		if err := writeAggregateFileAtomic(f.path, f.data); err != nil {
 			return nil, err
 		}
 	}
