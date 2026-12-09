@@ -2,10 +2,12 @@ package common
 
 import (
 	"bytes"
+	stdcrypto "crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/asn1"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -317,90 +319,34 @@ func PublicCoordinates(priv *ecdsa.PrivateKey) (qx, qy [32]byte) {
 	return qx, qy
 }
 
-func signRFC6979(priv *ecdsa.PrivateKey, digest []byte) (r, s *big.Int, err error) {
-	if priv.D == nil || priv.Curve == nil {
-		return nil, nil, fmt.Errorf("invalid private key")
-	}
-	params := priv.Curve.Params()
-	order := params.N
-	qlen := order.BitLen()
-	z := bytesToIntTrunc(digest, qlen)
-
-	xOctets := intToOctets(priv.D, order)
-	hOctets := intToOctets(z, order)
-
-	v := bytes.Repeat([]byte{0x01}, 32)
-	k := bytes.Repeat([]byte{0x00}, 32)
-	k = hmacSHA256(k, append(append(v, 0x00), append(xOctets, hOctets...)...))
-	v = hmacSHA256(k, v)
-	k = hmacSHA256(k, append(append(v, 0x01), append(xOctets, hOctets...)...))
-	v = hmacSHA256(k, v)
-
-	for {
-		var t []byte
-		for len(t)*8 < qlen {
-			v = hmacSHA256(k, v)
-			t = append(t, v...)
-		}
-		candidate := bytesToIntTrunc(t, qlen)
-		if candidate.Sign() > 0 && candidate.Cmp(order) < 0 {
-			rx, _ := priv.Curve.ScalarBaseMult(intToBytes(candidate))
-			if rx != nil {
-				rVal := new(big.Int).Mod(rx, order)
-				if rVal.Sign() != 0 {
-					sVal := new(big.Int).Mul(rVal, priv.D)
-					sVal.Add(sVal, z)
-					inv := new(big.Int).ModInverse(candidate, order)
-					if inv != nil {
-						sVal.Mul(sVal, inv)
-						sVal.Mod(sVal, order)
-						if sVal.Sign() != 0 {
-							return rVal, sVal, nil
-						}
-					}
-				}
-			}
-		}
-		k = hmacSHA256(k, append(v, 0x00))
-		v = hmacSHA256(k, v)
-	}
-}
-
-func hmacSHA256(key, data []byte) []byte {
-	m := hmac.New(sha256.New, key)
-	m.Write(data)
-	return m.Sum(nil)
-}
-
-func intToOctets(v *big.Int, order *big.Int) []byte {
-	reduced := new(big.Int).Mod(v, order)
-	rolen := (order.BitLen() + 7) / 8
-	out := make([]byte, rolen)
-	reduced.FillBytes(out)
-	return out
-}
-
-func bytesToIntTrunc(b []byte, bitlen int) *big.Int {
-	x := new(big.Int).SetBytes(b)
-	excess := len(b)*8 - bitlen
-	if excess > 0 {
-		x.Rsh(x, uint(excess))
-	}
-	return x
-}
-
-func intToBytes(v *big.Int) []byte { return v.Bytes() }
-
+// SignRFC6979LowS signs a 32-byte SHA-256 digest with the stdlib
+// deterministic RFC6979 signer (PrivateKey.Sign with nil random, available
+// since Go 1.25 for P-256) and normalizes s to the low half-order.
 func SignRFC6979LowS(priv *ecdsa.PrivateKey, digest []byte) (r, s [32]byte, err error) {
-	rVal, sVal, err := signRFC6979(priv, digest)
+	if priv == nil || priv.D == nil || priv.Curve == nil {
+		return r, s, fmt.Errorf("invalid private key")
+	}
+	if len(digest) != sha256.Size {
+		return r, s, fmt.Errorf("digest length %d, want %d (SHA-256)", len(digest), sha256.Size)
+	}
+	der, err := priv.Sign(nil, digest, stdcrypto.SHA256)
 	if err != nil {
 		return r, s, err
 	}
+	var sig struct{ R, S *big.Int }
+	rest, err := asn1.Unmarshal(der, &sig)
+	if err != nil {
+		return r, s, fmt.Errorf("decode signature: %w", err)
+	}
+	if len(rest) != 0 || sig.R == nil || sig.S == nil {
+		return r, s, fmt.Errorf("decode signature: trailing or missing components")
+	}
+	sVal := sig.S
 	half := new(big.Int).Rsh(priv.Curve.Params().N, 1)
 	if sVal.Cmp(half) > 0 {
 		sVal = new(big.Int).Sub(priv.Curve.Params().N, sVal)
 	}
-	rVal.FillBytes(r[:])
+	sig.R.FillBytes(r[:])
 	sVal.FillBytes(s[:])
 	return r, s, nil
 }

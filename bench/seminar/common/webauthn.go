@@ -151,6 +151,13 @@ func VerifyTraceAction(ta TraceAction, qx, qy [32]byte) error {
 	if stored != recomputed {
 		return fmt.Errorf("%w: challenge mismatch", ErrInvalidAssertion)
 	}
+	rowKeyID, err := ParseHex32(ta.KeyID)
+	if err != nil {
+		return err
+	}
+	if rowKeyID != KeyID(qx, qy) {
+		return fmt.Errorf("%w: key_id mismatch", ErrInvalidAssertion)
+	}
 	authData, err := ParseHex(ta.AuthenticatorData)
 	if err != nil {
 		return err

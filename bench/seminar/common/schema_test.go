@@ -1,7 +1,9 @@
 package common
 
 import (
+	"encoding/csv"
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 )
@@ -50,6 +52,55 @@ func TestNodeMetricCSVHeaderAndEmptyFields(t *testing.T) {
 	}
 	if fields[3] != "42" || fields[4] != "" || fields[6] != "" || fields[11] != "" {
 		t.Fatalf("unexpected line: %s", line)
+	}
+}
+
+func TestNodeMetricCSVNonFiniteFloatsAreEmpty(t *testing.T) {
+	nan := math.NaN()
+	posInf := math.Inf(1)
+	row := NodeMetricRow{
+		TsMs: 1000, NodeID: "node-1", Role: "validator", HealthOK: true,
+		ConnectedWeightPct: &nan, CPUPct: &posInf, MemMB: &nan,
+	}
+	line := row.CSVLine()
+	if strings.Contains(line, "NaN") || strings.Contains(line, "Inf") {
+		t.Fatalf("non-finite values must not be written: %s", line)
+	}
+	records, err := csv.NewReader(strings.NewReader(line)).Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 12 {
+		t.Fatalf("want 12 fields got %d: %s", len(records), line)
+	}
+	for _, idx := range []int{4, 9, 10} {
+		if records[idx] != "" {
+			t.Fatalf("field %d=%q want empty in %s", idx, records[idx], line)
+		}
+	}
+}
+
+func TestNodeMetricCSVLineEscapesFields(t *testing.T) {
+	row := NodeMetricRow{
+		TsMs: 1000, NodeID: "peer,west", Role: `val"idator`, HealthOK: true,
+		LeaderID: "lea,der\nline",
+	}
+	line := row.CSVLine()
+	records, err := csv.NewReader(strings.NewReader(line)).Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 12 {
+		t.Fatalf("want 12 fields got %d: %q", len(records), line)
+	}
+	want := row.CSVRecord()
+	for i := range want {
+		if records[i] != want[i] {
+			t.Fatalf("field %d round-trip %q want %q (line %q)", i, records[i], want[i], line)
+		}
+	}
+	if records[1] != "peer,west" || records[11] != "lea,der\nline" {
+		t.Fatalf("escaped fields did not round-trip: %v", records)
 	}
 }
 

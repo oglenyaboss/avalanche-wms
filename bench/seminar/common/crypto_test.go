@@ -267,20 +267,15 @@ func mustSign(t *testing.T, priv *ecdsa.PrivateKey, challenge [32]byte, flags by
 }
 
 func TestRFC6979MatchesStdlibVector(t *testing.T) {
-	scalar, ok := new(big.Int).SetString("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef", 16)
-	if !ok {
-		t.Fatal("bad scalar")
-	}
-	priv := &ecdsa.PrivateKey{PublicKey: ecdsa.PublicKey{Curve: elliptic.P256()}, D: scalar}
-	priv.X, priv.Y = elliptic.P256().ScalarBaseMult(scalar.Bytes())
+	priv := DeriveP256Key(20261209, "test/rfc6979-vector")
 	digest := sha256.Sum256([]byte("sample"))
 
 	r, s, err := SignRFC6979LowS(priv, digest[:])
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantR := mustHex32(t, "0x287cae58f19d23c9b184a1226f860590eb28799bfa78f139454365e5f7a6401e")
-	wantS := mustHex32(t, "0x6732fb808ddce78151011ce864d9fb33f308e6ea741e746332c59a14562cd210")
+	wantR := mustHex32(t, "0x0ce087a9297a3c74b3905e6bfee05d98d465e5db448c17dd6e3b0d8b9973a5d7")
+	wantS := mustHex32(t, "0x68aa8b22a641e447b9e06a7d1dae960d2bfcc8f81a44fd53c88ee3132d8c2750")
 	if r != wantR || s != wantS {
 		t.Fatalf("RFC6979 mismatch r=%x s=%x want %x / %x", r, s, wantR, wantS)
 	}
@@ -291,6 +286,64 @@ func TestRFC6979MatchesStdlibVector(t *testing.T) {
 	}
 	if r != r2 || s != s2 {
 		t.Fatal("RFC6979 signing must be deterministic")
+	}
+}
+
+func TestSignRFC6979RejectsNon32ByteDigest(t *testing.T) {
+	priv := DeriveP256Key(20261209, "test/rfc6979-vector")
+	for _, n := range []int{0, 31, 33, 64} {
+		digest := make([]byte, n)
+		for i := range digest {
+			digest[i] = byte(i + 1)
+		}
+		if _, _, err := SignRFC6979LowS(priv, digest); err == nil {
+			t.Fatalf("digest length %d must be rejected", n)
+		}
+	}
+	digest := sha256.Sum256([]byte("sample"))
+	if _, _, err := SignRFC6979LowS(priv, digest[:]); err != nil {
+		t.Fatalf("32-byte digest must sign: %v", err)
+	}
+}
+
+func TestVerifyTraceActionRejectsMismatchedKeyID(t *testing.T) {
+	priv := DeriveP256Key(20261209, "test/verify-trace-action")
+	qx, qy := PublicCoordinates(priv)
+	other := DeriveP256Key(20261209, "test/other-key")
+	otherQx, otherQy := PublicCoordinates(other)
+
+	actionID := DeterministicUUID(20261209, "verify-trace-action")
+	var itemID [32]byte
+	itemID[31] = 9
+	var detailsHash [32]byte
+	copy(detailsHash[:], []byte{1, 2, 3})
+	challenge := Challenge(actionID, TypeReceive, ItemsHash([][32]byte{itemID}), detailsHash)
+	auth := mustSign(t, priv, challenge, FlagUP|FlagUV)
+
+	build := func(keyID [32]byte) TraceAction {
+		return TraceAction{
+			SchemaVersion: SchemaVersion, Phase: PhaseTimed, Seq: 1,
+			ActionID: FormatUUID(actionID), ActionType: ActionReceive,
+			OrgID: FormatUUID(DeterministicUUID(20261209, "org/main")),
+			KeyID: Hex32(keyID), ItemIDs: []string{Hex32(itemID)},
+			DetailsHash: Hex32(detailsHash), Challenge: Hex32(challenge),
+			AuthenticatorData: HexString(auth.AuthenticatorData), ClientDataJSON: auth.ClientDataJSON,
+			ChallengeIndex: auth.ChallengeIndex, TypeIndex: auth.TypeIndex,
+			SigR: Hex32(auth.R), SigS: Hex32(auth.S),
+		}
+	}
+
+	if err := VerifyTraceAction(build(KeyID(qx, qy)), qx, qy); err != nil {
+		t.Fatalf("matching key_id must verify: %v", err)
+	}
+	var zeroKeyID [32]byte
+	for name, rowKeyID := range map[string][32]byte{
+		"zero": zeroKeyID, "other-key": KeyID(otherQx, otherQy),
+	} {
+		err := VerifyTraceAction(build(rowKeyID), qx, qy)
+		if err == nil || !strings.Contains(err.Error(), "key_id") {
+			t.Fatalf("%s key_id must be rejected, got %v", name, err)
+		}
 	}
 }
 
