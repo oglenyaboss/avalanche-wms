@@ -25,6 +25,8 @@ func main() {
 		err = cmdOwnerKey(os.Args[2:])
 	case "owner-address":
 		err = cmdOwnerAddress(os.Args[2:])
+	case "pick-subnet":
+		err = cmdPickSubnet(os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)
@@ -72,6 +74,24 @@ func cmdRender(args []string) error {
 
 func cmdCreateSubnet(args []string) error {
 	return fmt.Errorf("create-subnet runs as init/cmd/subnetcreate in Docker (golang:1.24); see compose service subnet-create")
+}
+
+func cmdPickSubnet(args []string) error {
+	fs := flag.NewFlagSet("pick-subnet", flag.ContinueOnError)
+	runtimeDir := fs.String("runtime-dir", "", "runtime directory (required)")
+	project := fs.String("project", "", "docker project name (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *runtimeDir == "" || *project == "" {
+		return fmt.Errorf("--runtime-dir and --project are required")
+	}
+	prefix, err := semruntime.PickBenchSubnet(*runtimeDir, *project)
+	if err != nil {
+		return err
+	}
+	fmt.Println(prefix)
+	return nil
 }
 
 func cmdOwnerKey(args []string) error {

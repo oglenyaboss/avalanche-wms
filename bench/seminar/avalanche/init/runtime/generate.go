@@ -76,9 +76,13 @@ func SubnetValidatorEnd(primaryEnd uint64) uint64 {
 	return primaryEnd - SubnetValidatorEndBufferSec
 }
 
-// ExpectedPrimaryEnd is startTime + initialStakeDuration for the generated genesis.
+// ExpectedPrimaryEnd is the earliest primary-validator end in the generated
+// genesis. AvalancheGo staggers initial stakers: staker i ends at
+// startTime+initialStakeDuration-i*initialStakeDurationOffset, so the
+// earliest end is the last staker's (genesis.go buildValidators).
 func ExpectedPrimaryEnd(startTime uint64) uint64 {
-	return startTime + uint64(InitialStakeDuration)
+	staggered := uint64(len(ValidatorNames)-1) * uint64(InitialStakeDurationOffset)
+	return startTime + uint64(InitialStakeDuration) - staggered
 }
 
 type bootstrapFixture struct {

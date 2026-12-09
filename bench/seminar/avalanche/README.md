@@ -47,9 +47,13 @@ sidecar), `fault.json`, `platform-meta.json`, `contracts.json`, logs.
   (golden-vector tested) without linking go-ethereum (libevm C-symbol clash).
 - `compose.yaml` — 5 nodes, dynamic loopback ports `127.0.0.1::9650`, labels
   `seminar.bench=true` + `seminar.project=${SEMINAR_PROJECT}` on all
-  containers/volumes, fixed bench IPs `10.119.0.11-15` (avalanchego requires
-  IP literals for bootstrap/public-ip; also stable across kill/start, unlike
-  reassigned dynamic host ports — collector/kill1 probes use the fixed IPs).
+  containers/volumes, fixed bench IPs `<prefix>.11-15` where the /24 prefix
+  is allocated under the lease (`seminar-init pick-subnet`, overlap-checked
+  against existing docker networks, never touching foreign ones) and
+  exported as `SEMINAR_BENCH_IP_PREFIX`. Avalanchego requires IP literals
+  for bootstrap/public-ip. Collector and kill1 probes re-resolve val4's
+  published loopback port after restart (Docker remaps it on start) — no
+  bridge-IP routing from the host is assumed.
 - `node-config.snow32.json` / `node-config.snow43.json` — AvalancheGo node
   configs (snow params live here, NOT in Subnet-EVM chain-config),
   `health-check-frequency: "1s"`. `chain-config.json` — per-chain Subnet-EVM
@@ -57,9 +61,18 @@ sidecar), `fault.json`, `platform-meta.json`, `contracts.json`, logs.
   rendered to `chains/<blockchainID>/config.json` via `chain-config-dir`.
 - `contract-deploy/` — Foundry image with solc 0.8.28 pre-cached at build
   time (bench network has no reliable egress DNS at deploy time);
-  `deploy-contracts.sh` deploys Registry → SignedMappingWMS with the
-  trace-seed owner key.
+  `deploy-contracts.sh` is compile-only (keyless): artifacts go to the
+  shared volume and the host-side `init/cmd/deployer` signs/submits with
+  the trace-seed owner key held only in host process memory (never in
+  Docker metadata, container env, or argv).
 - `preflight.sh`, `collect-metrics.sh`, `collect_metrics_test.sh`, `run.sh`.
+
+- `node-metrics.csv` uses stable node names (`val1`..`val4`, `obs1`) as
+  `node_id` (what downstream aggregation selects on); the real staking
+  NodeIDs are recorded in manifest `platform_meta` (`validator_node_ids`,
+  `val1_node_id`, `observer_node_id`) for audit. Sampling is parallel per
+  cycle so a dead val4 cannot hide obs1's stop-window health profile;
+  connected weight comes only from the tracked chain's own health check.
 
 Runtime keys/genesis live only under `bench/seminar/.runtime/<project>/`
 (gitignored); never commit them.

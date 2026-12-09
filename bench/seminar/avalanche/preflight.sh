@@ -6,7 +6,7 @@
 #   VAL1_URL VAL2_URL VAL3_URL VAL4_URL OBS_URL (http bases, host loopback)
 #   SUBNET_ID BLOCKCHAIN_ID
 #   EVMRUNNER_BIN SEMINAR_INIT_BIN OWNER_SEED (default 20261209)
-#   SEMINAR_PROJECT COMPOSE_FILE CONTRACT_RPC_URL (container-internal, for deploy)
+#   SEMINAR_PROJECT COMPOSE_FILE DEPLOYER_BIN (host deployer, key in-memory only)
 # Writes platform-meta JSON (manifest platform_meta fragment) to PLATFORM_META_OUT.
 set -u
 
@@ -26,6 +26,7 @@ BLOCKCHAIN_ID="${BLOCKCHAIN_ID:?BLOCKCHAIN_ID required}"
 OWNER_SEED="${OWNER_SEED:-20261209}"
 EVMRUNNER_BIN="${EVMRUNNER_BIN:?EVMRUNNER_BIN required}"
 SEMINAR_INIT_BIN="${SEMINAR_INIT_BIN:?SEMINAR_INIT_BIN required}"
+DEPLOYER_BIN="${DEPLOYER_BIN:?DEPLOYER_BIN required}"
 PROJECT="${SEMINAR_PROJECT:?SEMINAR_PROJECT required}"
 COMPOSE_FILE="${COMPOSE_FILE:-$SCRIPT_DIR/compose.yaml}"
 
@@ -40,7 +41,7 @@ MIN_PCT=$(awk -v a="$ALPHA" -v k="$K" 'BEGIN {printf "%.2f", (a/k)*80 + 20}')
 
 fail() { echo "preflight: FAIL: $*" >&2; exit 1; }
 
-curl_bounded() { timeout 30 curl -s -m 25 "$@"; }
+curl_bounded() { timeout -k 5s 30s curl -s -m 25 "$@"; }
 
 rpc_result() {
     # rpc_result <url> <json-body> -> .result or empty; prints RPC error to stderr of caller file?
@@ -50,7 +51,7 @@ rpc_result() {
 compose_cmd() { docker compose -p "$PROJECT" -f "$COMPOSE_FILE" "$@"; }
 
 read_shared() {
-    docker run --rm --entrypoint cat -v "${PROJECT}_shared_state:/shared:ro" seminar119/foundry-contract-deploy:stable-0.8.28-solc "/shared/$1" 2>/dev/null || true
+    timeout -k 5s 30s docker run --rm --entrypoint cat -v "${PROJECT}_shared_state:/shared:ro" seminar119/foundry-contract-deploy:stable-0.8.28-solc "/shared/$1" 2>/dev/null || true
 }
 
 # (a) exactly 4 subnet validators, weight 100 each, matching runtime NodeIDs.
@@ -103,10 +104,15 @@ for pair in "val1:${VAL1_URL:?}" "val2:${VAL2_URL:?}" "val3:${VAL3_URL:?}" "val4
     echo "    $name healthy, connected=100%"
 done
 
-# (c) contracts deployed (Foundry, writable cache/out inside the container).
+# (c) contracts deployed: Foundry compiles inside contract-deploy
+# (keyless, writable cache/out); the host-side deployer signs with the
+# owner key held only in its own process memory (never Docker metadata/argv).
 echo "==> preflight: contracts"
-REGISTRY=$(read_shared registry_addr.txt | tr -d '[:space:]')
-WMS=$(read_shared contract_addr.txt | tr -d '[:space:]')
+REGISTRY=""; WMS=""
+if [ -f "$OUT_DIR/contracts.json" ]; then
+    REGISTRY=$(jq -r '.registry // empty' "$OUT_DIR/contracts.json")
+    WMS=$(jq -r '.wms // empty' "$OUT_DIR/contracts.json")
+fi
 code_of() {
     curl_bounded -X POST -H 'Content-Type: application/json' \
         --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getCode\",\"params\":[\"$1\",\"latest\"]}" \
@@ -120,20 +126,28 @@ if [ "$needs_deploy" = "0" ]; then
     [ "$(code_of "$WMS")" = "0x" ] && needs_deploy=1
 fi
 if [ "$needs_deploy" = "1" ]; then
-    echo "==> preflight: deploying contracts via Foundry service"
-    OWNER_PRIVATE_KEY="$("$SEMINAR_INIT_BIN" owner-key --seed "$OWNER_SEED")"
-    export OWNER_PRIVATE_KEY
-    export CONTRACT_RPC_URL
-    timeout 600 docker compose -p "$PROJECT" -f "$COMPOSE_FILE" run --rm contract-deploy > "$OUT_DIR/contract-deploy.log" 2>&1 \
-        || { cat "$OUT_DIR/contract-deploy.log" >&2; fail "contract-deploy failed"; }
-    REGISTRY=$(read_shared registry_addr.txt | tr -d '[:space:]')
-    WMS=$(read_shared contract_addr.txt | tr -d '[:space:]')
+    echo "==> preflight: compiling contracts via Foundry service (keyless)"
+    timeout -k 5s 600s docker compose -p "$PROJECT" -f "$COMPOSE_FILE" run --rm contract-deploy > "$OUT_DIR/contract-deploy.log" 2>&1 \
+        || { cat "$OUT_DIR/contract-deploy.log" >&2; fail "contract compile failed"; }
+    mkdir -p "$OUT_DIR/artifacts"
+    for name in ConsortiumRegistry SignedMappingWMS; do
+        timeout -k 5s 30s timeout -k 5s 30s docker run --rm --entrypoint cat -v "${PROJECT}_shared_state:/shared:ro" seminar119/foundry-contract-deploy:stable-0.8.28-solc "/shared/artifacts/$name.json" > "$OUT_DIR/artifacts/$name.json" 2>/dev/null \
+            || fail "artifact $name capture failed"
+        [ -s "$OUT_DIR/artifacts/$name.json" ] || fail "artifact $name empty"
+    done
+    echo "==> preflight: deploying via host deployer (key in host memory only)"
+    timeout -k 5s 600s "$DEPLOYER_BIN" --rpc "$RPC_URL" --seed "$OWNER_SEED" \
+        --registry-artifact "$OUT_DIR/artifacts/ConsortiumRegistry.json" \
+        --wms-artifact "$OUT_DIR/artifacts/SignedMappingWMS.json" \
+        --out "$OUT_DIR/contracts.json" > "$OUT_DIR/deployer.log" 2>&1 \
+        || { cat "$OUT_DIR/deployer.log" >&2; fail "host deployer failed"; }
+    REGISTRY=$(jq -r '.registry // empty' "$OUT_DIR/contracts.json")
+    WMS=$(jq -r '.wms // empty' "$OUT_DIR/contracts.json")
     [ -n "$REGISTRY" ] && [ -n "$WMS" ] || fail "contract addresses missing after deploy"
 fi
 [ "$(code_of "$REGISTRY")" != "0x" ] || fail "ConsortiumRegistry $REGISTRY has no code"
 [ "$(code_of "$WMS")" != "0x" ] || fail "SignedMappingWMS $WMS has no code"
 echo "    registry=$REGISTRY wms=$WMS"
-jq -n --arg registry "$REGISTRY" --arg wms "$WMS" '{registry: $registry, wms: $wms}' > "$OUT_DIR/contracts.json"
 
 # (d) direct 160-byte P-256 precompile probes at 0x100.
 echo "==> preflight: 160-byte P-256 probes (eth_call 0x100)"
@@ -162,7 +176,7 @@ echo "    valid=0x00..01 mutated=0x"
 # with native P-256 gas proof, negative BadSignature probe).
 echo "==> preflight: evmrunner --bootstrap-and-probe"
 mkdir -p "$OUT_DIR/preflight"
-timeout 600 "$EVMRUNNER_BIN" \
+timeout -k 5s 600s "$EVMRUNNER_BIN" \
     --rpc "$RPC_URL" --chain-id 99999 \
     --registry "$REGISTRY" --wms "$WMS" \
     --owner-seed "$OWNER_SEED" --gas-policy auto \
@@ -184,6 +198,10 @@ IREASON=$(jq -r '.invalid_receive.reject_reason' "$PROBE_RESULT")
 echo "    probe ok: 1-item gas=$GAS (<140000), negative=BadSignature(3)"
 
 mkdir -p "$(dirname "$PLATFORM_META_OUT")"
+# Real staking NodeIDs for audit (CSV node_id stays the stable val1..obs1).
+VAL_IDS=$(jq -r '[.nodes[] | select(.role=="validator") | .node_id] | join(",")' "$RUNTIME_DIR/nodes.json")
+OBS_ID=$(jq -r '.nodes[] | select(.role=="observer") | .node_id' "$RUNTIME_DIR/nodes.json")
+VAL1_ID=$(jq -r '.nodes[] | select(.name=="val1") | .node_id' "$RUNTIME_DIR/nodes.json")
 jq -n \
     --arg chain_id "$BLOCKCHAIN_ID" \
     --arg subnet_id "$SUBNET_ID" \
@@ -191,6 +209,9 @@ jq -n \
     --arg k "$K" --arg alpha "$ALPHA" --arg beta "$BETA" \
     --arg min_percent_connected "$MIN_PCT" \
     --arg p256_native_1item_gas "$GAS" \
+    --arg validator_node_ids "$VAL_IDS" \
+    --arg observer_node_id "$OBS_ID" \
+    --arg val1_node_id "$VAL1_ID" \
     '{
         chain_id: $chain_id,
         subnet_id: $subnet_id,
@@ -204,6 +225,9 @@ jq -n \
         network_id: "1337",
         evm_chain_id: "99999",
         p256_native_1item_gas: $p256_native_1item_gas,
+        validator_node_ids: $validator_node_ids,
+        observer_node_id: $observer_node_id,
+        val1_node_id: $val1_node_id,
         experiment_scope: "pilot_subset_snow32_snow43_of_issue_86"
     }' > "$PLATFORM_META_OUT"
 echo "==> preflight: OK (platform_meta -> $PLATFORM_META_OUT)"

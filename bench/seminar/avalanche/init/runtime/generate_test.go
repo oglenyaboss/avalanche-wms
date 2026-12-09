@@ -79,12 +79,32 @@ func TestGenerateRuntimeKeysAndGenesis(t *testing.T) {
 	if meta.StartTime != wantStart {
 		t.Fatalf("startTime=%d want %d", meta.StartTime, wantStart)
 	}
-	wantEnd := SubnetValidatorEnd(ExpectedPrimaryEnd(wantStart))
-	if meta.SubnetValidatorEnd != wantEnd {
-		t.Fatalf("subnet end=%d want %d", meta.SubnetValidatorEnd, wantEnd)
+	// Regression (F20): avalanchego genesis staggers primary validator ends
+	// by InitialStakeDurationOffset per staker (i-th end = start+duration-
+	// i*offset), so the earliest primary end belongs to the LAST staker.
+	// Compute the expectation independently from the generated genesis file
+	// fields -- never via ExpectedPrimaryEnd/SubnetValidatorEnd helpers.
+	genRaw, err := os.ReadFile(filepath.Join(runtimeDir, "network-genesis.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if wantEnd == 2095782568 {
-		t.Fatalf("subnet end must be dynamic, got single-node hardcoded 2036 value")
+	var genFields struct {
+		StartTime    uint64 `json:"startTime"`
+		Duration     uint64 `json:"initialStakeDuration"`
+		Offset       uint64 `json:"initialStakeDurationOffset"`
+		Stakers      []struct {
+			NodeID string `json:"nodeID"`
+		} `json:"initialStakers"`
+	}
+	if err := json.Unmarshal(genRaw, &genFields); err != nil {
+		t.Fatal(err)
+	}
+	wantSubnetEnd := genFields.StartTime + genFields.Duration -
+		uint64(len(genFields.Stakers)-1)*genFields.Offset - 3600
+	if meta.SubnetValidatorEnd != wantSubnetEnd {
+		t.Fatalf("subnet end=%d want %d (start %d + duration %d - %d*offset %d - 3600)",
+			meta.SubnetValidatorEnd, wantSubnetEnd, genFields.StartTime, genFields.Duration,
+			len(genFields.Stakers)-1, genFields.Offset)
 	}
 	if SubnetValidatorEnd(100000) != 100000-3600 {
 		t.Fatalf("SubnetValidatorEnd arithmetic wrong")

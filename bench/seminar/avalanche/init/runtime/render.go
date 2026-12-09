@@ -25,14 +25,8 @@ func (p SnowProfile) MinPercentConnected() float64 {
 }
 
 // NodeIPs are the fixed bench-network addresses assigned in compose.yaml
-// (avalanchego bootstrap-ips/public-ip require IP literals, not hostnames).
-var NodeIPs = map[string]string{
-	"val1": "10.119.0.11",
-	"val2": "10.119.0.12",
-	"val3": "10.119.0.13",
-	"val4": "10.119.0.14",
-	"obs1": "10.119.0.15",
-}
+// for the allocated prefix (see BenchPrefix/NodeIPsForPrefix).
+var NodeIPs = NodeIPsForPrefix(DefaultBenchPrefix)
 
 // RenderConfigs writes per-node avalanchego node-config.json files from the
 // profile template plus runtime fields, and (when chainID is known) the
@@ -63,6 +57,7 @@ func RenderConfigs(runtimeDir, profile, templateDir, subnetID, chainID string) e
 	if !found {
 		return fmt.Errorf("val1 missing from nodes.json")
 	}
+	nodeIPs := NodeIPsForPrefix(BenchPrefix(runtimeDir))
 
 	for _, node := range meta.Nodes {
 		cfg := cloneMap(tmpl)
@@ -80,12 +75,12 @@ func RenderConfigs(runtimeDir, profile, templateDir, subnetID, chainID string) e
 		cfg["snow-commit-threshold"] = prof.Beta
 		cfg["health-check-frequency"] = "1s"
 		cfg["track-subnets"] = subnetID
-		cfg["public-ip"] = NodeIPs[node.Name]
+		cfg["public-ip"] = nodeIPs[node.Name]
 		if node.Name == "val1" {
 			cfg["bootstrap-ips"] = ""
 			cfg["bootstrap-ids"] = ""
 		} else {
-			cfg["bootstrap-ips"] = NodeIPs["val1"] + ":9651"
+			cfg["bootstrap-ips"] = nodeIPs["val1"] + ":9651"
 			cfg["bootstrap-ids"] = val1.NodeID
 		}
 		if err := writeJSON(filepath.Join(runtimeDir, node.Name, "node-config.json"), cfg); err != nil {

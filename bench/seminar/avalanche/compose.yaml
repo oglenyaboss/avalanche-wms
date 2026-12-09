@@ -27,7 +27,7 @@ services:
     command: ["./avalanchego", "--config-file=/node-runtime/node-config.json"]
     networks:
       bench:
-        ipv4_address: "10.119.0.11"
+        ipv4_address: "${SEMINAR_BENCH_IP_PREFIX:-172.28.119}.11"
         aliases:
           - "${SEMINAR_PROJECT:-seminar119}-val1-netem"
 
@@ -47,7 +47,7 @@ services:
     command: ["./avalanchego", "--config-file=/node-runtime/node-config.json"]
     networks:
       bench:
-        ipv4_address: "10.119.0.12"
+        ipv4_address: "${SEMINAR_BENCH_IP_PREFIX:-172.28.119}.12"
         aliases:
           - "${SEMINAR_PROJECT:-seminar119}-val2-netem"
 
@@ -67,7 +67,7 @@ services:
     command: ["./avalanchego", "--config-file=/node-runtime/node-config.json"]
     networks:
       bench:
-        ipv4_address: "10.119.0.13"
+        ipv4_address: "${SEMINAR_BENCH_IP_PREFIX:-172.28.119}.13"
         aliases:
           - "${SEMINAR_PROJECT:-seminar119}-val3-netem"
 
@@ -87,7 +87,7 @@ services:
     command: ["./avalanchego", "--config-file=/node-runtime/node-config.json"]
     networks:
       bench:
-        ipv4_address: "10.119.0.14"
+        ipv4_address: "${SEMINAR_BENCH_IP_PREFIX:-172.28.119}.14"
         aliases:
           - "${SEMINAR_PROJECT:-seminar119}-val4-netem"
 
@@ -107,7 +107,7 @@ services:
     command: ["./avalanchego", "--config-file=/node-runtime/node-config.json"]
     networks:
       bench:
-        ipv4_address: "10.119.0.15"
+        ipv4_address: "${SEMINAR_BENCH_IP_PREFIX:-172.28.119}.15"
 
   subnet-create:
     build:
@@ -131,9 +131,6 @@ services:
     container_name: "${SEMINAR_PROJECT:-seminar119}-contract-deploy"
     restart: "no"
     labels: *bench-labels
-    environment:
-      RPC_URL: "${CONTRACT_RPC_URL:-}"
-      OWNER_PRIVATE_KEY: "${OWNER_PRIVATE_KEY:-}"
     volumes:
       - ../../../ledger-adapter/contracts:/contracts:ro
       - ./deploy-contracts.sh:/deploy-contracts.sh:ro
@@ -204,4 +201,4 @@ networks:
     labels: *bench-labels
     ipam:
       config:
-        - subnet: "10.119.0.0/24"
+        - subnet: "${SEMINAR_BENCH_IP_PREFIX:-172.28.119}.0/24"

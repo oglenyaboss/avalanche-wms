@@ -53,7 +53,7 @@ func TestRenderSnow43Config(t *testing.T) {
 		t.Fatalf("val1 bootstrap-ips=%v want empty", cfg["bootstrap-ips"])
 	}
 	obs := readJSONMap(t, filepath.Join(runtimeDir, "obs1", "node-config.json"))
-	if obs["bootstrap-ips"] != "10.119.0.11:9651" {
+	if obs["bootstrap-ips"] != "172.28.119.11:9651" {
 		t.Fatalf("obs bootstrap-ips=%v", obs["bootstrap-ips"])
 	}
 	chainCfg := readJSONMap(t, filepath.Join(runtimeDir, "chains", chainID, "config.json"))
