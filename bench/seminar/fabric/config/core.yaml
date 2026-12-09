@@ -1,0 +1,104 @@
+# Peer overrides. Compose environment (CORE_PEER_*) takes precedence; this
+# file is mounted over /etc/hyperledger/fabric/core.yaml in peer containers
+# and carries only values identical for all peers. Unset keys fall back to
+# the peer binary's built-in defaults.
+peer:
+  listenAddress: 0.0.0.0:7051
+  chaincodeListenAddress: 0.0.0.0:7052
+  endorsementPlugin: enabled
+  validationPlugin: vscc
+  gossip:
+    interval: 2s
+    pullInterval: 4s
+    useLeaderElection: true
+    orgLeaderSelectionUserOnly: true
+  tls:
+    enabled: true
+    cert:
+      file: tls/server.crt
+    key:
+      file: tls/server.key
+    rootcert:
+      file: tls/ca.crt
+    clientAuthRequired: false
+  BCCSP:
+    Default: SW
+    SW:
+      Hash: SHA2
+      Security: 256
+      FileKeyStore:
+        KeyStore:
+    PKCS11:
+      Library:
+      Label:
+      Pin:
+      Hash:
+      Security: 256
+      FileKeyStore:
+        KeyStore:
+  handlers:
+    authFilters:
+      - name: DefaultAuth
+      - name: ExpirationCheck
+      - name: TimeWindowCheck
+    decorators:
+      - name: DefaultDecorator
+    endorsers:
+      escc:
+        name: DefaultEndorsement
+        library:
+    validators:
+      vscc:
+        name: DefaultValidation
+        library:
+  discovery:
+    enabled: true
+  gateway:
+    enabled: true
+    endorsementTimeout: 30s
+    broadcastTimeout: 30s
+    dialTimeout: 2m
+  profile:
+    enabled: false
+  logging:
+    level: INFO
+vm:
+  endpoint: unix:///var/run/docker.sock
+  docker:
+    tls:
+      enabled: false
+    hostConfig:
+      networkMode: ""
+      binds: []
+  path: /var/hyperledger/production/chaincodes
+chaincode:
+  builder: hyperledger/fabric-ccenv:3.1.5
+  golang:
+    runtime: hyperledger/fabric-baseos:3.1.5
+    dynamicLink: false
+  externalBuilders: []
+  mode: net
+  system:
+    _lifecycle: enable
+    cscc: enable
+    lscc: enable
+    qscc: enable
+  pull:
+    timeout: 1m0s
+  startupTimeout: 15s
+  keepalive: 30s
+  installTimeout: 120s
+ledger:
+  snapshots:
+    rootDir: /var/hyperledger/production/snapshots
+  blockchain:
+    state:
+      stateDatabase: LevelDB
+  history:
+    historyDatabase: leveldb
+operations:
+  listenAddress: 0.0.0.0:9443
+  tls:
+    enabled: false
+metrics:
+  provider: prometheus
