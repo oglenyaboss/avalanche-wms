@@ -356,7 +356,11 @@ on_signal() {
         FOREGROUND_PID=""
     fi
     stop_pid_bounded "$KILL1_PID" 10; KILL1_PID=""
-    fail_stage "failed_measurement" "interrupted_by_signal"
+    if [ -f "$OUT_DIR/trace-start.json" ]; then
+        fail_stage "failed_measurement" "interrupted_by_signal"
+    else
+        fail_stage "failed_preflight" "interrupted_by_signal"
+    fi
     teardown
     if declare -F finalize_manifest >/dev/null 2>&1 && declare -F emit_runreport >/dev/null 2>&1; then
         finalize_manifest
