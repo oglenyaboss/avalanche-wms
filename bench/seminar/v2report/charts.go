@@ -44,6 +44,10 @@ func f3(v float64) string {
 	return strconv.FormatFloat(v, 'f', 3, 64)
 }
 
+func ftick(v float64) string {
+	return strconv.FormatFloat(v, 'g', 4, 64)
+}
+
 func svgOpen(title string) string { return svgOpenHeight(title, cH) }
 
 func svgOpenHeight(title string, height int) string {
@@ -464,7 +468,7 @@ func RenderBatchControlSVG(sum *SummaryV2, mech *V1Mechanisms) string {
 	if plot.yMax <= 1 {
 		plot.yMax = 100
 	}
-	drawAxes(&b, plot, "profile / mode", "p95 latency submit-to-observe, ms (median of valid repeats)", ticks5(0, plot.yMax), func(v float64) string { return fnum(v) }, nil, nil, nil, nil, "")
+	drawAxes(&b, plot, "profile / mode", "p95 latency submit-to-observe, ms (median of valid repeats)", ticks5(0, plot.yMax), func(v float64) string { return ftick(v) }, nil, nil, nil, nil, "")
 	slot := plot.width / float64(maxInt2(len(cats), 1))
 	for i, c := range cats {
 		cx := plot.left + slot*(float64(i)+0.5)
@@ -793,7 +797,7 @@ func RenderScaleSVG(sum *SummaryV2) string {
 		}
 	}
 	textEl(&b, 80, 58, 13, "#111827", "(a) NetIO per action + p95 latency by consensus size N")
-	drawAxes(&b, plotA, "consensus nodes N", "net KB/action/consensus node (decimal KB)", ticks5(0, plotA.yMax), func(v float64) string { return fnum(v) }, []float64{4, 7, 10}, func(v float64) string { return fnum(v) }, rightPrimary, func(pv float64) string {
+	drawAxes(&b, plotA, "consensus nodes N", "net KB/action/consensus node (decimal KB)", ticks5(0, plotA.yMax), func(v float64) string { return ftick(v) }, []float64{4, 7, 10}, func(v float64) string { return fnum(v) }, rightPrimary, func(pv float64) string {
 		// pv is primary-equivalent; recover secondary label by index lookup is avoided: caller labels via formatted secondary value stored parallel.
 		///rightPrimary values are monotonic; find nearest label.
 		best := 0.0
@@ -808,7 +812,7 @@ func RenderScaleSVG(sum *SummaryV2) string {
 				best = lv
 			}
 		}
-		return fnum(best)
+		return ftick(best)
 	}, "p95 latency, ms")
 	// Panel A lines: net solid, p95 dashed (secondary scale).
 	legendY := plotA.top + 16
@@ -887,7 +891,7 @@ func RenderScaleSVG(sum *SummaryV2) string {
 	if plotB.yMax <= 1 {
 		plotB.yMax = 1
 	}
-	drawAxes(&b, plotB, "consensus nodes N", "polls/block (snow43, kill1)", ticks5(0, plotB.yMax), func(v float64) string { return fnum(v) }, []float64{4, 7, 10}, func(v float64) string { return fnum(v) }, nil, nil, "")
+	drawAxes(&b, plotB, "consensus nodes N", "polls/block (snow43, kill1)", ticks5(0, plotB.yMax), func(v float64) string { return ftick(v) }, []float64{4, 7, 10}, func(v float64) string { return fnum(v) }, nil, nil, "")
 	color43 := profileColors["avalanche-snow43"]
 	var lineXY []scaleXY
 	sort.Slice(pollsPts, func(i, j int) bool { return pollsPts[i].Nodes < pollsPts[j].Nodes })
