@@ -286,3 +286,53 @@ func TestGatewayCommitStatusUnavailablePreservedWhenLaterCallExpires(t *testing.
 		t.Fatalf("submit RPCs=%d want exactly 1 (no rebroadcast)", len(s.ids))
 	}
 }
+
+type canceledAfterUnavailableStub struct {
+	gatewayStub
+	cancel context.CancelFunc
+	polls  int
+}
+
+func (s *canceledAfterUnavailableStub) Invoke(ctx context.Context, method string, in, out any, opts ...grpc.CallOption) error {
+	if hasSuffix(method, "/CommitStatus") {
+		s.polls++
+		if s.polls == 1 {
+			return status.Error(codes.Unavailable, "peer down")
+		}
+		s.cancel()
+		return status.Error(codes.Canceled, "call canceled")
+	}
+	return s.gatewayStub.Invoke(ctx, method, in, out, opts...)
+}
+
+// Caller cancellation during a later commit-status RPC must preserve
+// the preceding transient Unavailable (like the deadline case), keep
+// the stable commit_status phase/code, and retain the cancel context.
+func TestGatewayCommitStatusTransientPreservedOnCallerCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &canceledAfterUnavailableStub{cancel: cancel}
+	realGw, err := client.Connect(fakeID{}, client.WithClientConnection(s), client.WithSign(func([]byte) ([]byte, error) { return []byte("s"), nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer realGw.Close()
+	g := &gatewayFabricClient{contract: realGw.GetNetwork("warehouse").GetContract("seminar"), submitTimeout: time.Second}
+	res, err := g.SubmitAction(ctx, "{}", nil)
+	if err == nil {
+		t.Fatal("want error")
+	}
+	if !strings.Contains(err.Error(), "peer down") {
+		t.Fatalf("got %v; want last transient preserved", err)
+	}
+	if !strings.Contains(err.Error(), "context canceled") {
+		t.Fatalf("got %v; want context canceled preserved", err)
+	}
+	out := mapTxResult(res, err)
+	if out.ErrorCode != "commit_status_error" {
+		t.Fatalf("outcome=%+v want commit_status_error (err=%v)", out, err)
+	}
+	if !strings.Contains(out.ErrorMessage, "peer down") {
+		t.Fatalf("outcome message lost transient: %+v", out)
+	}
+}

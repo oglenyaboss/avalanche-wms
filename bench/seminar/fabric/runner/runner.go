@@ -341,10 +341,10 @@ func (reg *outcomeRegistry) finalize(actionID string, ev RawEvent) {
 	}
 	s.mu.Lock()
 	if s.done {
-		// The drain sweep may have finalized this slot with a generic
-		// ctx message before the submit worker reported its actual
-		// transient gRPC error; the worker's message wins (status and
-		// evidence timestamps stay as swept). All under s.mu.
+		// Only a slot the sweep actually finalized may receive a late
+		// worker diagnostic; status, error_code and evidence timestamps
+		// stay as swept. A slot the worker finalized itself keeps its
+		// own event untouched.
 		if s.swept && ev.ErrorMessage != "" {
 			s.event.ErrorMessage = ev.ErrorMessage
 		}
@@ -352,6 +352,32 @@ func (reg *outcomeRegistry) finalize(actionID string, ev RawEvent) {
 		return
 	}
 	s.done = true
+	s.event = ev
+	s.status = ev.Status
+	s.hasStatus = true
+	s.mu.Unlock()
+	close(s.doneCh)
+}
+
+// finalizeSwept atomically wins finalization for the drain sweep: it
+// marks the slot swept only when the sweep records the event itself.
+// If the worker finalized first, the sweep event is discarded and the
+// slot is not marked swept, so no later finalize can treat the sweep
+// as a late worker and overwrite the real diagnostic.
+func (reg *outcomeRegistry) finalizeSwept(actionID string, ev RawEvent) {
+	reg.mu.Lock()
+	s, ok := reg.slots[actionID]
+	reg.mu.Unlock()
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	if s.done {
+		s.mu.Unlock()
+		return
+	}
+	s.done = true
+	s.swept = true
 	s.event = ev
 	s.status = ev.Status
 	s.hasStatus = true
@@ -498,14 +524,7 @@ func (reg *outcomeRegistry) recordLastError(actionID, msg string) {
 func (reg *outcomeRegistry) finalizeUnfinished(makeEvent func(action TraceAction, sub submissionInfo) RawEvent, actions []parsedAction) {
 	for _, pa := range actions {
 		if _, ok := reg.statusOf(pa.action.ActionID); !ok {
-			reg.mu.Lock()
-			if s, ok := reg.slots[pa.action.ActionID]; ok {
-				s.mu.Lock()
-				s.swept = true
-				s.mu.Unlock()
-			}
-			reg.mu.Unlock()
-			reg.finalize(pa.action.ActionID, makeEvent(pa.action, reg.submission(pa.action.ActionID)))
+			reg.finalizeSwept(pa.action.ActionID, makeEvent(pa.action, reg.submission(pa.action.ActionID)))
 		}
 	}
 }

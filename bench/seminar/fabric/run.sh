@@ -1213,22 +1213,23 @@ kill2_quorum_cycle() {
     # The shared helper writes fault.json itself (including its
     # diagnostic no-stop shape, which finalize_manifest does not publish
     # as an injection because actual_stop_ts_ms is null there).
+    #
+    # Hand off with exec so KILL2_PID owns the exact injector process:
+    # cancelling/reaping KILL2_PID through stop_pid_bounded then stops
+    # the injector itself (no orphaned child can restart the follower
+    # or write fault.json during teardown), and the helper's exit code
+    # is retained as this worker's. Roles are logged here as intent
+    # only; the helper supplies the stop/loss evidence.
     local probe_cmd
     printf -v probe_cmd 'bash %q' "$SCRIPT_DIR/runner/kill2-probe.sh"
-    KILL1_TARGET_ROLE="orderer-quorum" \
-    KILL2_RESYNC_PROBE_CMD="$probe_cmd" \
-    KILL2_PROBE_TIMEOUT_SEC="${KILL2_PROBE_TIMEOUT_SEC:-15}" \
-        bash "$SEMINAR_DIR/scripts/netem.sh" kill2-cycle \
+    export KILL1_TARGET_ROLE="orderer-quorum"
+    export KILL2_RESYNC_PROBE_CMD="$probe_cmd"
+    export KILL2_PROBE_TIMEOUT_SEC="${KILL2_PROBE_TIMEOUT_SEC:-15}"
+    echo "kill2: selected leader=$leader follower=$follower survivor=$survivor; handing off to shared kill2-cycle restarted(intent)=$follower kept_down(intent)=$leader"
+    exec bash "$SEMINAR_DIR/scripts/netem.sh" kill2-cycle \
             "$follower_container" "$leader_container" "$survivor_container" \
             "$trace_start_file" "$FAULT_OFFSET" "$FAULT_DURATION" "$OUT_DIR/fault.json" \
             --target1-id "$follower" --target2-id "$leader" --project "$PROJECT"
-    local rc=$?
-    if [ "$rc" != "0" ]; then
-        echo "kill2: shared kill2-cycle failed rc=$rc leader=$leader follower=$follower survivor=$survivor" >&2
-        return "$rc"
-    fi
-    echo "kill2: quorum lost leader=$leader follower=$follower survivor=$survivor restarted=$follower kept_down=$leader"
-    return 0
 }
 
 # wait_kill2_helper: bounded wait for the kill2 worker (marker cancel
@@ -1436,14 +1437,9 @@ if [ "$PREFLIGHT_OK" = "1" ] && [ "$MEASURE_OK" = "1" ]; then
         fi
     fi
 
-    if [ "$MODE" = "kill2" ] && [ -f "$OUT_DIR/fault.json" ]; then
-        if ! python3 "$SCRIPT_DIR/runner/kill2-gate.py" "$OUT_DIR/fault.json" "$OUT_DIR/raw-events.jsonl" "$OUT_DIR/node-metrics.csv" "$FAULT_DURATION" >"$OUT_DIR/kill2-gate.log" 2>&1; then
-            cat "$OUT_DIR/kill2-gate.log"
-            MEASURE_OK=0; fail_stage "failed_measurement" "kill2_fault_gate_failed"
-        else
-            cat "$OUT_DIR/kill2-gate.log"
-        fi
-    fi
+    # kill2 fault proof is gated AFTER emit_runreport below: the gate
+    # requires the generated run-summary.json (canonical post window)
+    # which only exists once the report has been emitted.
 
     if [ "$NETEM_APPLIED" = "1" ]; then
         RESTORE_OK=1
@@ -1519,6 +1515,23 @@ teardown
 # --- finalize manifest + terminal report (after teardown) ------------------------------
 finalize_manifest
 emit_runreport
+
+# kill2 gate (final, independent): runs only after the summary exists
+# and trusts its canonical post window (top-level == window.post > 0,
+# enforced inside kill2-gate.py with the summary path explicit and
+# required). On failure the measurement stage is recorded (first
+# existing stage/reason preserved by fail_stage) and manifest/summary
+# are regenerated once so all artifacts agree.
+if [ "$MODE" = "kill2" ] && [ -f "$OUT_DIR/fault.json" ]; then
+    if ! python3 "$SCRIPT_DIR/runner/kill2-gate.py" "$OUT_DIR/fault.json" "$OUT_DIR/raw-events.jsonl" "$OUT_DIR/node-metrics.csv" "$FAULT_DURATION" "$OUT_DIR/run-summary.json" >"$OUT_DIR/kill2-gate.log" 2>&1; then
+        cat "$OUT_DIR/kill2-gate.log"
+        MEASURE_OK=0; fail_stage "failed_measurement" "kill2_fault_gate_failed"
+        finalize_manifest
+        emit_runreport
+    else
+        cat "$OUT_DIR/kill2-gate.log"
+    fi
+fi
 
 if [ "$STAGE_STATUS" = "ok" ] && [ "${VALID:-false}" = "true" ] && [ "$TEARDOWN_OK" = "1" ]; then
     exit 0

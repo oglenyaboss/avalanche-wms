@@ -155,6 +155,17 @@ def check_raft(name, cg, ct):
         for f in ("client_tls_cert", "server_tls_cert"):
             if not c.get(f):
                 fail(f"{name}: consenter {c.get('host')} missing {f}")
+    # Each orderer must present its OWN TLS signer per field: the same
+    # nonempty bytes repeated on a different orderer is one identity
+    # certifying every consenter. Equality within one node (client ==
+    # server, the deployed shape) is allowed.
+    for f in ("client_tls_cert", "server_tls_cert"):
+        seen = {}
+        for c in consenters:
+            v = json.dumps(c.get(f), sort_keys=True)
+            if v in seen:
+                fail(f"{name}: {f} for {c.get('host')} duplicates {seen[v]} (per-orderer TLS identity required)")
+            seen[v] = c.get('host')
     if "Orderers" in cg["groups"]["Orderer"].get("values", {}):
         fail(f"{name}: BFT Orderers mapping must be absent")
     print(f"PASS {name}: V3_0, etcdraft, {want_n} consenters, BatchTimeout={want_batch}, OrdererEndpoints, no global Addresses")
@@ -171,6 +182,16 @@ def check_bft(name, cg, ct):
         for field in ("identity", "client_tls_cert", "server_tls_cert"):
             if not entry.get(field):
                 fail(f"{name}: consenter_mapping[{i}] missing {field}")
+    # Per-field uniqueness across orderers: one shared signer/TLS bytes
+    # for every consenter would certify seven identities that do not
+    # exist. Equality within one node (client == server) is allowed.
+    for field in ("identity", "client_tls_cert", "server_tls_cert"):
+        seen = {}
+        for entry in mapping:
+            v = json.dumps(entry.get(field), sort_keys=True)
+            if v in seen:
+                fail(f"{name}: consenter_mapping {field} for {entry.get('host')} duplicates {seen[v]} (per-orderer identity required)")
+            seen[v] = entry.get('host')
     opts = ct.get("metadata", {})
     want_opts = {
         "request_batch_max_count": "500",

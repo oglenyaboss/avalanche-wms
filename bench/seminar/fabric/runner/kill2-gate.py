@@ -16,10 +16,13 @@ Evidence rules (Wave 0 / #138 D5):
   node has no healthy height sample after the stop.
 - Resync: the restarted node's height after resync exceeds its last
   pre-stop height and reaches within 1 block of a survivor's height.
-- Post-recovery progress computed here (anchor = submit_ts_ms, else
-  observe_ts_ms, >= resync_ts_ms) must be > 0; when a run-summary is
-  supplied (or sits beside fault.json), its post_recovery_applied must
-  equal window_breakdown["post"].applied and that value must be > 0.
+- Post-recovery progress is trusted from runreport's canonical
+  summary only: a run-summary.json is REQUIRED (explicit argument, or
+  beside fault.json) and its post_recovery_applied must equal
+  window_breakdown["post"].applied and that value must be > 0. A raw
+  event count at/after resync is NOT post proof (it includes drain
+  submits anchored before resync); raw events still guard the actual
+  submit overlap and the outage error classes above.
 - Only timeout/error are outage losses: rejected/invalid_mvcc events
   observed inside [stop, start] fail the gate (never relabelled).
 
@@ -115,23 +118,17 @@ def main() -> int:
         assert max(post_resync) >= max(survivor_heads) - 1, \
             "%s height %s lags survivor head %s by more than 1 after resync" % (follower, max(post_resync), max(survivor_heads))
 
-    def anchor(ev):
-        return int(ev.get("submit_ts_ms") or 0) or int(ev.get("observe_ts_ms") or 0)
-
-    post_applied = sum(1 for ev in raw if ev.get("status") == "applied" and anchor(ev) >= resync)
-    assert post_applied > 0, "no applied events at/after resync (post-recovery progress missing)"
-
     if not summary_path:
-        candidate = os.path.join(os.path.dirname(os.path.abspath(fault_path)), "run-summary.json")
-        if os.path.isfile(candidate):
-            summary_path = candidate
-    if summary_path and os.path.isfile(summary_path):
-        summary = json.load(open(summary_path))
-        window_post = (summary.get("window_breakdown") or {}).get("post") or {}
-        assert summary.get("post_recovery_applied") == window_post.get("applied"), \
-            "post_recovery_applied=%r != window_breakdown.post.applied=%r" % (
-                summary.get("post_recovery_applied"), window_post.get("applied"))
-        assert (window_post.get("applied") or 0) > 0, "run-summary post.applied must be > 0"
+        summary_path = os.path.join(os.path.dirname(os.path.abspath(fault_path)), "run-summary.json")
+    assert summary_path and os.path.isfile(summary_path), \
+        "run-summary.json required for kill2 post-window proof (missing: %r)" % summary_path
+    summary = json.load(open(summary_path))
+    window_post = (summary.get("window_breakdown") or {}).get("post") or {}
+    assert summary.get("post_recovery_applied") == window_post.get("applied"), \
+        "post_recovery_applied=%r != window_breakdown.post.applied=%r" % (
+            summary.get("post_recovery_applied"), window_post.get("applied"))
+    assert (window_post.get("applied") or 0) > 0, "run-summary post.applied must be > 0"
+    post_applied = window_post.get("applied")
 
     print("kill2 gate ok: overlap=%d follower=%s leader=%s post_applied=%d"
           % (overlap, follower, leader, post_applied))

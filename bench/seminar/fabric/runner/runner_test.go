@@ -585,3 +585,39 @@ func TestDrainSweepPreservesWorkerTransientMessage(t *testing.T) {
 		t.Fatalf("t1 broadcast evidence lost: %+v", t1)
 	}
 }
+
+// Worker wins the race against the sweep's finalize call: the sweep
+// event (generic deadline) must be discarded, not treated as a late
+// worker overwriting the real gRPC diagnostic.
+func TestSweepDoesNotOverwriteWorkerDiagnosticWhenWorkerWins(t *testing.T) {
+	actions := []parsedAction{{action: TraceAction{ActionID: "a"}}}
+	reg := newOutcomeRegistry(actions)
+	reg.finalizeUnfinished(func(a TraceAction, sub submissionInfo) RawEvent {
+		reg.recordLastError("a", "peer down")
+		reg.finalize("a", RawEvent{Status: StatusTimeout, ErrorCode: ErrorCommitStatus, ErrorMessage: "peer down"})
+		return RawEvent{Status: StatusTimeout, ErrorCode: ErrorCommitStatus, ErrorMessage: context.DeadlineExceeded.Error()}
+	}, actions)
+	ev, _ := reg.eventOf("a")
+	if ev.ErrorMessage != "peer down" {
+		t.Fatalf("got %q; want worker message", ev.ErrorMessage)
+	}
+}
+
+// Sweep wins finalization: a later worker error updates only the
+// diagnostic message of the sweep-produced event, preserving its
+// timeout status and stable error_code.
+func TestSweepWinThenWorkerUpdatesDiagnosticOnly(t *testing.T) {
+	actions := []parsedAction{{action: TraceAction{ActionID: "a"}}}
+	reg := newOutcomeRegistry(actions)
+	reg.finalizeUnfinished(func(a TraceAction, sub submissionInfo) RawEvent {
+		return RawEvent{Status: StatusTimeout, ErrorCode: ErrorCommitStatus, ErrorMessage: context.DeadlineExceeded.Error()}
+	}, actions)
+	reg.finalize("a", RawEvent{Status: StatusError, ErrorCode: "commit_status_error", ErrorMessage: "peer down"})
+	ev, _ := reg.eventOf("a")
+	if ev.ErrorMessage != "peer down" {
+		t.Fatalf("got %q; want worker message", ev.ErrorMessage)
+	}
+	if ev.Status != StatusTimeout || ev.ErrorCode != ErrorCommitStatus {
+		t.Fatalf("sweep status/code replaced: %+v", ev)
+	}
+}

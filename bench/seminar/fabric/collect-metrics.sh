@@ -180,7 +180,15 @@ while [ "$STOP" = "0" ]; do
     ( bounded "$STATS_TIMEOUT" docker stats --no-stream --format '{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.NetIO}}' "${CONTAINERS[@]}" >"$WORKDIR/stats.txt" 2>/dev/null ) &
     STATS_PID=$!
     FETCH_PIDS=()
+    declare -a NODE_TS=()
+    for i in "${!NODES[@]}"; do NODE_TS[i]=""; done
     for i in "${!NODES[@]}"; do
+        # Per-node lower-bound scrape-start: captured immediately BEFORE
+        # this node's live endpoint resolution and request, so a scrape
+        # initiated before a stop is never timestamped with the later
+        # cycle-completion time (after stats/other nodes) as if it were
+        # post-stop evidence.
+        NODE_TS[i]="$(now_ms)"
         case "${NODES[i]}" in
             orderer*) resolve_orderer_live "$i"; ep="$RESOLVED_EP" ;;
             *) resolve_endpoint "$i"; ep="$RESOLVED_EP" ;;
@@ -255,7 +263,7 @@ while [ "$STOP" = "0" ]; do
             *) role="peer" ;;
         esac
         printf '%s,%s,%s,%s,,%s,,,,%s,%s,%s,%s,%s\n' \
-            "$OBS_TS" "$node" "$role" "${HEIGHT[i]:-}" "${HEALTH[i]:-false}" \
+            "${NODE_TS[i]:-$OBS_TS}" "$node" "$role" "${HEIGHT[i]:-}" "${HEALTH[i]:-false}" \
             "${STAT_CPU[i]:-}" "${STAT_MEM[i]:-}" "$LEADER_ID" "${STAT_RX[i]:-}" "${STAT_TX[i]:-}" >>"$METRICS_CSV"
     done
 

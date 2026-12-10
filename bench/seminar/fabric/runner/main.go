@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -120,6 +121,14 @@ const (
 	commitStatusBackoffInitial = 100 * time.Millisecond
 	commitStatusBackoffMax     = 2 * time.Second
 )
+
+func isCanceledErr(err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	st, ok := status.FromError(err)
+	return ok && st.Code() == codes.Canceled
+}
 
 func isDefinitiveStatusErr(err error) bool {
 	st, ok := status.FromError(err)
@@ -314,8 +323,11 @@ func (g *gatewayFabricClient) SubmitAction(ctx context.Context, actionJSON strin
 		}
 		// A status call expiring together with the caller context carries
 		// no new information: keep the earlier transient as evidence and
-		// attach this call's error only as context.
-		expiredWithCtx := ctx.Err() != nil && isTimeoutErr(serr)
+		// attach this call's error only as context. Caller-induced
+		// cancellation (gRPC Canceled / context.Canceled) is the same
+		// class as a caller-induced deadline and must not replace the
+		// saved transient either; a later non-context error still does.
+		expiredWithCtx := ctx.Err() != nil && (isTimeoutErr(serr) || isCanceledErr(serr))
 		if firstTransient == nil || !expiredWithCtx {
 			firstTransient = serr
 		}

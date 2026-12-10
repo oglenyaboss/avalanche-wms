@@ -488,7 +488,10 @@ assert by["orderer1"]["net_rx_bytes"] == "1000" and by["orderer1"]["net_tx_bytes
 hdr = open(sys.argv[1]).readline().strip().split(",")
 assert len(hdr) == 14 and hdr[-2:] == ["net_rx_bytes", "net_tx_bytes"], hdr
 first_ts = min(int(r["ts_ms"]) for r in rows)
-assert first_ts >= cstart + 900, "first obs ts %d backdated (start %d)" % (first_ts, cstart)
+# ts_ms is now the per-node scrape-start (captured before resolution/
+# request, before the delayed fetch/stats complete), so the first
+# sample stamps near collector start - never before it.
+assert cstart <= first_ts <= cstart + 900, "first scrape-start ts %d outside start window (start %d)" % (first_ts, cstart)
 assert cend - cstart < 15000, "collector run took %dms (serial fetches?)" % (cend - cstart)
 PYEOF
 
@@ -556,6 +559,17 @@ if grep -q -- "--orderers 7" "$WORK/reexec.log" 2>/dev/null && grep -q -- "--bat
     pass "#141 lease re-exec argv carries --orderers 7 --batch-timeout 200ms --preset mech90 ($(cat "$WORK/reexec.log" 2>/dev/null))"
 else
     fail "#141 lease re-exec argv missing flags: $(cat "$WORK/reexec.log" 2>/dev/null)"
+fi
+# F7: mech90 KILL defaults exercised with BOTH fault flags omitted:
+# the captured re-exec argv must carry the preset defaults 30+30.
+: >"$WORK/reexec.log"
+REEXEC_LOG="$WORK/reexec.log" timeout 10 bash "$REEXEC_DIR/fabric/run.sh" raft kill2 "$REEXEC_DIR/trace" "$REEXEC_DIR/out" \
+    --preset mech90 >/dev/null 2>&1
+if grep -q -- "--preset mech90" "$WORK/reexec.log" 2>/dev/null && grep -q -- "kill2" "$WORK/reexec.log" \
+   && grep -q -- "--fault-offset-sec 30" "$WORK/reexec.log" && grep -q -- "--fault-duration-sec 30" "$WORK/reexec.log"; then
+    pass "#141-fix mech90 kill2 default fault timing in re-exec argv (--fault-offset-sec 30 --fault-duration-sec 30) ($(cat "$WORK/reexec.log" 2>/dev/null))"
+else
+    fail "#141-fix mech90 kill2 defaults missing from re-exec argv: $(cat "$WORK/reexec.log" 2>/dev/null)"
 fi
 timeout 10 bash "$RUN_SH" raft kill2 "$WORK/tp-trace" "$WORK/tp-out" --preset smoke --orderers 7 --batch-timeout 200ms >/dev/null 2>&1
 [ "$?" = "2" ] && pass "#141 trap kill2 --orderers 7 exits 2 before lease" || fail "#141 trap kill2 --orderers 7 must exit 2"
@@ -773,6 +787,35 @@ if [ "$(cat "$WORK/k2hout/rc" 2>/dev/null)" = "0" ] \
 else
     fail "#141 kill2 delegation rc=$(cat "$WORK/k2hout/rc" 2>/dev/null) log=$(cat "$WORK/netem-stub.log" 2>/dev/null) cycle=$(cat "$WORK/k2hout/cycle.log" 2>/dev/null)"
 fi
+# F1: interrupting the kill2 wrapper must reap the SHARED injector too.
+# The wrapper execs into netem.sh, so KILL2_PID owns the exact process:
+# bounded stop during the outage sleep must prevent the scheduled
+# restart marker (harmless stand-in for `docker start`).
+mkdir -p "$WORK/int-out" "$WORK/int-sem/scripts"
+sed -n '/^stop_pid_bounded()/,/^}/p; /^kill2_quorum_cycle()/,/^}/p' "$RUN_SH" >"$WORK/int-fns.sh"
+printf 'touch "%s/started"; sleep 0.8; touch "%s/continued"\n' "$WORK/int-out" "$WORK/int-out" >"$WORK/int-sem/scripts/netem.sh"
+(
+    export OUT_DIR="$WORK/int-out" SEMINAR_DIR="$WORK/int-sem" SCRIPT_DIR="$FABRIC_DIR" \
+        RUNNER_TIMEOUT_SEC=10 FAULT_OFFSET=0 FAULT_DURATION=1 ORDERERS=4 PROJECT=p
+    . "$WORK/int-fns.sh"
+    current_leader() { echo orderer1; }; sleep_until_ms() { :; }
+    container_name_for() { echo "$1"; }; kill2_check_labels() { :; }
+    printf '{"trace_start_ts_ms":1}' >"$OUT_DIR/trace-start.json"
+    kill2_quorum_cycle >"$OUT_DIR/cycle.log" 2>&1 & KILL2_PID=$!
+    for _ in $(seq 1 100); do [ -e "$OUT_DIR/started" ] && break; sleep .03; done
+    if [ -e "$OUT_DIR/started" ]; then stop_pid_bounded "$KILL2_PID" 1; fi
+    sleep 1
+    if [ -e "$OUT_DIR/started" ] && [ ! -e "$OUT_DIR/continued" ] && ! kill -0 "$KILL2_PID" 2>/dev/null; then
+        echo ok >"$OUT_DIR/verdict"
+    fi
+)
+if [ "$(cat "$WORK/int-out/verdict" 2>/dev/null)" = "ok" ] \
+   && grep -q "selected leader=orderer1 follower=orderer2" "$WORK/int-out/cycle.log" 2>/dev/null \
+   && ! grep -q "quorum lost" "$WORK/int-out/cycle.log" 2>/dev/null; then
+    pass "#141-fix interrupted kill2 reaps exec'd injector (no restart marker, intent-only log)"
+else
+    fail "#141-fix interrupted kill2 left injector running verdict=$(cat "$WORK/int-out/verdict" 2>/dev/null) continued=$([ -e "$WORK/int-out/continued" ] && echo yes || echo no) cycle=$(cat "$WORK/int-out/cycle.log" 2>/dev/null)"
+fi
 # kill2-probe.sh two-phase contract (IDs, fresh docker port resolution)
 PROBE_BIN="$WORK/probebin"; mkdir -p "$PROBE_BIN"
 cat >"$PROBE_BIN/docker" <<'SHIM5'
@@ -865,6 +908,41 @@ python3 "$RUNNER_DIR/kill2-gate.py" "$WORK/gate2/fault.json" "$WORK/gate2/raw.js
 mk_kill2_gate summary-mismatch
 python3 "$RUNNER_DIR/kill2-gate.py" "$WORK/gate2/fault.json" "$WORK/gate2/raw.jsonl" "$WORK/gate2/metrics.csv" 30 "$WORK/gate2/run-summary.json" >"$WORK/gate2/log" 2>&1
 [ "$?" != "0" ] && pass "#141 kill2-gate rejects post_recovery != window.post applied" || fail "#141 kill2-gate accepted summary mismatch"
+# F6: summary is REQUIRED (explicit path) after emit_runreport.
+mk_kill2_gate happy
+python3 "$RUNNER_DIR/kill2-gate.py" "$WORK/gate2/fault.json" "$WORK/gate2/raw.jsonl" "$WORK/gate2/metrics.csv" 30 "$WORK/gate2/absent-summary.json" >"$WORK/gate2/log" 2>&1
+[ "$?" != "0" ] && pass "#141-fix kill2-gate rejects missing explicit run-summary" || fail "#141-fix kill2-gate accepted missing summary"
+mv "$WORK/gate2/run-summary.json" "$WORK/gate2/summary-saved.json"
+python3 "$RUNNER_DIR/kill2-gate.py" "$WORK/gate2/fault.json" "$WORK/gate2/raw.jsonl" "$WORK/gate2/metrics.csv" 30 >"$WORK/gate2/log" 2>&1
+[ "$?" != "0" ] && pass "#141-fix kill2-gate rejects absent run-summary (no beside-file fallback pass)" || fail "#141-fix kill2-gate accepted run without summary"
+mv "$WORK/gate2/summary-saved.json" "$WORK/gate2/run-summary.json"
+# F6: canonical post=0 fails even though a raw applied event sits at/after
+# resync (drain-only progress is not post proof; raw proxy dropped).
+python3 - "$WORK/gate2/run-summary.json" <<'PYEOF'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p))
+d["post_recovery_applied"] = 0
+d["window_breakdown"]["post"]["applied"] = 0
+json.dump(d, open(p, "w"), indent=2)
+PYEOF
+python3 "$RUNNER_DIR/kill2-gate.py" "$WORK/gate2/fault.json" "$WORK/gate2/raw.jsonl" "$WORK/gate2/metrics.csv" 30 "$WORK/gate2/run-summary.json" >"$WORK/gate2/log" 2>&1
+[ "$?" != "0" ] && pass "#141-fix kill2-gate rejects post=0 despite raw post-resync applied (drain-only)" || fail "#141-fix kill2-gate accepted post=0 drain-only progress"
+# F2 companion: a GENUINE post-stop healthy kept-down sample still fails
+# (only straddling-cycle scrapes begun before the stop are excused by
+# their per-node scrape-start timestamp).
+mk_kill2_gate happy
+python3 - "$WORK/gate2/metrics.csv" <<'PYEOF'
+import csv, sys
+p = sys.argv[1]
+rows = list(csv.DictReader(open(p)))
+row = dict(rows[-1])
+row.update({"ts_ms": "1040000", "node_id": "orderer2", "height": "12", "health_ok": "true"})
+with open(p, "a", newline="") as f:
+    csv.DictWriter(f, fieldnames=list(rows[0].keys())).writerow(row)
+PYEOF
+python3 "$RUNNER_DIR/kill2-gate.py" "$WORK/gate2/fault.json" "$WORK/gate2/raw.jsonl" "$WORK/gate2/metrics.csv" 30 "$WORK/gate2/run-summary.json" >"$WORK/gate2/log" 2>&1
+[ "$?" != "0" ] && pass "#141-fix kill2-gate rejects genuine post-stop healthy kept-down sample" || fail "#141-fix kill2-gate accepted genuine post-stop healthy kept-down sample"
 
 # ---------------------------------------------------------------- #141-fix kill2 fresh leader at injection (swapped while waiting)
 setup_fake_state "$WORK/fake-k2swap"; setup_fake_runtime "$WORK/fake-rt-k2swap" 4
@@ -907,12 +985,12 @@ def block(ctype, n, batch_timeout_str):
     if ctype == "etcdraft":
         ct = {"type": "etcdraft", "metadata": {"consenters": [
             {"host": f"orderer{i}.org{i}.example.com", "port": 7050,
-             "client_tls_cert": "Y2VydA==", "server_tls_cert": "Y2VydA=="} for i in range(1, n + 1)], "options": {}}}
+             "client_tls_cert": f"Y2Vyd-{i}", "server_tls_cert": f"Y2Vyd-{i}"} for i in range(1, n + 1)], "options": {}}}
         ov = {"ConsensusType": {"value": ct}}
     else:
         mapping = [{"id": i, "host": f"orderer{i}.org{i}.example.com", "port": 7050,
-                    "msp_id": f"Org{i}OrdererMSP", "identity": "aWR",
-                    "client_tls_cert": "Y2VydA==", "server_tls_cert": "Y2VydA=="} for i in range(1, n + 1)]
+                    "msp_id": f"Org{i}OrdererMSP", "identity": f"aWR-{i}",
+                    "client_tls_cert": f"Y2Vyd-{i}", "server_tls_cert": f"Y2Vyd-{i}"} for i in range(1, n + 1)]
         ct = {"type": "BFT", "metadata": {
             "request_batch_max_count": "500", "request_batch_max_bytes": "10485760",
             "request_batch_max_interval": "200ms", "request_forward_timeout": "1s",
@@ -947,6 +1025,33 @@ vc_rc="$(vc_run raft4-200ms.json --orderers 4 --batch-timeout 200ms --profile sm
 [ "$vc_rc" = "1" ] && pass "#141-fix genesis wrong profile (raft block as smartbft) rejected" || fail "#141-fix genesis wrong profile rc=$vc_rc log=$(cat "$GEN_DIR/out.log")"
 vc_rc="$(vc_run bft4-200ms.json --orderers 4 --batch-timeout 200ms --profile raft)"
 [ "$vc_rc" = "1" ] && pass "#141-fix genesis wrong profile (bft block as raft) rejected" || fail "#141-fix genesis wrong profile2 rc=$vc_rc log=$(cat "$GEN_DIR/out.log")"
+# F4: repeated identity/TLS bytes across DIFFERENT orderers must fail
+# (per-field); the positives above keep client==server within one node.
+python3 - "$GEN_DIR" <<'PYEOF'
+import json, os, sys
+d = sys.argv[1]
+def load(name): return json.load(open(os.path.join(d, name)))
+def save(name, blk): json.dump(blk, open(os.path.join(d, name), "w"))
+def mapping(blk):
+    return blk["data"]["data"][0]["payload"]["data"]["config"]["channel_group"]["groups"]["Orderer"]["values"]["Orderers"]["value"]["consenter_mapping"]
+def consenters(blk):
+    return blk["data"]["data"][0]["payload"]["data"]["config"]["channel_group"]["groups"]["Orderer"]["values"]["ConsensusType"]["value"]["metadata"]["consenters"]
+blk = load("bft7-2s.json"); mapping(blk)[6]["identity"] = mapping(blk)[0]["identity"]; save("bft7-dup-signer.json", blk)
+blk = load("bft7-2s.json"); mapping(blk)[6]["client_tls_cert"] = mapping(blk)[0]["client_tls_cert"]; save("bft7-dup-clienttls.json", blk)
+blk = load("bft7-2s.json"); mapping(blk)[6]["server_tls_cert"] = mapping(blk)[0]["server_tls_cert"]; save("bft7-dup-servertls.json", blk)
+blk = load("raft4-200ms.json"); consenters(blk)[3]["client_tls_cert"] = consenters(blk)[0]["client_tls_cert"]; save("raft4-dup-clienttls.json", blk)
+blk = load("raft4-200ms.json"); consenters(blk)[3]["server_tls_cert"] = consenters(blk)[0]["server_tls_cert"]; save("raft4-dup-servertls.json", blk)
+PYEOF
+vc_rc="$(vc_run bft7-dup-signer.json --orderers 7 --batch-timeout 2s --profile smartbft)"
+[ "$vc_rc" = "1" ] && pass "#141-fix genesis BFT duplicate signer identity across orderers rejected" || fail "#141-fix genesis BFT dup signer rc=$vc_rc log=$(cat "$GEN_DIR/out.log")"
+vc_rc="$(vc_run bft7-dup-clienttls.json --orderers 7 --batch-timeout 2s --profile smartbft)"
+[ "$vc_rc" = "1" ] && pass "#141-fix genesis BFT duplicate client TLS across orderers rejected" || fail "#141-fix genesis BFT dup clienttls rc=$vc_rc log=$(cat "$GEN_DIR/out.log")"
+vc_rc="$(vc_run bft7-dup-servertls.json --orderers 7 --batch-timeout 2s --profile smartbft)"
+[ "$vc_rc" = "1" ] && pass "#141-fix genesis BFT duplicate server TLS across orderers rejected" || fail "#141-fix genesis BFT dup servertls rc=$vc_rc log=$(cat "$GEN_DIR/out.log")"
+vc_rc="$(vc_run raft4-dup-clienttls.json --orderers 4 --batch-timeout 200ms --profile raft)"
+[ "$vc_rc" = "1" ] && pass "#141-fix genesis Raft duplicate client TLS across orderers rejected" || fail "#141-fix genesis Raft dup clienttls rc=$vc_rc log=$(cat "$GEN_DIR/out.log")"
+vc_rc="$(vc_run raft4-dup-servertls.json --orderers 4 --batch-timeout 200ms --profile raft)"
+[ "$vc_rc" = "1" ] && pass "#141-fix genesis Raft duplicate server TLS across orderers rejected" || fail "#141-fix genesis Raft dup servertls rc=$vc_rc log=$(cat "$GEN_DIR/out.log")"
 
 # ---------------------------------------------------------------- #141-fix finalize: diagnostic no-stop kill2 fault not published
 rm -f "$WORK/fns.sh"; extract fail_stage; extract finalize_manifest
@@ -1021,6 +1126,58 @@ assert rows[0]["health_ok"]=="true" and rows[0]["height"]=="10", rows[0]
 last=rows[-1]
 assert last["health_ok"]=="false" and last["height"]=="", last
 PYEOF
+# F2: straddling cycle - leader fetched BEFORE the stop, slow stats
+# finishes after it. The row's ts_ms is the per-node scrape-start taken
+# before resolution/request, so it must precede the stop and the gate
+# must accept; later cycles confirm the kept-down loss.
+STRADDLE_BIN="$WORK/straddle-bin"; STRADDLE_DIR="$WORK/straddle"; mkdir -p "$STRADDLE_BIN" "$STRADDLE_DIR"
+cat >"$STRADDLE_BIN/docker" <<'SHIM6'
+#!/bin/bash
+case "$1" in
+  stats) sleep 1 ;;
+  inspect) echo true ;;
+  port) case "$2" in *orderer1*) n=1;; *) n=2;; esac; echo "127.0.0.1:1900$n" ;;
+  *) exit 1 ;;
+esac
+SHIM6
+cat >"$STRADDLE_BIN/curl" <<SHIM6
+#!/bin/bash
+printf 'ledger_blockchain_height{channel="warehouse"} 10\n'
+[[ "\$*" == *:19001/* ]] && { echo 'consensus_etcdraft_is_leader{channel="warehouse"} 1'; touch "$STRADDLE_DIR/fetched"; }
+exit 0
+SHIM6
+chmod +x "$STRADDLE_BIN/docker" "$STRADDLE_BIN/curl"
+PATH="$STRADDLE_BIN:$PATH" TMPDIR="$STRADDLE_DIR" COLLECT_INTERVAL_SEC=1 COLLECT_MAX_SECONDS=1 bash "$COLLECT" "$STRADDLE_DIR/c.csv" proj & STRADDLE_PID=$!
+for _ in $(seq 1 200); do [ -f "$STRADDLE_DIR/fetched" ] && break; sleep .01; done
+sleep .05; STRADDLE_STOP="$(date +%s%3N)"; wait "$STRADDLE_PID" 2>/dev/null
+python3 - "$STRADDLE_DIR" "$STRADDLE_STOP" <<'PYEOF'
+import csv, json, os, sys
+w = sys.argv[1]; stop = int(sys.argv[2])
+base = list(csv.DictReader(open(os.path.join(w, "c.csv"))))
+assert base and int(base[0]["ts_ms"]) <= stop, (base[0]["ts_ms"], stop)
+fault = dict(fault_type="kill2", target_nodes=["orderer1", "orderer2"], restarted_nodes=["orderer2"],
+             kept_down_nodes=["orderer1"], kept_down_confirmed=True, actual_stop_ts_ms=stop,
+             observed_loss_ts_ms=stop, actual_start_ts_ms=stop + 6000, resync_ts_ms=stop + 7000)
+json.dump(fault, open(os.path.join(w, "fault.json"), "w"))
+raw = [dict(action_id="mid", status="timeout", submit_ts_ms=stop + 200, observe_ts_ms=stop + 300),
+       dict(action_id="post", status="applied", submit_ts_ms=stop + 7500, observe_ts_ms=stop + 7600)]
+open(os.path.join(w, "raw.jsonl"), "w").write("\n".join(json.dumps(r) for r in raw) + "\n")
+json.dump({"post_recovery_applied": 1, "window_breakdown": {"post": {"applied": 1}}},
+          open(os.path.join(w, "run-summary.json"), "w"))
+rows = [r | {"ts_ms": str(stop - 2000)} for r in base] + base
+for t in (4000, 8000):
+    for r in base:
+        down = r["node_id"] == "orderer1" or (r["node_id"] == "orderer2" and t < 6000)
+        rows.append(r | dict(ts_ms=str(stop + t), height="" if down else "15", health_ok="false" if down else "true"))
+with open(os.path.join(w, "m.csv"), "w", newline="") as out:
+    c = csv.DictWriter(out, list(base[0])); c.writeheader(); c.writerows(rows)
+PYEOF
+if [ "$?" = "0" ]; then
+    python3 "$RUNNER_DIR/kill2-gate.py" "$STRADDLE_DIR/fault.json" "$STRADDLE_DIR/raw.jsonl" "$STRADDLE_DIR/m.csv" 6 "$STRADDLE_DIR/run-summary.json" >"$STRADDLE_DIR/gate.log" 2>&1
+    [ "$?" = "0" ] && pass "#141-fix straddling scrape (fetched pre-stop, delayed stats) does not invalidate kill2" || fail "#141-fix straddling scrape gate rejected: $(cat "$STRADDLE_DIR/gate.log")"
+else
+    fail "#141-fix straddling scrape row ts_ms not <= stop (pre-stop scrape stamped after stats)"
+fi
 # save_orderer_logs for 7 orderers
 rm -f "$WORK/fns.sh"; extract container_name_for; extract save_orderer_logs
 mkdir -p "$WORK/logtest-out"
