@@ -159,6 +159,9 @@ func TestBatchAndScaleRenderCompactAxisLabels(t *testing.T) {
 	}
 	type svgDoc struct {
 		XMLName xml.Name
+		Width   string      `xml:"width,attr"`
+		Height  string      `xml:"height,attr"`
+		ViewBox string      `xml:"viewBox,attr"`
 		Texts   []svgText   `xml:"text"`
 		Lines   []svgLine   `xml:"line"`
 		Circles []svgCircle `xml:"circle"`
@@ -267,15 +270,18 @@ func TestBatchAndScaleRenderCompactAxisLabels(t *testing.T) {
 		[]string{"494", "456.5", "419", "381.5", "344"})
 	absent("scale", scaleSVG, []string{"22.390674603174606", "44.78134920634921", "67.17202380952382", "89.56269841269842", "916.6666666666667", "1833.3333333333335", "3666.666666666667", "26.708950616978395", "53.41790123395679", "80.12685185093518", "106.83580246791358"})
 	// Coordinates and point values keep full-precision fnum serialization.
-	foundCircle, foundPollsLabel, foundGridA, foundGridB := false, false, false, false
+	foundCircle, foundPollsLabel, foundOtherPollsLabel, foundGridA, foundGridB := false, false, false, false, false
 	for _, c := range scaleDoc.Circles {
 		if c.CX == "80" && c.CY == "89.0909090909091" {
 			foundCircle = true
 		}
 	}
 	for _, tx := range scaleDoc.Texts {
-		if tx.Content == "97.12345678901234" && tx.X == "80" && tx.Y == "345.6363636363636" {
+		if tx.Content == "97.12345678901234" && tx.X == "88" && tx.Y == "345.6363636363636" && tx.Anchor == "start" {
 			foundPollsLabel = true
+		}
+		if tx.Content == "50" && tx.X == "400" && tx.Y == "411.79881437917305" && tx.Anchor == "middle" {
+			foundOtherPollsLabel = true
 		}
 	}
 	for _, ln := range scaleDoc.Lines {
@@ -286,8 +292,23 @@ func TestBatchAndScaleRenderCompactAxisLabels(t *testing.T) {
 			foundGridB = true
 		}
 	}
-	if !foundCircle || !foundPollsLabel || !foundGridA || !foundGridB {
-		t.Fatalf("scale value/coordinate preservation: circle=%v pollsLabel=%v gridA=%v gridB=%v in %s", foundCircle, foundPollsLabel, foundGridA, foundGridB, scaleSVG)
+	if !foundCircle || !foundPollsLabel || !foundOtherPollsLabel || !foundGridA || !foundGridB {
+		t.Fatalf("scale value/coordinate preservation: circle=%v pollsLabel=%v otherPollsLabel=%v gridA=%v gridB=%v in %s", foundCircle, foundPollsLabel, foundOtherPollsLabel, foundGridA, foundGridB, scaleSVG)
+	}
+	if scaleDoc.Width != "960" || scaleDoc.Height != "580" || scaleDoc.ViewBox != "0 0 960 580" {
+		t.Fatalf("scale viewBox: got width=%q height=%q viewBox=%q, want 960x580 viewBox 0 0 960 580", scaleDoc.Width, scaleDoc.Height, scaleDoc.ViewBox)
+	}
+	foundFooter1, foundFooter2 := false, false
+	for _, tx := range scaleDoc.Texts {
+		if tx.X == "80" && tx.Y == "548" && strings.HasPrefix(tx.Content, "N=10 status: completed") {
+			foundFooter1 = true
+		}
+		if tx.X == "80" && tx.Y == "564" && strings.HasPrefix(tx.Content, "Panel (a): solid = net KB/action/consensus node") {
+			foundFooter2 = true
+		}
+	}
+	if !foundFooter1 || !foundFooter2 {
+		t.Fatalf("scale footers: footer1@548=%v footer2@564=%v", foundFooter1, foundFooter2)
 	}
 	// X-axis integer ticks unchanged in both panels.
 	for _, y := range []string{"298", "508"} {
