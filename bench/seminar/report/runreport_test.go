@@ -931,6 +931,23 @@ func TestKill2Validity(t *testing.T) {
 		}
 	})
 
+	t.Run("reachable survivors fail health check during quorum loss", func(t *testing.T) {
+		fx := kill2Fixture(t)
+		for i := range fx.metrics {
+			row := &fx.metrics[i]
+			if row.TsMs >= *fx.fault.ActualStopTsMs && row.TsMs <= *fx.fault.ActualStartTsMs {
+				row.HealthOK = false
+			}
+		}
+		summary, err := Compute(writeFixture(t, fx))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !summary.Valid || summary.OutageHeightDelta == nil || *summary.OutageHeightDelta != 0 || summary.OutageStallObserved == nil || !*summary.OutageStallObserved {
+			t.Fatalf("want valid frozen heights from reachable survivors, got reasons=%v delta=%v stall=%v", summary.InvalidReasons, summary.OutageHeightDelta, summary.OutageStallObserved)
+		}
+	})
+
 	t.Run("same timestamp samples are insufficient", func(t *testing.T) {
 		fx := kill2Fixture(t)
 		replaceKill2OutageSamples(&fx, "val1", []common.NodeMetricRow{

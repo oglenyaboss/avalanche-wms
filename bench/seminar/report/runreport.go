@@ -1077,10 +1077,7 @@ func kill2OutageMetrics(rows []common.NodeMetricRow, raw []common.RawEvent, faul
 		if row.Role != "validator" && row.Role != "orderer" {
 			continue
 		}
-		if targets[row.NodeID] {
-			continue
-		}
-		if !row.HealthOK || row.Height == nil {
+		if targets[row.NodeID] || row.Height == nil {
 			continue
 		}
 		if row.TsMs < stopMs || row.TsMs > startMs {
