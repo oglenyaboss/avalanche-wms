@@ -12,12 +12,21 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hyperledger/fabric-gateway/pkg/client"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
 const ActionsPerTx = 1
+
+const (
+	DefaultPreBroadcastRetryAttempts = 5
+	DefaultPreBroadcastRetryBackoff  = 200 * time.Millisecond
+	preBroadcastBackoffMax           = 2 * time.Second
+)
+
+const discoveryPolicyMessage = "no combination of peers can be derived which satisfy the endorsement policy"
 
 const (
 	DefaultSubmitTimeout = 120 * time.Second
@@ -37,12 +46,14 @@ const (
 )
 
 type Config struct {
-	TraceDir      string
-	OutDir        string
-	SubmitTimeout time.Duration
-	DrainTimeout  time.Duration
-	DurationMs    int64
-	Now           func() time.Time
+	TraceDir                  string
+	OutDir                    string
+	SubmitTimeout             time.Duration
+	DrainTimeout              time.Duration
+	DurationMs                int64
+	PreBroadcastRetryAttempts int
+	PreBroadcastRetryBackoff  time.Duration
+	Now                       func() time.Time
 }
 
 type TraceStart struct {
@@ -139,6 +150,57 @@ func isTimeoutErr(err error) bool {
 	return ok && st.Code() == codes.DeadlineExceeded
 }
 
+// isPreBroadcastDiscoveryError is the single classification seam for
+// pre-broadcast retries: only a typed Gateway SDK EndorseError carrying
+// FailedPrecondition and the exact discovery-policy message proves that
+// no envelope was broadcast. Submit/commit-status errors (even with the
+// same status text) and bare gRPC statuses never qualify.
+func isPreBroadcastDiscoveryError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ee *client.EndorseError
+	if !errors.As(err, &ee) {
+		return false
+	}
+	st := ee.GRPCStatus()
+	if st == nil || st.Code() != codes.FailedPrecondition {
+		return false
+	}
+	return strings.Contains(st.Message(), discoveryPolicyMessage) ||
+		strings.Contains(ee.Error(), discoveryPolicyMessage)
+}
+
+func preBroadcastBackoff(base time.Duration, attempt int) time.Duration {
+	d := base
+	for i := 1; i < attempt && d < preBroadcastBackoffMax; i++ {
+		d *= 2
+	}
+	if d > preBroadcastBackoffMax {
+		return preBroadcastBackoffMax
+	}
+	return d
+}
+
+func waitPreBroadcastRetry(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		select {
+		case <-ctx.Done():
+			return false
+		default:
+			return true
+		}
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 // mapTxResult is the single pure mapping from a Fabric transaction result to
 // a RawEvent status. VALID + applied -> applied; VALID + rejected ->
 // rejected; MVCC_READ_CONFLICT (11) -> invalid_mvcc; every other non-VALID
@@ -185,6 +247,12 @@ func (c *Config) normalize() {
 	}
 	if c.DrainTimeout <= 0 {
 		c.DrainTimeout = DefaultDrainTimeout
+	}
+	if c.PreBroadcastRetryAttempts <= 0 {
+		c.PreBroadcastRetryAttempts = DefaultPreBroadcastRetryAttempts
+	}
+	if c.PreBroadcastRetryBackoff <= 0 {
+		c.PreBroadcastRetryBackoff = DefaultPreBroadcastRetryBackoff
 	}
 	if c.Now == nil {
 		c.Now = time.Now
@@ -343,6 +411,18 @@ func (reg *outcomeRegistry) statusOf(actionID string) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.status, s.hasStatus
+}
+
+func (reg *outcomeRegistry) eventOf(actionID string) (RawEvent, bool) {
+	reg.mu.Lock()
+	s, ok := reg.slots[actionID]
+	reg.mu.Unlock()
+	if !ok {
+		return RawEvent{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.event, s.done
 }
 
 func (reg *outcomeRegistry) markDispatching(actionID string) {
@@ -511,7 +591,18 @@ func (r *runner) run(ctx context.Context) error {
 	}
 
 	bootCtx, bootCancel := context.WithTimeout(ctx, r.cfg.DrainTimeout)
-	err = r.fc.BootstrapKeys(bootCtx, string(bootstrapData))
+	for attempt := 1; ; attempt++ {
+		err = r.fc.BootstrapKeys(bootCtx, string(bootstrapData))
+		if err == nil {
+			break
+		}
+		if attempt >= r.cfg.PreBroadcastRetryAttempts || !isPreBroadcastDiscoveryError(err) {
+			break
+		}
+		if !waitPreBroadcastRetry(bootCtx, preBroadcastBackoff(r.cfg.PreBroadcastRetryBackoff, attempt)) {
+			break
+		}
+	}
 	bootCancel()
 	if err != nil {
 		return fmt.Errorf("BootstrapKeys: %w", err)
@@ -633,25 +724,30 @@ func (r *runner) runWarmup(ctx context.Context, warmup []parsedAction) (map[stri
 	}
 	wg.Wait()
 	statuses := map[string]string{}
+	errorsByID := map[string]string{}
 	for _, pa := range warmup {
 		status, _ := reg.statusOf(pa.action.ActionID)
 		statuses[pa.action.ActionID] = status
+		if ev, ok := reg.eventOf(pa.action.ActionID); ok {
+			errorsByID[pa.action.ActionID] = ev.ErrorCode
+		}
 	}
 	for _, pa := range warmup {
 		if statuses[pa.action.ActionID] != StatusApplied {
-			return statuses, fmt.Errorf("warmup seq=%d %s finished with status %q", pa.action.Seq, pa.action.ActionID, statuses[pa.action.ActionID])
+			return statuses, fmt.Errorf("warmup seq=%d %s finished with status %q error_code=%q", pa.action.Seq, pa.action.ActionID, statuses[pa.action.ActionID], errorsByID[pa.action.ActionID])
 		}
 	}
 	return statuses, nil
 }
 
-func warmupEvent(action TraceAction, status string) RawEvent {
+func warmupEvent(action TraceAction, status, errorCode string) RawEvent {
 	return RawEvent{
 		SchemaVersion: "v1",
 		ActionID:      action.ActionID,
 		ActionType:    action.ActionType,
 		Phase:         "warmup",
 		Status:        status,
+		ErrorCode:     errorCode,
 	}
 }
 
@@ -660,28 +756,38 @@ func (r *runner) runWarmupAction(ctx context.Context, reg *outcomeRegistry, pa p
 	if action.DependsOnActionID != "" {
 		depStatus, ok := reg.waitFinal(ctx, action.DependsOnActionID)
 		if !ok {
-			reg.finalize(action.ActionID, warmupEvent(action, StatusTimeout))
+			reg.finalize(action.ActionID, warmupEvent(action, StatusTimeout, ErrorDependencyTimeout))
 			return
 		}
 		if depStatus != StatusApplied {
-			reg.finalize(action.ActionID, warmupEvent(action, StatusError))
+			reg.finalize(action.ActionID, warmupEvent(action, StatusError, ErrorDependencyFailed))
 			return
 		}
 	}
-	txCtx, cancel := context.WithTimeout(ctx, r.cfg.DrainTimeout)
-	defer cancel()
 	reg.markDispatching(action.ActionID)
-	res, err := r.fc.SubmitAction(txCtx, pa.raw, reg.recordBroadcast(action.ActionID, "", 0))
-	outcome := mapTxResult(res, err)
-	if err != nil {
-		if outcome.Status == StatusTimeout {
-			reg.finalize(action.ActionID, warmupEvent(action, StatusTimeout))
-		} else {
-			reg.finalize(action.ActionID, warmupEvent(action, StatusError))
+	var res TxResult
+	var err error
+	for attempt := 1; ; attempt++ {
+		broadcastFired := false
+		cb := func(txID string, ts int64) {
+			broadcastFired = true
+			reg.recordBroadcast(action.ActionID, "", 0)(txID, ts)
 		}
-		return
+		txCtx, cancel := context.WithTimeout(ctx, r.cfg.DrainTimeout)
+		res, err = r.fc.SubmitAction(txCtx, pa.raw, cb)
+		cancel()
+		if err == nil || broadcastFired || res.Broadcast {
+			break
+		}
+		if attempt >= r.cfg.PreBroadcastRetryAttempts || !isPreBroadcastDiscoveryError(err) {
+			break
+		}
+		if !waitPreBroadcastRetry(ctx, preBroadcastBackoff(r.cfg.PreBroadcastRetryBackoff, attempt)) {
+			break
+		}
 	}
-	reg.finalize(action.ActionID, warmupEvent(action, outcome.Status))
+	outcome := mapTxResult(res, err)
+	reg.finalize(action.ActionID, warmupEvent(action, outcome.Status, outcome.ErrorCode))
 }
 
 func (r *runner) runTimedAction(ctx context.Context, reg *outcomeRegistry, pa parsedAction, traceStartMs, windowEndMs int64) {
