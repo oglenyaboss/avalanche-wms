@@ -1,0 +1,28 @@
+{
+  "schema_version": "v1",
+  "profile": "fabric-smartbft",
+  "mode": "rtt50",
+  "repeat": 2,
+  "valid": false,
+  "invalid_reasons": [
+    "missing_raw_events",
+    "stage_status_not_ok",
+    "missing_action_ids",
+    "applied_count_mismatch",
+    "missing_trace_start_ts_ms"
+  ],
+  "expected_actions": 720,
+  "unique_submitted": 0,
+  "applied": 0,
+  "rejected": 0,
+  "invalid_mvcc": 0,
+  "timeouts": 0,
+  "errors": 0,
+  "latency_submit_to_observe_ms": null,
+  "latency_schedule_to_observe_ms": null,
+  "max_block_stall_sec": 180.342,
+  "drain_sec": null,
+  "drain_cutoff_sec": 180,
+  "window_breakdown": {},
+  "polls_per_block": null
+}

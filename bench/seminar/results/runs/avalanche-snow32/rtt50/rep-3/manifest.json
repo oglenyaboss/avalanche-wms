@@ -1,0 +1,50 @@
+{
+  "schema_version": "v1",
+  "profile": "snow32",
+  "mode": "rtt50",
+  "repeat": 3,
+  "preset": "full",
+  "trace_sha256": "1894bfa42f0cbbf3266db2ba51d7f58e160357a0c5ca46cd0e59e4df47c77710",
+  "warmup_sha256": "8f6b27c23d15a4dd94103cb02de517514c94b37ab4978e0d4822a80c4404ba49",
+  "expected_timed_actions": 720,
+  "actions_per_tx": 1,
+  "trace_start_ts_ms": 1796879554258,
+  "stage_status": "ok",
+  "stage_reason": "measurement complete",
+  "teardown_ok": true,
+  "platform_meta": {
+    "chain_id": "2qJipgG2qGEfaiRER8FUmeuakfip8Fq5bBSvGfG5aoTf5odqDj",
+    "subnet_id": "2W9boARgCWL25z6pMFNtkCfNA5v28VGg9PmBgUJfuKndEdhrvw",
+    "profile": "snow32",
+    "k": "3",
+    "alpha": "2",
+    "beta": "20",
+    "min_percent_connected": "73.33",
+    "validator_weights": "100,100,100,100",
+    "sybil_protection_enabled": "true",
+    "network_id": "1337",
+    "evm_chain_id": "99999",
+    "p256_native_1item_gas": "108785",
+    "validator_node_ids": "NodeID-GDY2FLVdBEpwxBinEzpFmBEjMP8msK6zF,NodeID-P1P7dLk2cJHwmxYkdbsJoSvSoHu5h9XuU,NodeID-DccWhvGDhnyuGeQGNGGNkWUgCgnuAFuYa,NodeID-5twRrZUFd7vPnaUNq5K2uLDN7y5dBZBRK",
+    "observer_node_id": "NodeID-4oLczDgS1XsLVdhkKJNtFAXdK4bnXTmNd",
+    "val1_node_id": "NodeID-GDY2FLVdBEpwxBinEzpFmBEjMP8msK6zF",
+    "experiment_scope": "pilot_subset_snow32_snow43_of_issue_86",
+    "teardown_ok": "true",
+    "docker_lease_project": "docker-lease:sem119-snow32-rtt50-1796879407-3235386"
+  },
+  "fault": {
+    "fault_type": "rtt50",
+    "target_node": "",
+    "target_role": "validator",
+    "signal_ts_ms": 0,
+    "netem_rtt_before_ms": 0,
+    "netem_rtt_during_ms": 50,
+    "netem_rtt_after_ms": 0,
+    "netem_sidecars": [
+      "sem119-snow32-rtt50-1796879407-3235386-val1-netem",
+      "sem119-snow32-rtt50-1796879407-3235386-val2-netem",
+      "sem119-snow32-rtt50-1796879407-3235386-val3-netem",
+      "sem119-snow32-rtt50-1796879407-3235386-val4-netem"
+    ]
+  }
+}

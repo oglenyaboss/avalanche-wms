@@ -1,0 +1,42 @@
+{
+  "schema_version": "v1",
+  "profile": "besu",
+  "mode": "kill1",
+  "repeat": 2,
+  "preset": "full",
+  "trace_sha256": "1894bfa42f0cbbf3266db2ba51d7f58e160357a0c5ca46cd0e59e4df47c77710",
+  "warmup_sha256": "8f6b27c23d15a4dd94103cb02de517514c94b37ab4978e0d4822a80c4404ba49",
+  "expected_timed_actions": 720,
+  "actions_per_tx": 1,
+  "trace_start_ts_ms": 1796883233312,
+  "stage_status": "ok",
+  "stage_reason": "",
+  "fault": {
+    "fault_type": "kill1",
+    "target_node": "val4",
+    "target_role": "validator",
+    "signal_ts_ms": 1796883293312,
+    "actual_stop_ts_ms": 1796883293527,
+    "observed_loss_ts_ms": 1796883293533,
+    "actual_start_ts_ms": 1796883353636,
+    "resync_ts_ms": 1796883360177,
+    "overlap_tx_count": null,
+    "netem_rtt_before_ms": null,
+    "netem_rtt_during_ms": null,
+    "netem_rtt_after_ms": null
+  },
+  "platform_meta": {
+    "chain_id": "31337",
+    "registry_address": "0xf0C80e590330Ea72Cbf67A37B0371b9249CB457C",
+    "wms_address": "0x859FB20beE7Ee5e99237cC094b265415ced8B04A",
+    "validators": "0x06f2719058506e437c654d6c7d8ab2958b0c10f2,0x12bc8e50724231df1c07a45c19365b7069f90541,0x2d7501d4f5725d67a54f27a40ecdf5994da5eeab,0xb65617f545f30649f88f07998f91916be84fdc5c",
+    "validator_count": "4",
+    "p256_native_1item_gas": "108785",
+    "p256_raw_valid_result": "0x0000000000000000000000000000000000000000000000000000000000000001",
+    "p256_raw_invalid_result": "0x",
+    "besu_image": "hyperledger/besu:26.11.3",
+    "teardown_ok": "true",
+    "project": "besu-kill1",
+    "rpc_url": "http://127.0.0.1:35143"
+  }
+}

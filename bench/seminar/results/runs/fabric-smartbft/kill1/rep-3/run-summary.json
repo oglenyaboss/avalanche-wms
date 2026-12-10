@@ -1,0 +1,52 @@
+{
+  "schema_version": "v1",
+  "profile": "fabric-smartbft",
+  "mode": "kill1",
+  "repeat": 3,
+  "valid": true,
+  "invalid_reasons": [],
+  "expected_actions": 720,
+  "unique_submitted": 720,
+  "applied": 720,
+  "rejected": 0,
+  "invalid_mvcc": 0,
+  "timeouts": 0,
+  "errors": 0,
+  "latency_submit_to_observe_ms": {
+    "p50": 111,
+    "p95": 202,
+    "p99": 814
+  },
+  "latency_schedule_to_observe_ms": {
+    "p50": 119,
+    "p95": 211,
+    "p99": 822
+  },
+  "max_block_stall_sec": 2.017,
+  "drain_sec": 0,
+  "drain_cutoff_sec": 180,
+  "window_breakdown": {
+    "fault": {
+      "applied": 241,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 0,
+      "errors": 0
+    },
+    "post": {
+      "applied": 238,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 0,
+      "errors": 0
+    },
+    "pre": {
+      "applied": 241,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 0,
+      "errors": 0
+    }
+  },
+  "polls_per_block": null
+}

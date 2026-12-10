@@ -1,0 +1,16 @@
+{
+  "schema_version": "v1",
+  "run_id": "full-20261210T035040-8e63fbbc",
+  "preset": "full",
+  "timestamp_utc": "2026-12-10T03:50:40Z",
+  "hostname": "redacted",
+  "os": "Linux 7.3.0-7-1-ARCH aarch64",
+  "cpu_model": "Apple M1 Max",
+  "cpu_count": "10",
+  "mem_total_kb": "65690144",
+  "swap_total_kb": "8388592",
+  "swap_free_kb": "8388544",
+  "docker_version": "Docker version 29.10.1, build c48360f51c",
+  "go_version": "go version go1.27.4 linux/arm64",
+  "git_sha": "8e63fbbc5510e4a231217b95d5a549abfee61bb5"
+}
