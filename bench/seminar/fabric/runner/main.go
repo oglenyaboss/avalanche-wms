@@ -293,10 +293,25 @@ func (g *gatewayFabricClient) SubmitAction(ctx context.Context, actionJSON strin
 	var firstTransient error
 	commitCtxErr := func(current error) error {
 		cerr := ctx.Err()
+		// Caller cancellation is terminal: the historical transient is
+		// preserved as diagnostic TEXT only (%s, not %w) so it cannot
+		// participate in status/code classification. The current RPC
+		// error and the context cause stay wrapped, so a server-side
+		// DeadlineExceeded followed by caller cancellation classifies
+		// from the cancel (commit_status_error), while a caller
+		// deadline keeps wrapping everything (commit_status_timeout).
+		callerCanceled := cerr != nil && errors.Is(cerr, context.Canceled)
+		historicalIsCurrent := current != nil && current == firstTransient
 		switch {
 		case firstTransient != nil && cerr != nil && current != nil && current != firstTransient:
+			if callerCanceled {
+				return fmt.Errorf("%s; %w; %w", firstTransient, current, cerr)
+			}
 			return fmt.Errorf("%w; %w; %w", firstTransient, current, cerr)
 		case firstTransient != nil && cerr != nil:
+			if callerCanceled && !historicalIsCurrent {
+				return fmt.Errorf("%s; %w", firstTransient, cerr)
+			}
 			return fmt.Errorf("%w; %w", firstTransient, cerr)
 		case firstTransient != nil:
 			return firstTransient

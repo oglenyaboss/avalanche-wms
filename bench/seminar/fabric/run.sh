@@ -1348,9 +1348,18 @@ PYEOF
     fi
 }
 
+# collector_ts_bound: kill2's gate must exclude healthy scrapes whose
+# request began before the stop, so ONLY kill2 uses the collector's
+# per-node scrape-start bound. Every other mode (kill1 included)
+# keeps the default cycle-completion bound, which alone proves the
+# reported values existed at ts_ms.
+collector_ts_bound() {
+    if [ "$MODE" = "kill2" ]; then echo start; else echo complete; fi
+}
+
 # --- measurement: collector + (kill1 arming) + fabric runner -------------------------
 if [ "$PREFLIGHT_OK" = "1" ] && [ "$MEASURE_OK" = "1" ]; then
-    FABRIC_ORDERERS="$ORDERERS" COLLECT_INTERVAL_SEC="${COLLECT_INTERVAL_SEC:-2}" \
+    FABRIC_ORDERERS="$ORDERERS" COLLECT_TS_BOUND="$(collector_ts_bound)" COLLECT_INTERVAL_SEC="${COLLECT_INTERVAL_SEC:-2}" \
         bash "$SCRIPT_DIR/collect-metrics.sh" "$OUT_DIR/node-metrics.csv" "$PROJECT" "$RUNTIME_DIR" \
             >"$OUT_DIR/collect-metrics.log" 2>&1 &
     COLLECTOR_PID=$!

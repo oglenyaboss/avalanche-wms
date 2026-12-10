@@ -488,10 +488,7 @@ assert by["orderer1"]["net_rx_bytes"] == "1000" and by["orderer1"]["net_tx_bytes
 hdr = open(sys.argv[1]).readline().strip().split(",")
 assert len(hdr) == 14 and hdr[-2:] == ["net_rx_bytes", "net_tx_bytes"], hdr
 first_ts = min(int(r["ts_ms"]) for r in rows)
-# ts_ms is now the per-node scrape-start (captured before resolution/
-# request, before the delayed fetch/stats complete), so the first
-# sample stamps near collector start - never before it.
-assert cstart <= first_ts <= cstart + 900, "first scrape-start ts %d outside start window (start %d)" % (first_ts, cstart)
+assert first_ts >= cstart + 900, "first obs ts %d backdated (start %d)" % (first_ts, cstart)
 assert cend - cstart < 15000, "collector run took %dms (serial fetches?)" % (cend - cstart)
 PYEOF
 
@@ -1126,6 +1123,16 @@ assert rows[0]["health_ok"]=="true" and rows[0]["height"]=="10", rows[0]
 last=rows[-1]
 assert last["health_ok"]=="false" and last["height"]=="", last
 PYEOF
+# D1 routing seam: collector_ts_bound is the function the real run.sh
+# collector invocation uses - start ONLY for kill2, complete otherwise
+# (kill1 included, preserving the completion-bound v1 semantics).
+rm -f "$WORK/fns.sh"; extract collector_ts_bound; . "$WORK/fns.sh"
+_ctb_k2="$(MODE=kill2 collector_ts_bound)"; _ctb_k1="$(MODE=kill1 collector_ts_bound)"; _ctb_base="$(MODE=baseline collector_ts_bound)"
+if [ "$_ctb_k2" = "start" ] && [ "$_ctb_k1" = "complete" ] && [ "$_ctb_base" = "complete" ]; then
+    pass "#141-fix collector_ts_bound routing: kill2=start, kill1/baseline=complete (real run.sh invocation seam)"
+else
+    fail "#141-fix collector_ts_bound routing k2=$_ctb_k2 k1=$_ctb_k1 base=$_ctb_base"
+fi
 # F2: straddling cycle - leader fetched BEFORE the stop, slow stats
 # finishes after it. The row's ts_ms is the per-node scrape-start taken
 # before resolution/request, so it must precede the stop and the gate
@@ -1147,7 +1154,7 @@ printf 'ledger_blockchain_height{channel="warehouse"} 10\n'
 exit 0
 SHIM6
 chmod +x "$STRADDLE_BIN/docker" "$STRADDLE_BIN/curl"
-PATH="$STRADDLE_BIN:$PATH" TMPDIR="$STRADDLE_DIR" COLLECT_INTERVAL_SEC=1 COLLECT_MAX_SECONDS=1 bash "$COLLECT" "$STRADDLE_DIR/c.csv" proj & STRADDLE_PID=$!
+PATH="$STRADDLE_BIN:$PATH" TMPDIR="$STRADDLE_DIR" COLLECT_TS_BOUND=start COLLECT_INTERVAL_SEC=1 COLLECT_MAX_SECONDS=1 bash "$COLLECT" "$STRADDLE_DIR/c.csv" proj & STRADDLE_PID=$!
 for _ in $(seq 1 200); do [ -f "$STRADDLE_DIR/fetched" ] && break; sleep .01; done
 sleep .05; STRADDLE_STOP="$(date +%s%3N)"; wait "$STRADDLE_PID" 2>/dev/null
 python3 - "$STRADDLE_DIR" "$STRADDLE_STOP" <<'PYEOF'
@@ -1177,6 +1184,57 @@ if [ "$?" = "0" ]; then
     [ "$?" = "0" ] && pass "#141-fix straddling scrape (fetched pre-stop, delayed stats) does not invalidate kill2" || fail "#141-fix straddling scrape gate rejected: $(cat "$STRADDLE_DIR/gate.log")"
 else
     fail "#141-fix straddling scrape row ts_ms not <= stop (pre-stop scrape stamped after stats)"
+fi
+# D1 (reviewer s137-k1-restart-edge): survivor requests START before
+# the restart but their results (new leader, higher heights) return
+# only after it. Under the default completion bound the rows stamp
+# after restart, so the kill1 gate must reject them as outage liveness.
+# Marker-based curl stubs: no localhost, no timing races.
+K1EDGE_BIN="$WORK/k1edge-bin"; K1EDGE_DIR="$WORK/k1edge"; mkdir -p "$K1EDGE_BIN" "$K1EDGE_DIR"
+cat >"$K1EDGE_BIN/docker" <<'SHIM7'
+#!/bin/bash
+case "$1" in
+  stats) sleep 1 ;;
+  inspect) [[ "$*" == *orderer1-1* ]] && echo false || echo true ;;
+  port) if [[ "$2" =~ orderer([234])-1 ]]; then echo "127.0.0.1:1800${BASH_REMATCH[1]}"; else echo "127.0.0.1:18000"; fi ;;
+  *) exit 1 ;;
+esac
+SHIM7
+cat >"$K1EDGE_BIN/curl" <<SHIM7
+#!/bin/bash
+port=\${*: -1}; port=\${port%/metrics}; port=\${port##*:}; touch "$K1EDGE_DIR/started-\$port"
+while [[ ! -f "$K1EDGE_DIR/grew" ]]; do sleep .01; done
+echo 'ledger_blockchain_height{channel="warehouse"} 21'
+[[ "\$port" != 18002 ]] || echo 'consensus_etcdraft_is_leader{channel="warehouse"} 1'
+SHIM7
+chmod +x "$K1EDGE_BIN/docker" "$K1EDGE_BIN/curl"
+PATH="$K1EDGE_BIN:$PATH" TMPDIR="$K1EDGE_DIR" COLLECT_INTERVAL_SEC=1 COLLECT_MAX_SECONDS=1 FABRIC_ORDERERS=4 bash "$COLLECT" "$K1EDGE_DIR/node.csv" p & K1EDGE_PID=$!
+for _ in $(seq 1 200); do [ -f "$K1EDGE_DIR/started-18002" ] && [ -f "$K1EDGE_DIR/started-18003" ] && [ -f "$K1EDGE_DIR/started-18004" ] && break; sleep .01; done
+K1EDGE_RESTART="$(date +%s%3N)"; sleep .06; touch "$K1EDGE_DIR/grew"; wait "$K1EDGE_PID" 2>/dev/null
+python3 - "$K1EDGE_DIR" "$K1EDGE_RESTART" <<'PYEOF'
+import csv, json, os, sys
+w, start = sys.argv[1], int(sys.argv[2]); stop = start - 30000
+actual = list(csv.DictReader(open(os.path.join(w, "node.csv"))))
+surv = [int(r["ts_ms"])
+        for r in actual if r["node_id"] in ("orderer2", "orderer3", "orderer4")]
+assert surv and min(surv) > start, (surv, start)  # completion bound: stamped after restart
+prefix = []
+for ts in (stop - 2000, stop + 2000):
+    for r in actual:
+        down = r["node_id"] == "orderer1" and ts > stop
+        prefix.append(r | dict(ts_ms=str(ts), leader_id="orderer1" if ts < stop else "",
+                               height="" if down else "20", health_ok="false" if down else "true"))
+with open(os.path.join(w, "all.csv"), "w", newline="") as dest:
+    wr = csv.DictWriter(dest, list(actual[0])); wr.writeheader(); wr.writerows(prefix + actual)
+json.dump(dict(target_role="orderer-leader", target_node="orderer1", actual_stop_ts_ms=stop,
+               actual_start_ts_ms=start, resync_ts_ms=start + 2000), open(os.path.join(w, "f.json"), "w"))
+open(os.path.join(w, "raw.jsonl"), "w").write(json.dumps(dict(submit_ts_ms=stop + 2000)) + "\n")
+PYEOF
+if [ "$?" = "0" ]; then
+    python3 "$RUNNER_DIR/kill1-gate.py" "$K1EDGE_DIR/f.json" "$K1EDGE_DIR/raw.jsonl" "$K1EDGE_DIR/all.csv" 30 4 >"$K1EDGE_DIR/gate.log" 2>&1
+    [ "$?" != "0" ] && pass "#141-fix D1 restart-straddling survivor results rejected as kill1 outage liveness (completion bound)" || fail "#141-fix D1 kill1 gate accepted post-restart progress stamped inside outage: $(cat "$K1EDGE_DIR/gate.log")"
+else
+    fail "#141-fix D1 restart-edge fixture: survivor rows not stamped after restart under default bound"
 fi
 # save_orderer_logs for 7 orderers
 rm -f "$WORK/fns.sh"; extract container_name_for; extract save_orderer_logs

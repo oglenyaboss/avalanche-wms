@@ -289,14 +289,18 @@ func TestGatewayCommitStatusUnavailablePreservedWhenLaterCallExpires(t *testing.
 
 type canceledAfterUnavailableStub struct {
 	gatewayStub
-	cancel context.CancelFunc
-	polls  int
+	cancel   context.CancelFunc
+	polls    int
+	firstErr error // nil => Unavailable "peer down"
 }
 
 func (s *canceledAfterUnavailableStub) Invoke(ctx context.Context, method string, in, out any, opts ...grpc.CallOption) error {
 	if hasSuffix(method, "/CommitStatus") {
 		s.polls++
 		if s.polls == 1 {
+			if s.firstErr != nil {
+				return s.firstErr
+			}
 			return status.Error(codes.Unavailable, "peer down")
 		}
 		s.cancel()
@@ -334,5 +338,41 @@ func TestGatewayCommitStatusTransientPreservedOnCallerCancel(t *testing.T) {
 	}
 	if !strings.Contains(out.ErrorMessage, "peer down") {
 		t.Fatalf("outcome message lost transient: %+v", out)
+	}
+}
+
+// D2: a server-side DeadlineExceeded transient followed by caller
+// cancellation must keep the deadline TEXT as diagnostic only, while
+// classification follows the terminal cancel cause:
+// error/commit_status_error, never commit_status_timeout. The caller
+// deadline case above (TestGatewayCommitStatusTransientPreservedOn-
+// ContextDeadline) must still yield commit_status_timeout.
+func TestGatewayCommitStatusServerDeadlineThenCallerCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &canceledAfterUnavailableStub{cancel: cancel,
+		firstErr: status.Error(codes.DeadlineExceeded, "upstream read timed out")}
+	realGw, err := client.Connect(fakeID{}, client.WithClientConnection(s), client.WithSign(func([]byte) ([]byte, error) { return []byte("s"), nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer realGw.Close()
+	g := &gatewayFabricClient{contract: realGw.GetNetwork("warehouse").GetContract("seminar"), submitTimeout: time.Second}
+	res, err := g.SubmitAction(ctx, "{}", nil)
+	if err == nil {
+		t.Fatal("want error")
+	}
+	if !strings.Contains(err.Error(), "upstream read timed out") {
+		t.Fatalf("got %v; want historical deadline text preserved", err)
+	}
+	if !strings.Contains(err.Error(), "context canceled") {
+		t.Fatalf("got %v; want context canceled preserved", err)
+	}
+	out := mapTxResult(res, err)
+	if out.Status != StatusError || out.ErrorCode != "commit_status_error" {
+		t.Fatalf("outcome=%+v want error/commit_status_error (err=%v)", out, err)
+	}
+	if !strings.Contains(out.ErrorMessage, "upstream read timed out") || !strings.Contains(out.ErrorMessage, "context canceled") {
+		t.Fatalf("outcome message=%q must retain deadline text and cancel cause", out.ErrorMessage)
 	}
 }

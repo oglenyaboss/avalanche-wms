@@ -26,7 +26,15 @@
 # usage: collect-metrics.sh <metrics_csv> <project> [runtime_dir]
 # env: COLLECT_INTERVAL_SEC (2), COLLECT_MAX_SECONDS (0 = until SIGTERM),
 #      COLLECT_STATS_TIMEOUT_SEC (10), FABRIC_CHANNEL_ID (warehouse),
-#      FABRIC_ORDERERS (4|7)
+#      FABRIC_ORDERERS (4|7), COLLECT_TS_BOUND (complete|start)
+# COLLECT_TS_BOUND selects the ts_ms evidence bound: `complete`
+# (default) stamps rows with the cycle-completion OBS_TS - the only
+# bound that proves reported values existed at ts_ms. `start` stamps
+# each row with that node's scrape-start (captured before its live
+# resolution/request), a lower bound used ONLY by kill2, where the
+# gate must exclude healthy scrapes fetched before the stop; start
+# stamps must never certify progress inside a window they straddle
+# (kill1 keeps the default completion bound).
 set -u
 
 METRICS_CSV="${1:-}"; PROJECT="${2:-}"; RUNTIME_DIR="${3:-}"
@@ -37,6 +45,11 @@ case "$INTERVAL" in ''|*[!0-9]*) echo "collect-metrics: COLLECT_INTERVAL_SEC mus
 MAX_SECONDS="${COLLECT_MAX_SECONDS:-0}"
 case "$MAX_SECONDS" in ''|*[!0-9]*) echo "collect-metrics: COLLECT_MAX_SECONDS must be a non-negative integer" >&2; exit 2 ;; esac
 STATS_TIMEOUT="${COLLECT_STATS_TIMEOUT_SEC:-10}"
+TS_BOUND="${COLLECT_TS_BOUND:-complete}"
+case "$TS_BOUND" in
+    complete|start) ;;
+    *) echo "collect-metrics: COLLECT_TS_BOUND must be complete|start, got $TS_BOUND" >&2; exit 2 ;;
+esac
 CHANNEL="${FABRIC_CHANNEL_ID:-warehouse}"
 ORDERER_COUNT="${FABRIC_ORDERERS:-}"
 if [ -z "$ORDERER_COUNT" ] && [ -n "$RUNTIME_DIR" ] && [ -f "$RUNTIME_DIR/ports.json" ]; then
@@ -183,11 +196,12 @@ while [ "$STOP" = "0" ]; do
     declare -a NODE_TS=()
     for i in "${!NODES[@]}"; do NODE_TS[i]=""; done
     for i in "${!NODES[@]}"; do
-        # Per-node lower-bound scrape-start: captured immediately BEFORE
-        # this node's live endpoint resolution and request, so a scrape
-        # initiated before a stop is never timestamped with the later
-        # cycle-completion time (after stats/other nodes) as if it were
-        # post-stop evidence.
+        # Per-node scrape-start (lower bound): captured immediately
+        # BEFORE this node's live endpoint resolution and request.
+        # Used as ts_ms only under COLLECT_TS_BOUND=start (kill2);
+        # under the default completion bound it is unused and rows
+        # carry OBS_TS, so a result completing after a restart can
+        # never be stamped inside the outage it straddles.
         NODE_TS[i]="$(now_ms)"
         case "${NODES[i]}" in
             orderer*) resolve_orderer_live "$i"; ep="$RESOLVED_EP" ;;
@@ -262,8 +276,10 @@ while [ "$STOP" = "0" ]; do
             orderer*) role="orderer" ;;
             *) role="peer" ;;
         esac
+        row_ts="$OBS_TS"
+        [ "$TS_BOUND" = "start" ] && row_ts="${NODE_TS[i]:-$OBS_TS}"
         printf '%s,%s,%s,%s,,%s,,,,%s,%s,%s,%s,%s\n' \
-            "${NODE_TS[i]:-$OBS_TS}" "$node" "$role" "${HEIGHT[i]:-}" "${HEALTH[i]:-false}" \
+            "$row_ts" "$node" "$role" "${HEIGHT[i]:-}" "${HEALTH[i]:-false}" \
             "${STAT_CPU[i]:-}" "${STAT_MEM[i]:-}" "$LEADER_ID" "${STAT_RX[i]:-}" "${STAT_TX[i]:-}" >>"$METRICS_CSV"
     done
 
