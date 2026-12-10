@@ -85,6 +85,7 @@ type RawEvent struct {
 	ErrorCode         string `json:"error_code"`
 	RejectReason      uint8  `json:"reject_reason"`
 	Window            string `json:"window"`
+	ErrorMessage      string `json:"error_message,omitempty"`
 }
 
 type parsedAction struct {
@@ -134,6 +135,7 @@ type Outcome struct {
 	Status       string
 	ErrorCode    string
 	RejectReason uint8
+	ErrorMessage string
 }
 
 // isTimeoutErr recognizes both a local context deadline and a gRPC
@@ -212,9 +214,9 @@ func mapTxResult(res TxResult, err error) Outcome {
 			phase = pe.phase
 		}
 		if isTimeoutErr(err) {
-			return Outcome{Status: StatusTimeout, ErrorCode: phase + "_timeout"}
+			return Outcome{Status: StatusTimeout, ErrorCode: phase + "_timeout", ErrorMessage: err.Error()}
 		}
-		return Outcome{Status: StatusError, ErrorCode: phase + "_error"}
+		return Outcome{Status: StatusError, ErrorCode: phase + "_error", ErrorMessage: err.Error()}
 	}
 	if res.Code == peer.TxValidationCode_VALID {
 		var payload struct {
@@ -304,12 +306,15 @@ type slot struct {
 	dispatchState string
 	submitMs      int64
 	txID          string
+	swept         bool
+	lastErrMsg    string
 }
 
 type submissionInfo struct {
-	state    string
-	submitMs int64
-	txID     string
+	state      string
+	submitMs   int64
+	txID       string
+	lastErrMsg string
 }
 
 type outcomeRegistry struct {
@@ -336,10 +341,43 @@ func (reg *outcomeRegistry) finalize(actionID string, ev RawEvent) {
 	}
 	s.mu.Lock()
 	if s.done {
+		// Only a slot the sweep actually finalized may receive a late
+		// worker diagnostic; status, error_code and evidence timestamps
+		// stay as swept. A slot the worker finalized itself keeps its
+		// own event untouched.
+		if s.swept && ev.ErrorMessage != "" {
+			s.event.ErrorMessage = ev.ErrorMessage
+		}
 		s.mu.Unlock()
 		return
 	}
 	s.done = true
+	s.event = ev
+	s.status = ev.Status
+	s.hasStatus = true
+	s.mu.Unlock()
+	close(s.doneCh)
+}
+
+// finalizeSwept atomically wins finalization for the drain sweep: it
+// marks the slot swept only when the sweep records the event itself.
+// If the worker finalized first, the sweep event is discarded and the
+// slot is not marked swept, so no later finalize can treat the sweep
+// as a late worker and overwrite the real diagnostic.
+func (reg *outcomeRegistry) finalizeSwept(actionID string, ev RawEvent) {
+	reg.mu.Lock()
+	s, ok := reg.slots[actionID]
+	reg.mu.Unlock()
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	if s.done {
+		s.mu.Unlock()
+		return
+	}
+	s.done = true
+	s.swept = true
 	s.event = ev
 	s.status = ev.Status
 	s.hasStatus = true
@@ -468,13 +506,25 @@ func (reg *outcomeRegistry) submission(actionID string) submissionInfo {
 	if state == "" {
 		state = "pending"
 	}
-	return submissionInfo{state: state, submitMs: s.submitMs, txID: s.txID}
+	return submissionInfo{state: state, submitMs: s.submitMs, txID: s.txID, lastErrMsg: s.lastErrMsg}
+}
+
+func (reg *outcomeRegistry) recordLastError(actionID, msg string) {
+	reg.mu.Lock()
+	s, ok := reg.slots[actionID]
+	reg.mu.Unlock()
+	if !ok || msg == "" {
+		return
+	}
+	s.mu.Lock()
+	s.lastErrMsg = msg
+	s.mu.Unlock()
 }
 
 func (reg *outcomeRegistry) finalizeUnfinished(makeEvent func(action TraceAction, sub submissionInfo) RawEvent, actions []parsedAction) {
 	for _, pa := range actions {
 		if _, ok := reg.statusOf(pa.action.ActionID); !ok {
-			reg.finalize(pa.action.ActionID, makeEvent(pa.action, reg.submission(pa.action.ActionID)))
+			reg.finalizeSwept(pa.action.ActionID, makeEvent(pa.action, reg.submission(pa.action.ActionID)))
 		}
 	}
 }
@@ -650,14 +700,23 @@ func (r *runner) run(ctx context.Context) error {
 		// that never passed its dependency gate is dependency_timeout.
 		reg.finalizeUnfinished(func(action TraceAction, sub submissionInfo) RawEvent {
 			now := r.cfg.nowMs()
+			msg := sub.lastErrMsg
+			if msg == "" {
+				if cerr := runCtx.Err(); cerr != nil {
+					msg = cerr.Error()
+				}
+			}
+			var ev RawEvent
 			switch sub.state {
 			case "broadcast":
-				return baseEvent(action, sub.submitMs, now, StatusTimeout, ErrorCommitStatus, sub.txID, 0, 0, traceStartMs, windowEndMs)
+				ev = baseEvent(action, sub.submitMs, now, StatusTimeout, ErrorCommitStatus, sub.txID, 0, 0, traceStartMs, windowEndMs)
 			case "dispatching":
-				return baseEvent(action, 0, now, StatusTimeout, ErrorEndorseTimeout, "", 0, 0, traceStartMs, windowEndMs)
+				ev = baseEvent(action, 0, now, StatusTimeout, ErrorEndorseTimeout, "", 0, 0, traceStartMs, windowEndMs)
 			default:
-				return baseEvent(action, 0, now, StatusTimeout, ErrorDependencyTimeout, "", 0, 0, traceStartMs, windowEndMs)
+				ev = baseEvent(action, 0, now, StatusTimeout, ErrorDependencyTimeout, "", 0, 0, traceStartMs, windowEndMs)
 			}
+			ev.ErrorMessage = msg
+			return ev
 		}, timed)
 	}
 	<-doneCh
@@ -717,23 +776,29 @@ func (r *runner) runWarmup(ctx context.Context, warmup []parsedAction) (map[stri
 	wg.Wait()
 	statuses := map[string]string{}
 	errorsByID := map[string]string{}
+	messagesByID := map[string]string{}
 	for _, pa := range warmup {
 		status, _ := reg.statusOf(pa.action.ActionID)
 		statuses[pa.action.ActionID] = status
 		if ev, ok := reg.eventOf(pa.action.ActionID); ok {
 			errorsByID[pa.action.ActionID] = ev.ErrorCode
+			messagesByID[pa.action.ActionID] = ev.ErrorMessage
 		}
 	}
 	for _, pa := range warmup {
 		if statuses[pa.action.ActionID] != StatusApplied {
-			return statuses, fmt.Errorf("warmup seq=%d %s finished with status %q error_code=%q", pa.action.Seq, pa.action.ActionID, statuses[pa.action.ActionID], errorsByID[pa.action.ActionID])
+			msg := messagesByID[pa.action.ActionID]
+			if msg != "" {
+				fmt.Fprintf(os.Stderr, "warmup action %s status=%s error_code=%s error_message=%s\n", pa.action.ActionID, statuses[pa.action.ActionID], errorsByID[pa.action.ActionID], msg)
+			}
+			return statuses, fmt.Errorf("warmup seq=%d %s finished with status %q error_code=%q error_message=%q", pa.action.Seq, pa.action.ActionID, statuses[pa.action.ActionID], errorsByID[pa.action.ActionID], msg)
 		}
 	}
 	return statuses, nil
 }
 
-func warmupEvent(action TraceAction, status, errorCode string) RawEvent {
-	return RawEvent{
+func warmupEvent(action TraceAction, status, errorCode string, msg ...string) RawEvent {
+	ev := RawEvent{
 		SchemaVersion: "v1",
 		ActionID:      action.ActionID,
 		ActionType:    action.ActionType,
@@ -741,6 +806,10 @@ func warmupEvent(action TraceAction, status, errorCode string) RawEvent {
 		Status:        status,
 		ErrorCode:     errorCode,
 	}
+	if len(msg) > 0 {
+		ev.ErrorMessage = msg[0]
+	}
+	return ev
 }
 
 func (r *runner) runWarmupAction(ctx context.Context, reg *outcomeRegistry, pa parsedAction) {
@@ -748,11 +817,15 @@ func (r *runner) runWarmupAction(ctx context.Context, reg *outcomeRegistry, pa p
 	if action.DependsOnActionID != "" {
 		depStatus, ok := reg.waitFinal(ctx, action.DependsOnActionID)
 		if !ok {
-			reg.finalize(action.ActionID, warmupEvent(action, StatusTimeout, ErrorDependencyTimeout))
+			msg := ""
+			if cerr := ctx.Err(); cerr != nil {
+				msg = cerr.Error()
+			}
+			reg.finalize(action.ActionID, warmupEvent(action, StatusTimeout, ErrorDependencyTimeout, msg))
 			return
 		}
 		if depStatus != StatusApplied {
-			reg.finalize(action.ActionID, warmupEvent(action, StatusError, ErrorDependencyFailed))
+			reg.finalize(action.ActionID, warmupEvent(action, StatusError, ErrorDependencyFailed, fmt.Sprintf("dependency %s finished with status %s", action.DependsOnActionID, depStatus)))
 			return
 		}
 	}
@@ -782,7 +855,7 @@ func (r *runner) runWarmupAction(ctx context.Context, reg *outcomeRegistry, pa p
 		}
 	}
 	outcome := mapTxResult(res, err)
-	reg.finalize(action.ActionID, warmupEvent(action, outcome.Status, outcome.ErrorCode))
+	reg.finalize(action.ActionID, warmupEvent(action, outcome.Status, outcome.ErrorCode, outcome.ErrorMessage))
 }
 
 func (r *runner) runTimedAction(ctx context.Context, reg *outcomeRegistry, pa parsedAction, traceStartMs, windowEndMs int64) {
@@ -795,7 +868,11 @@ func (r *runner) runTimedAction(ctx context.Context, reg *outcomeRegistry, pa pa
 		case <-ctx.Done():
 			timer.Stop()
 			now := r.cfg.nowMs()
-			reg.finalize(action.ActionID, baseEvent(action, 0, now, StatusTimeout, ErrorDependencyTimeout, "", 0, 0, traceStartMs, windowEndMs))
+			ev := baseEvent(action, 0, now, StatusTimeout, ErrorDependencyTimeout, "", 0, 0, traceStartMs, windowEndMs)
+			if cerr := ctx.Err(); cerr != nil {
+				ev.ErrorMessage = cerr.Error()
+			}
+			reg.finalize(action.ActionID, ev)
 			return
 		}
 	}
@@ -803,18 +880,26 @@ func (r *runner) runTimedAction(ctx context.Context, reg *outcomeRegistry, pa pa
 	if action.DependsOnActionID != "" {
 		if !reg.hasSlot(action.DependsOnActionID) {
 			now := r.cfg.nowMs()
-			reg.finalize(action.ActionID, baseEvent(action, 0, now, StatusError, ErrorDependencyFailed, "", 0, 0, traceStartMs, windowEndMs))
+			ev := baseEvent(action, 0, now, StatusError, ErrorDependencyFailed, "", 0, 0, traceStartMs, windowEndMs)
+			ev.ErrorMessage = fmt.Sprintf("dependency %s is not a timed action", action.DependsOnActionID)
+			reg.finalize(action.ActionID, ev)
 			return
 		}
 		depStatus, ok := reg.waitFinal(ctx, action.DependsOnActionID)
 		if !ok {
 			now := r.cfg.nowMs()
-			reg.finalize(action.ActionID, baseEvent(action, 0, now, StatusTimeout, ErrorDependencyTimeout, "", 0, 0, traceStartMs, windowEndMs))
+			ev := baseEvent(action, 0, now, StatusTimeout, ErrorDependencyTimeout, "", 0, 0, traceStartMs, windowEndMs)
+			if cerr := ctx.Err(); cerr != nil {
+				ev.ErrorMessage = cerr.Error()
+			}
+			reg.finalize(action.ActionID, ev)
 			return
 		}
 		if depStatus != StatusApplied {
 			now := r.cfg.nowMs()
-			reg.finalize(action.ActionID, baseEvent(action, 0, now, StatusError, ErrorDependencyFailed, "", 0, 0, traceStartMs, windowEndMs))
+			ev := baseEvent(action, 0, now, StatusError, ErrorDependencyFailed, "", 0, 0, traceStartMs, windowEndMs)
+			ev.ErrorMessage = fmt.Sprintf("dependency %s finished with status %s", action.DependsOnActionID, depStatus)
+			reg.finalize(action.ActionID, ev)
 			return
 		}
 	}
@@ -840,5 +925,10 @@ func (r *runner) runTimedAction(ctx context.Context, reg *outcomeRegistry, pa pa
 		txHash = ""
 	}
 	ev := baseEvent(action, submitMs, observeMs, outcome.Status, outcome.ErrorCode, txHash, int64(res.BlockNumber), outcome.RejectReason, traceStartMs, windowEndMs)
+	ev.ErrorMessage = outcome.ErrorMessage
+	if outcome.ErrorMessage != "" {
+		reg.recordLastError(action.ActionID, outcome.ErrorMessage)
+		fmt.Fprintf(os.Stderr, "timed action %s status=%s error_code=%s error_message=%s\n", action.ActionID, outcome.Status, outcome.ErrorCode, outcome.ErrorMessage)
+	}
 	reg.finalize(action.ActionID, ev)
 }

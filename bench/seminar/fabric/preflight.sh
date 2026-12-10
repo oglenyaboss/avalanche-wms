@@ -161,8 +161,8 @@ data = {
     "chaincode": chaincode,
     "endorsement_policy": policy,
     "profiles": {
-        "raft": {"ready": raft_ready == "true", "consensus": "etcdraft", "peers": 4, "orderers": 4},
-        "smartbft": {"ready": smartbft_ready == "true", "consensus": "BFT", "peers": 4, "orderers": 4},
+        "raft": {"ready": raft_ready == "true", "consensus": "etcdraft", "peers": 4, "orderers": int(os.environ.get("FABRIC_ORDERERS", "4"))},
+        "smartbft": {"ready": smartbft_ready == "true", "consensus": "BFT", "peers": 4, "orderers": int(os.environ.get("FABRIC_ORDERERS", "4"))},
     },
     "raft_ready": raft_ready == "true",
     "smartbft_ready": smartbft_ready == "true",

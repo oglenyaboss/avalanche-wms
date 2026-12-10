@@ -27,12 +27,14 @@ unknown keys) and exits 0. Any failed assertion exits 1.
 """
 import csv
 import json
+import os
 import sys
 
 
 def main() -> int:
     fault_path, raw_path, metrics_path = sys.argv[1], sys.argv[2], sys.argv[3]
     duration_sec = float(sys.argv[4]) if len(sys.argv) > 4 else 6.0
+    orderer_count_arg = sys.argv[5] if len(sys.argv) > 5 else ""
     fault = json.load(open(fault_path))
     stop = fault.get("actual_stop_ts_ms")
     start = fault.get("actual_start_ts_ms")
@@ -79,7 +81,15 @@ def main() -> int:
     change_observed = any(l != target for l in leaders_after)
 
     max_ts = max(int(r["ts_ms"]) for r in rows)
-    for node in ("orderer1", "orderer2", "orderer3", "orderer4"):
+    present_orderers = sorted({r["node_id"] for r in rows if r.get("role") == "orderer"})
+    if orderer_count_arg:
+        survivors = [f"orderer{i}" for i in range(1, int(orderer_count_arg) + 1)]
+    elif os.environ.get("FABRIC_ORDERERS", "").isdigit():
+        survivors = [f"orderer{i}" for i in range(1, int(os.environ["FABRIC_ORDERERS"]) + 1)]
+    else:
+        survivors = present_orderers
+    assert len(survivors) >= 4, "need at least 4 orderers in metrics, got %s" % survivors
+    for node in survivors:
         if node == target:
             continue
         hs = [(ts, int(r["height"])) for ts, r in samples(node) if r["height"] not in ("", None)]

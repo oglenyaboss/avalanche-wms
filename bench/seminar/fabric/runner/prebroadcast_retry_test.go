@@ -434,8 +434,8 @@ func TestWarmupPermanentEndorseErrorSurfacedWithPhaseCode(t *testing.T) {
 	if !strings.Contains(msg, `error_code="endorse_error"`) {
 		t.Fatalf("warmup error %q must carry stable phase error_code", msg)
 	}
-	if strings.Contains(msg, sentinel) {
-		t.Fatalf("warmup error %q leaks raw RPC text; only the safe machine code may surface", msg)
+	if !strings.Contains(msg, sentinel) {
+		t.Fatalf("warmup error %q must preserve the full gRPC text (diagnostic contract: stderr/fabric-runner.log carries it)", msg)
 	}
 	assertNoMarker(t, outDir)
 }
@@ -470,6 +470,64 @@ func TestTimedDiscoveryEndorseErrorNotRetried(t *testing.T) {
 	}
 	if n, _ := fake.counts("t2"); n != 0 {
 		t.Fatalf("dependent t2 submits=%d want 0 (dependency failed)", n)
+	}
+}
+
+// TestRealGatewayBootstrapArchivedSuffixShapeRetried pins the exact
+// live k2 failure shape (2026-12-10 stand): BootstrapKeys via the real
+// SDK SubmitWithContext returning "submit: endorse error: rpc error:
+// code = FailedPrecondition desc = <discovery text>: no peer
+// combination can satisfy the endorsement policy". The typed
+// *client.EndorseError survives BootstrapKeys' phaseError wrap, the
+// existing classifier accepts the archived colon suffix, and Run
+// retries the untimed bootstrap call to success - proving the SDK
+// path does not lose its type. (Whether the fixed 5-attempt budget
+// outlasts live gateway discovery forming three endorsers is a
+// separate, unobserved timing question; see payload D3.)
+func TestRealGatewayBootstrapArchivedSuffixShapeRetried(t *testing.T) {
+	suffixMsg := discoveryPolicyText + ": no peer combination can satisfy the endorsement policy"
+	// Direct shape check through the production BootstrapKeys wrapper.
+	s0 := &gatewayStub{endorseFailAt: map[int]bool{1: true},
+		endorseErrCode: codes.FailedPrecondition, endorseErrMsg: suffixMsg}
+	g0, gw0 := newStubGateway(t, s0, time.Second)
+	err := g0.BootstrapKeys(context.Background(), "{}")
+	gw0.Close()
+	if err == nil {
+		t.Fatal("BootstrapKeys stub failure produced no error")
+	}
+	if !strings.HasPrefix(err.Error(), "submit: endorse error: rpc error: code = FailedPrecondition desc = "+suffixMsg) {
+		t.Fatalf("BootstrapKeys error shape=%q; want exact live archived shape", err)
+	}
+	if !isPreBroadcastDiscoveryError(err) {
+		t.Fatalf("live archived shape not classified retryable: %v", err)
+	}
+	// And through Run(): one discovery failure at bootstrap, then success.
+	dir := t.TempDir()
+	traceDir, outDir := filepath.Join(dir, "trace"), filepath.Join(dir, "out")
+	writeTestTrace(t, traceDir)
+	s := &gatewayStub{
+		endorseFailAt:  map[int]bool{1: true},
+		endorseErrCode: codes.FailedPrecondition,
+		endorseErrMsg:  suffixMsg,
+		endorsePayload: []byte(`{"status":"applied","result":"bootstrapped"}`),
+	}
+	g, gw := newStubGateway(t, s, 5*time.Second)
+	defer gw.Close()
+	if err := Run(context.Background(), retryTestConfig(traceDir, outDir), g); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	s.mu.Lock()
+	endorseCalls := s.endorseCalls
+	ids := append([]string(nil), s.ids...)
+	s.mu.Unlock()
+	if endorseCalls != 5 {
+		t.Fatalf("endorse calls=%d want 5 (bootstrap fail+retry, warmup, 2 timed)", endorseCalls)
+	}
+	if len(ids) != 4 {
+		t.Fatalf("submit RPCs=%d want exactly 4 (one per endorsed envelope), ids=%v", len(ids), ids)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "trace-start.json")); err != nil {
+		t.Fatalf("trace-start.json missing: %v", err)
 	}
 }
 
