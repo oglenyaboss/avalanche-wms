@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -120,6 +121,14 @@ const (
 	commitStatusBackoffInitial = 100 * time.Millisecond
 	commitStatusBackoffMax     = 2 * time.Second
 )
+
+func isCanceledErr(err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	st, ok := status.FromError(err)
+	return ok && st.Code() == codes.Canceled
+}
 
 func isDefinitiveStatusErr(err error) bool {
 	st, ok := status.FromError(err)
@@ -277,6 +286,43 @@ func (g *gatewayFabricClient) SubmitAction(ctx context.Context, actionJSON strin
 	}
 
 	backoff := commitStatusBackoffInitial
+	// firstTransient is the earliest actionable transient status. A later
+	// StatusWithContext call that itself expires with the caller context
+	// must not overwrite it with a bare deadline: the earlier status
+	// (e.g. Unavailable because the peer went down) is the evidence.
+	var firstTransient error
+	commitCtxErr := func(current error) error {
+		cerr := ctx.Err()
+		// Caller cancellation is terminal: the historical transient is
+		// preserved as diagnostic TEXT only (%s, not %w) so it cannot
+		// participate in status/code classification. The current RPC
+		// error and the context cause stay wrapped, so a server-side
+		// DeadlineExceeded followed by caller cancellation classifies
+		// from the cancel (commit_status_error), while a caller
+		// deadline keeps wrapping everything (commit_status_timeout).
+		callerCanceled := cerr != nil && errors.Is(cerr, context.Canceled)
+		historicalIsCurrent := current != nil && current == firstTransient
+		switch {
+		case firstTransient != nil && cerr != nil && current != nil && current != firstTransient:
+			if callerCanceled {
+				return fmt.Errorf("%s; %w; %w", firstTransient, current, cerr)
+			}
+			return fmt.Errorf("%w; %w; %w", firstTransient, current, cerr)
+		case firstTransient != nil && cerr != nil:
+			if callerCanceled && !historicalIsCurrent {
+				return fmt.Errorf("%s; %w", firstTransient, cerr)
+			}
+			return fmt.Errorf("%w; %w", firstTransient, cerr)
+		case firstTransient != nil:
+			return firstTransient
+		case current != nil && cerr != nil:
+			return fmt.Errorf("%w; %w", current, cerr)
+		case current != nil:
+			return current
+		default:
+			return cerr
+		}
+	}
 	for {
 		status, serr := commit.StatusWithContext(ctx)
 		if serr == nil {
@@ -287,18 +333,28 @@ func (g *gatewayFabricClient) SubmitAction(ctx context.Context, actionJSON strin
 			}
 			return res, nil
 		}
-		if ctx.Err() != nil {
-			return res, &phaseError{phase: "commit_status", err: ctx.Err()}
-		}
 		if isDefinitiveStatusErr(serr) {
 			return res, &phaseError{phase: "commit_status", err: serr}
+		}
+		// A status call expiring together with the caller context carries
+		// no new information: keep the earlier transient as evidence and
+		// attach this call's error only as context. Caller-induced
+		// cancellation (gRPC Canceled / context.Canceled) is the same
+		// class as a caller-induced deadline and must not replace the
+		// saved transient either; a later non-context error still does.
+		expiredWithCtx := ctx.Err() != nil && (isTimeoutErr(serr) || isCanceledErr(serr))
+		if firstTransient == nil || !expiredWithCtx {
+			firstTransient = serr
+		}
+		if ctx.Err() != nil {
+			return res, &phaseError{phase: "commit_status", err: commitCtxErr(serr)}
 		}
 		// Transient (server-side deadline while the tx is still pending,
 		// Unavailable while a peer/orderer recovers, ...): re-poll the SAME
 		// txID after bounded backoff. Never rebroadcast.
 		select {
 		case <-ctx.Done():
-			return res, &phaseError{phase: "commit_status", err: ctx.Err()}
+			return res, &phaseError{phase: "commit_status", err: commitCtxErr(nil)}
 		case <-time.After(backoff):
 		}
 		backoff *= 2

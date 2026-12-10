@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -104,6 +105,13 @@ func (s *gatewayStub) Invoke(ctx context.Context, method string, in, out any, op
 		}
 		if mode == "slow" && gs == 1 {
 			return status.Error(codes.DeadlineExceeded, "late status")
+		}
+		if mode == "unavailable-then-block" {
+			if gs == 1 {
+				return status.Error(codes.Unavailable, "peer down transient")
+			}
+			<-ctx.Done()
+			return status.Error(codes.DeadlineExceeded, "status call expired")
 		}
 		out.(*gateway.CommitStatusResponse).Result = peer.TxValidationCode_VALID
 	}
@@ -213,5 +221,158 @@ func TestGatewaySubmitTimeoutBoundsBroadcast(t *testing.T) {
 	}
 	if elapsed > 5*time.Second {
 		t.Fatalf("submit timeout not honored: elapsed=%v", elapsed)
+	}
+}
+
+// Transient commit-status gRPC error followed by context deadline: the
+// returned phaseError must preserve the transient gRPC text (not just
+// ctx.Err()) and mapTxResult must keep commit_status_timeout.
+func TestGatewayCommitStatusTransientPreservedOnContextDeadline(t *testing.T) {
+	s := &gatewayStub{commitFail: true, commitErrCode: codes.Unavailable, commitErrMsg: "peer down transient"}
+	g, gw := newStubGateway(t, s, time.Second)
+	defer gw.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 450*time.Millisecond)
+	defer cancel()
+	res, err := g.SubmitAction(ctx, "{}", nil)
+	if err == nil {
+		t.Fatal("want error")
+	}
+	if !strings.Contains(err.Error(), "peer down transient") {
+		t.Fatalf("transient gRPC text lost: err=%v", err)
+	}
+	if !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Fatalf("context deadline missing: err=%v", err)
+	}
+	out := mapTxResult(res, err)
+	if out.ErrorCode != "commit_status_timeout" {
+		t.Fatalf("outcome=%+v want commit_status_timeout (err=%v)", out, err)
+	}
+	if !strings.Contains(out.ErrorMessage, "peer down transient") {
+		t.Fatalf("outcome message lost transient: %+v", out)
+	}
+	if !res.Broadcast {
+		t.Fatalf("broadcast evidence missing: %+v", res)
+	}
+}
+
+// Regression: one Unavailable commit-status, then a blocked status call
+// that expires with the caller context. The earlier actionable
+// Unavailable must survive (not be overwritten by the later deadline),
+// the error_code stays commit_status_timeout, and no rebroadcast occurs.
+func TestGatewayCommitStatusUnavailablePreservedWhenLaterCallExpires(t *testing.T) {
+	s := &gatewayStub{mode: "unavailable-then-block"}
+	g, gw := newStubGateway(t, s, time.Second)
+	defer gw.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	res, err := g.SubmitAction(ctx, "{}", nil)
+	if err == nil {
+		t.Fatal("want error")
+	}
+	if !strings.Contains(err.Error(), "peer down transient") {
+		t.Fatalf("earlier Unavailable lost: err=%v", err)
+	}
+	if !strings.Contains(err.Error(), "status call expired") && !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Fatalf("later expiry context missing: err=%v", err)
+	}
+	out := mapTxResult(res, err)
+	if out.ErrorCode != "commit_status_timeout" {
+		t.Fatalf("outcome=%+v want commit_status_timeout (err=%v)", out, err)
+	}
+	if !strings.Contains(out.ErrorMessage, "peer down transient") {
+		t.Fatalf("outcome message lost earlier Unavailable: %+v", out)
+	}
+	if len(s.ids) != 1 {
+		t.Fatalf("submit RPCs=%d want exactly 1 (no rebroadcast)", len(s.ids))
+	}
+}
+
+type canceledAfterUnavailableStub struct {
+	gatewayStub
+	cancel   context.CancelFunc
+	polls    int
+	firstErr error // nil => Unavailable "peer down"
+}
+
+func (s *canceledAfterUnavailableStub) Invoke(ctx context.Context, method string, in, out any, opts ...grpc.CallOption) error {
+	if hasSuffix(method, "/CommitStatus") {
+		s.polls++
+		if s.polls == 1 {
+			if s.firstErr != nil {
+				return s.firstErr
+			}
+			return status.Error(codes.Unavailable, "peer down")
+		}
+		s.cancel()
+		return status.Error(codes.Canceled, "call canceled")
+	}
+	return s.gatewayStub.Invoke(ctx, method, in, out, opts...)
+}
+
+// Caller cancellation during a later commit-status RPC must preserve
+// the preceding transient Unavailable (like the deadline case), keep
+// the stable commit_status phase/code, and retain the cancel context.
+func TestGatewayCommitStatusTransientPreservedOnCallerCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &canceledAfterUnavailableStub{cancel: cancel}
+	realGw, err := client.Connect(fakeID{}, client.WithClientConnection(s), client.WithSign(func([]byte) ([]byte, error) { return []byte("s"), nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer realGw.Close()
+	g := &gatewayFabricClient{contract: realGw.GetNetwork("warehouse").GetContract("seminar"), submitTimeout: time.Second}
+	res, err := g.SubmitAction(ctx, "{}", nil)
+	if err == nil {
+		t.Fatal("want error")
+	}
+	if !strings.Contains(err.Error(), "peer down") {
+		t.Fatalf("got %v; want last transient preserved", err)
+	}
+	if !strings.Contains(err.Error(), "context canceled") {
+		t.Fatalf("got %v; want context canceled preserved", err)
+	}
+	out := mapTxResult(res, err)
+	if out.ErrorCode != "commit_status_error" {
+		t.Fatalf("outcome=%+v want commit_status_error (err=%v)", out, err)
+	}
+	if !strings.Contains(out.ErrorMessage, "peer down") {
+		t.Fatalf("outcome message lost transient: %+v", out)
+	}
+}
+
+// D2: a server-side DeadlineExceeded transient followed by caller
+// cancellation must keep the deadline TEXT as diagnostic only, while
+// classification follows the terminal cancel cause:
+// error/commit_status_error, never commit_status_timeout. The caller
+// deadline case above (TestGatewayCommitStatusTransientPreservedOn-
+// ContextDeadline) must still yield commit_status_timeout.
+func TestGatewayCommitStatusServerDeadlineThenCallerCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &canceledAfterUnavailableStub{cancel: cancel,
+		firstErr: status.Error(codes.DeadlineExceeded, "upstream read timed out")}
+	realGw, err := client.Connect(fakeID{}, client.WithClientConnection(s), client.WithSign(func([]byte) ([]byte, error) { return []byte("s"), nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer realGw.Close()
+	g := &gatewayFabricClient{contract: realGw.GetNetwork("warehouse").GetContract("seminar"), submitTimeout: time.Second}
+	res, err := g.SubmitAction(ctx, "{}", nil)
+	if err == nil {
+		t.Fatal("want error")
+	}
+	if !strings.Contains(err.Error(), "upstream read timed out") {
+		t.Fatalf("got %v; want historical deadline text preserved", err)
+	}
+	if !strings.Contains(err.Error(), "context canceled") {
+		t.Fatalf("got %v; want context canceled preserved", err)
+	}
+	out := mapTxResult(res, err)
+	if out.Status != StatusError || out.ErrorCode != "commit_status_error" {
+		t.Fatalf("outcome=%+v want error/commit_status_error (err=%v)", out, err)
+	}
+	if !strings.Contains(out.ErrorMessage, "upstream read timed out") || !strings.Contains(out.ErrorMessage, "context canceled") {
+		t.Fatalf("outcome message=%q must retain deadline text and cancel cause", out.ErrorMessage)
 	}
 }

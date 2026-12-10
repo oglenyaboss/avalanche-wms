@@ -36,7 +36,8 @@ def load_jsonl(path):
 
 def main() -> int:
     trace_dir, preset, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
-    spec = {"smoke": (80, 120, 20000, 5000), "full": (720, 1080, 180000, 60000)}[preset]
+    spec = {"smoke": (80, 120, 20000, 5000), "full": (720, 1080, 180000, 60000),
+            "mech90": (360, 540, 90000, 30000)}[preset]
     exp_timed, exp_warmup, dur_ms, gap_ms = spec
     assert dur_ms % exp_timed == 0, "preset cadence must divide evenly"
     step = dur_ms // exp_timed
