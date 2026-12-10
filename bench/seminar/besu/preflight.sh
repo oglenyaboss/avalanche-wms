@@ -6,7 +6,7 @@
 #      prefunded deterministic owner) and run evmrunner --bootstrap-and-probe
 #      once: valid 1-item Receive applied with gasUsed < 140000, invalid one
 #      rejected with BadSignature(3). Results land in platform_meta.json.
-# usage: preflight.sh <trace_dir> <out_dir>
+# usage: preflight.sh <trace_dir> <out_dir> [--nodes 4|7|10]
 # env: RPC_URL (val1 endpoint; default discovered via compose port),
 #      SEMINAR_PROJECT, SEMINAR_SEED (default 20261209),
 #      SEMINAR_EVMRUNNER_BIN (default: built into .runtime/<project>/bin),
@@ -50,11 +50,27 @@ maybe_reexec_under_lease() {
         bash "$SCRIPT_DIR/preflight.sh" "$@"
 }
 
-TRACE_DIR_ARG="${1:-}"; OUT_DIR_ARG="${2:-}"
-[ -n "$TRACE_DIR_ARG" ] && [ -n "$OUT_DIR_ARG" ] || { echo "usage: preflight.sh <trace_dir> <out_dir>" >&2; exit 2; }
+NODES="${SEMINAR_BESU_NODES:-}"
+POSITIONAL=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --nodes)
+            [ "$#" -ge 2 ] || { echo "preflight: --nodes requires a value" >&2; exit 2; }
+            NODES="$2"; shift 2 ;;
+        --nodes=*) NODES="${1#--nodes=}"; shift ;;
+        --*) echo "preflight: unknown flag $1" >&2; exit 2 ;;
+        *) POSITIONAL+=("$1"); shift ;;
+    esac
+done
+case "$NODES" in
+    ""|4|7|10) ;;
+    *) echo "preflight: --nodes must be 4|7|10, got $NODES" >&2; exit 2 ;;
+esac
+TRACE_DIR_ARG="${POSITIONAL[0]:-}"; OUT_DIR_ARG="${POSITIONAL[1]:-}"
+[ -n "$TRACE_DIR_ARG" ] && [ -n "$OUT_DIR_ARG" ] && [ "${#POSITIONAL[@]}" -eq 2 ] || { echo "usage: preflight.sh <trace_dir> <out_dir> [--nodes 4|7|10]" >&2; exit 2; }
 TRACE_DIR="$(abs_path "$TRACE_DIR_ARG")"
 OUT_DIR="$(abs_path "$OUT_DIR_ARG")"
-maybe_reexec_under_lease "$TRACE_DIR" "$OUT_DIR"
+maybe_reexec_under_lease "$TRACE_DIR" "$OUT_DIR" --nodes "${NODES:-}"
 mkdir -p "$OUT_DIR"
 
 for tool in jq curl python3 docker; do command -v "$tool" >/dev/null 2>&1 || fail "$tool is required"; done
@@ -94,8 +110,16 @@ rpc_call() { # rpc_call <url> <method> <params-json> -> .result or empty (rc=1)
 
 # --- RPC endpoint -------------------------------------------------------------
 RPC_URL="${RPC_URL:-}"
+RUNTIME_DIR="$SEMINAR_DIR/.runtime/$PROJECT"
+if [ -z "$NODES" ] && [ -f "$RUNTIME_DIR/validator-map.json" ]; then
+    NODES="$(jq -r '.node_count // empty' "$RUNTIME_DIR/validator-map.json" 2>/dev/null || true)"
+fi
+[ -n "$NODES" ] || NODES=4
+case "$NODES" in 4|7|10) ;; *) fail "--nodes must be 4|7|10, got $NODES" ;; esac
+GEN_COMPOSE="$RUNTIME_DIR/compose.generated.yaml"
+if [ -f "$GEN_COMPOSE" ]; then COMPOSE_FOR_PORT="$GEN_COMPOSE"; else COMPOSE_FOR_PORT="$SCRIPT_DIR/compose.yaml"; fi
 if [ -z "$RPC_URL" ]; then
-    port="$(docker compose -p "$PROJECT" -f "$SCRIPT_DIR/compose.yaml" port val1 8545 2>/dev/null | head -n 1 | sed 's/.*://' || true)"
+    port="$(docker compose --project-directory "$SCRIPT_DIR" -p "$PROJECT" -f "$COMPOSE_FOR_PORT" port val1 8545 2>/dev/null | head -n 1 | sed 's/.*://' || true)"
     [ -n "$port" ] || fail "cannot discover val1 RPC port via compose (set RPC_URL)"
     RPC_URL="http://127.0.0.1:$port"
 fi
@@ -109,7 +133,7 @@ CHAIN_ID="$((CHAIN_HEX))"
 VALIDATORS_JSON="$(rpc_call "$RPC_URL" qbft_getValidatorsByBlockNumber '["latest"]')" \
     || fail "qbft_getValidatorsByBlockNumber failed"
 VCOUNT="$(printf '%s' "$VALIDATORS_JSON" | jq 'length')"
-[ "$VCOUNT" = "4" ] || fail "expected 4 QBFT validators, got $VCOUNT: $VALIDATORS_JSON"
+[ "$VCOUNT" = "$NODES" ] || fail "expected $NODES QBFT validators, got $VCOUNT: $VALIDATORS_JSON"
 VALIDATORS_CSV="$(printf '%s' "$VALIDATORS_JSON" | jq -r 'join(",")')"
 
 # --- step 1: raw P256VERIFY eth_call -------------------------------------------
@@ -215,7 +239,7 @@ P256_GAS="$(jq -r '.valid_receive.gas_used // 0' "$PROBE_RESULT")"
 
 # --- platform_meta -----------------------------------------------------------------
 python3 - "$OUT_DIR/platform_meta.json" "$CHAIN_ID" "$REGISTRY_ADDR" "$WMS_ADDR" \
-    "$VALIDATORS_CSV" "$P256_GAS" "$RAW_VALID_RES" "$RAW_INVALID_RES" "$BESU_IMAGE" <<'PY'
+    "$VALIDATORS_CSV" "$P256_GAS" "$RAW_VALID_RES" "$RAW_INVALID_RES" "$BESU_IMAGE" "$NODES" <<'PY'
 import json, sys
 out, chain_id, reg, wms, vals, gas, raw_v, raw_i, image = sys.argv[1:10]
 meta = {
@@ -224,6 +248,7 @@ meta = {
     "wms_address": wms,
     "validators": vals,
     "validator_count": str(len(vals.split(","))) if vals else "0",
+    "node_count": sys.argv[10],
     "p256_native_1item_gas": gas,
     "p256_raw_valid_result": raw_v,
     "p256_raw_invalid_result": raw_i,

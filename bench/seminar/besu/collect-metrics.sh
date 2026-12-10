@@ -11,10 +11,12 @@
 # usage: collect-metrics.sh <metrics_csv> <proposers_csv> <rpc_url...>
 # env: COLLECT_INTERVAL_SEC (2), COLLECT_CONTAINERS ("<name>..." matching the
 #      RPC order, for docker stats cpu/mem; empty = those columns stay empty),
-#      COLLECT_NODE_IDS ("val1 val2 val3 val4"), COLLECT_MAX_SECONDS (0 = run
+#      COLLECT_NODE_IDS (default val1..valN for the given RPC count),
+#      COLLECT_MAX_SECONDS (0 = run
 #      until SIGTERM/SIGINT), COLLECT_STATS_TIMEOUT_SEC (10),
 #      COLLECT_DYNAMIC_CONTAINER_<n> (re-resolve node n RPC port via
-#      `docker port` each cycle, e.g. after kill1 port remap).
+#      `docker port` each cycle, e.g. after kill1/kill2 port remap; an
+#      empty `docker port` result clears the stale URL for that node).
 set -u
 
 METRICS_CSV="${1:-}"; PROPOSERS_CSV="${2:-}"
@@ -28,14 +30,20 @@ case "$INTERVAL" in ''|*[!0-9]*) echo "collect-metrics: COLLECT_INTERVAL_SEC mus
 MAX_SECONDS="${COLLECT_MAX_SECONDS:-0}"
 case "$MAX_SECONDS" in ''|*[!0-9]*) echo "collect-metrics: COLLECT_MAX_SECONDS must be a non-negative integer" >&2; exit 2 ;; esac
 STATS_TIMEOUT="${COLLECT_STATS_TIMEOUT_SEC:-10}"
-read -r -a NODE_IDS <<<"${COLLECT_NODE_IDS:-val1 val2 val3 val4}"
-read -r -a CONTAINERS <<<"${COLLECT_CONTAINERS:-}"
 N="${#RPCS[@]}"
+if [ -n "${COLLECT_NODE_IDS:-}" ]; then
+    read -r -a NODE_IDS <<<"$COLLECT_NODE_IDS"
+else
+    NODE_IDS=()
+    _i=1
+    while [ "$_i" -le "$N" ]; do NODE_IDS+=("val$_i"); _i=$((_i + 1)); done
+fi
+read -r -a CONTAINERS <<<"${COLLECT_CONTAINERS:-}"
 
 for tool in jq curl python3; do command -v "$tool" >/dev/null 2>&1 || { echo "collect-metrics: $tool is required" >&2; exit 1; }; done
 
 mkdir -p "$(dirname "$METRICS_CSV")" "$(dirname "$PROPOSERS_CSV")"
-HEADER="ts_ms,node_id,role,height,connected_weight_pct,health_ok,peers,polls_total,accepted_blocks_total,cpu_pct,mem_mb,leader_id"
+HEADER="ts_ms,node_id,role,height,connected_weight_pct,health_ok,peers,polls_total,accepted_blocks_total,cpu_pct,mem_mb,leader_id,net_rx_bytes,net_tx_bytes"
 if [ ! -s "$METRICS_CSV" ]; then printf '%s\n' "$HEADER" >"$METRICS_CSV"; fi
 if [ ! -s "$PROPOSERS_CSV" ]; then printf '%s\n' "block_ts_ms,block_number,proposer,observed_by,observed_ts_ms" >"$PROPOSERS_CSV"; fi
 
@@ -84,23 +92,45 @@ mem_to_mb() { # mem_to_mb "123.4MiB" -> MB numeric (empty on unknown unit)
     }'
 }
 
-snapshot_stats() { # fills STAT_CPU[i]/STAT_MEM[i] (may stay empty); bounded
-    STAT_CPU=(); STAT_MEM=()
+net_to_bytes() { # net_to_bytes "1.5MiB" -> rounded integer bytes (empty unless strict number+unit)
+    local v="${1:-}" num unit
+    if [[ "$v" =~ ^[[:space:]]*([0-9]+(\.[0-9]+)?)[[:space:]]*(B|kB|KB|KiB|MB|MiB|GB|GiB)[[:space:]]*$ ]]; then
+        num="${BASH_REMATCH[1]}"; unit="${BASH_REMATCH[3]}"
+    else
+        return 0
+    fi
+    awk -v n="$num" -v u="$unit" 'BEGIN{
+        if (u=="B") printf "%.0f", n
+        else if (u=="kB" || u=="KB") printf "%.0f", n*1000
+        else if (u=="KiB") printf "%.0f", n*1024
+        else if (u=="MB") printf "%.0f", n*1000000
+        else if (u=="MiB") printf "%.0f", n*1048576
+        else if (u=="GB") printf "%.0f", n*1000000000
+        else if (u=="GiB") printf "%.0f", n*1073741824
+    }'
+}
+
+snapshot_stats() { # fills STAT_CPU[i]/STAT_MEM[i]/STAT_RX[i]/STAT_TX[i] (may stay empty); bounded
+    STAT_CPU=(); STAT_MEM=(); STAT_RX=(); STAT_TX=()
     local i
-    for ((i = 0; i < N; i++)); do STAT_CPU[i]=""; STAT_MEM[i]=""; done
+    for ((i = 0; i < N; i++)); do STAT_CPU[i]=""; STAT_MEM[i]=""; STAT_RX[i]=""; STAT_TX[i]=""; done
     [ "${#CONTAINERS[@]}" -eq 0 ] && return 0
     command -v docker >/dev/null 2>&1 || return 0
-    local name cpu memraw usage
-    while IFS='|' read -r name cpu memraw; do
+    local name cpu memraw netio usage rxraw txraw
+    while IFS='|' read -r name cpu memraw netio; do
         [ -n "$name" ] || continue
         usage="$(printf '%s' "$memraw" | awk '{print $1}')"
+        rxraw="$(printf '%s' "$netio" | awk -F/ '{print $1}')"
+        txraw="$(printf '%s' "$netio" | awk -F/ '{print $2}')"
         for ((i = 0; i < N; i++)); do
             if [ "${CONTAINERS[i]:-}" = "$name" ]; then
                 STAT_CPU[i]="$(printf '%s' "$cpu" | tr -d '% ')"
                 STAT_MEM[i]="$(mem_to_mb "$usage")"
+                STAT_RX[i]="$(net_to_bytes "$rxraw")"
+                STAT_TX[i]="$(net_to_bytes "$txraw")"
             fi
         done
-    done < <(bounded "$STATS_TIMEOUT" docker stats --no-stream --format '{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}' "${CONTAINERS[@]}" 2>/dev/null)
+    done < <(bounded "$STATS_TIMEOUT" docker stats --no-stream --format '{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}|{{.NetIO}}' "${CONTAINERS[@]}" 2>/dev/null)
 }
 
 record_block() { # record_block <url> <node_id> <block_number_dec> <observed_ts_ms>
@@ -125,7 +155,11 @@ refresh_dynamic_urls() {
         cont="${!var:-}"
         [ -n "$cont" ] || continue
         port="$(bounded 5 docker port "$cont" 8545 2>/dev/null | head -n 1 | sed 's/.*://')"
-        [ -n "$port" ] && RPCS[i]="http://127.0.0.1:$port"
+        if [ -n "$port" ]; then
+            RPCS[i]="http://127.0.0.1:$port"
+        else
+            RPCS[i]=""
+        fi
     done
 }
 
@@ -148,9 +182,9 @@ while [ "$STOP" = "0" ]; do
         fi
         # polls_total and accepted_blocks_total are unsupported by Besu here:
         # leave them empty instead of publishing sampler-derived counters.
-        printf '%s,%s,validator,%s,,%s,%s,,,%s,%s,%s\n' \
+        printf '%s,%s,validator,%s,,%s,%s,,,%s,%s,%s,%s,%s\n' \
             "$CYCLE_START_MS" "$NODE" "$height" "$health" "$peers" \
-            "${STAT_CPU[i]:-}" "${STAT_MEM[i]:-}" "$leader" >>"$METRICS_CSV"
+            "${STAT_CPU[i]:-}" "${STAT_MEM[i]:-}" "$leader" "${STAT_RX[i]:-}" "${STAT_TX[i]:-}" >>"$METRICS_CSV"
     done
 
     # Proposer backfill from the first reachable node: record every block
