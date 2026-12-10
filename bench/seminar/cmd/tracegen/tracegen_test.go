@@ -377,3 +377,38 @@ func equalStrings(a, b []string) bool {
 	}
 	return true
 }
+
+func TestMech90PresetDeterministicCounts(t *testing.T) {
+	dir1 := generateTo(t, "mech90")
+	dir2 := generateTo(t, "mech90")
+	timed := readTrace(t, filepath.Join(dir1, "trace.jsonl"))
+	warmup := readTrace(t, filepath.Join(dir1, "warmup.jsonl"))
+	if len(timed) != 360 {
+		t.Fatalf("mech90 timed=%d want 360", len(timed))
+	}
+	if len(warmup) != 540 {
+		t.Fatalf("mech90 warmup=%d want 540", len(warmup))
+	}
+	counts := map[string]int{}
+	for _, action := range timed {
+		counts[action.ActionType]++
+	}
+	for _, want := range []string{common.ActionReceive, common.ActionPutAway, common.ActionPick, common.ActionShip} {
+		if counts[want] != 90 {
+			t.Fatalf("mech90 %s=%d want 90", want, counts[want])
+		}
+	}
+	for _, name := range []string{"trace.sha256", "warmup.sha256"} {
+		b1, err := os.ReadFile(filepath.Join(dir1, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b2, err := os.ReadFile(filepath.Join(dir2, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(b1) != string(b2) {
+			t.Fatalf("%s mismatch: %q vs %q", name, b1, b2)
+		}
+	}
+}

@@ -15,6 +15,13 @@ func fmtIntPtr(v *int64) string {
 	return strconv.FormatInt(*v, 10)
 }
 
+func fmtUintPtr(v *uint64) string {
+	if v == nil {
+		return ""
+	}
+	return strconv.FormatUint(*v, 10)
+}
+
 func fmtFloatPtr(v *float64) string {
 	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
 		return ""
@@ -36,6 +43,8 @@ func (r NodeMetricRow) CSVRecord() []string {
 		fmtFloatPtr(r.CPUPct),
 		fmtFloatPtr(r.MemMB),
 		r.LeaderID,
+		fmtUintPtr(r.NetRxBytes),
+		fmtUintPtr(r.NetTxBytes),
 	}
 }
 

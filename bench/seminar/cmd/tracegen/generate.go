@@ -21,8 +21,9 @@ type preset struct {
 }
 
 var presets = map[string]preset{
-	"full":  {Name: "full", DurationSec: 180, GapSec: 60, Rate: 40, ItemsPerAction: 10},
-	"smoke": {Name: "smoke", DurationSec: 20, GapSec: 5, Rate: 40, ItemsPerAction: 10},
+	"full":   {Name: "full", DurationSec: 180, GapSec: 60, Rate: 40, ItemsPerAction: 10},
+	"smoke":  {Name: "smoke", DurationSec: 20, GapSec: 5, Rate: 40, ItemsPerAction: 10},
+	"mech90": {Name: "mech90", DurationSec: 90, GapSec: 30, Rate: 40, ItemsPerAction: 10},
 }
 
 const traceEpochMs = 1760781600000

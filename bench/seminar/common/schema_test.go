@@ -36,7 +36,7 @@ func TestTraceActionRoundTripTimedReceive(t *testing.T) {
 }
 
 func TestNodeMetricCSVHeaderAndEmptyFields(t *testing.T) {
-	const want = "ts_ms,node_id,role,height,connected_weight_pct,health_ok,peers,polls_total,accepted_blocks_total,cpu_pct,mem_mb,leader_id"
+	const want = "ts_ms,node_id,role,height,connected_weight_pct,health_ok,peers,polls_total,accepted_blocks_total,cpu_pct,mem_mb,leader_id,net_rx_bytes,net_tx_bytes"
 	if NodeMetricCSVHeader != want {
 		t.Fatalf("header=%q want %q", NodeMetricCSVHeader, want)
 	}
@@ -47,10 +47,13 @@ func TestNodeMetricCSVHeaderAndEmptyFields(t *testing.T) {
 		t.Fatalf("line contains NaN: %s", line)
 	}
 	fields := strings.Split(line, ",")
-	if len(fields) != 12 {
-		t.Fatalf("want 12 fields got %d: %s", len(fields), line)
+	if len(fields) != 14 {
+		t.Fatalf("want 14 fields got %d: %s", len(fields), line)
 	}
-	if fields[3] != "42" || fields[4] != "" || fields[6] != "" || fields[11] != "" {
+	if len(row.CSVRecord()) != 14 {
+		t.Fatalf("CSVRecord len=%d want 14", len(row.CSVRecord()))
+	}
+	if fields[3] != "42" || fields[4] != "" || fields[6] != "" || fields[11] != "" || fields[12] != "" || fields[13] != "" {
 		t.Fatalf("unexpected line: %s", line)
 	}
 }
@@ -70,8 +73,8 @@ func TestNodeMetricCSVNonFiniteFloatsAreEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(records) != 12 {
-		t.Fatalf("want 12 fields got %d: %s", len(records), line)
+	if len(records) != 14 {
+		t.Fatalf("want 14 fields got %d: %s", len(records), line)
 	}
 	for _, idx := range []int{4, 9, 10} {
 		if records[idx] != "" {
@@ -90,8 +93,8 @@ func TestNodeMetricCSVLineEscapesFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(records) != 12 {
-		t.Fatalf("want 12 fields got %d: %q", len(records), line)
+	if len(records) != 14 {
+		t.Fatalf("want 14 fields got %d: %q", len(records), line)
 	}
 	want := row.CSVRecord()
 	for i := range want {
@@ -120,5 +123,77 @@ func TestRunSummaryNullablePollsPerBlock(t *testing.T) {
 	}
 	if !strings.Contains(string(data), `"valid":false`) {
 		t.Fatalf("expected valid=false in %s", data)
+	}
+}
+
+func TestNodeMetricCSVNetIOFields(t *testing.T) {
+	rx := uint64(123456)
+	tx := uint64(789)
+	row := NodeMetricRow{TsMs: 2000, NodeID: "v1", Role: "validator", HealthOK: true, NetRxBytes: &rx, NetTxBytes: &tx}
+	record := row.CSVRecord()
+	if len(record) != 14 {
+		t.Fatalf("CSVRecord len=%d want 14", len(record))
+	}
+	if record[12] != "123456" || record[13] != "789" {
+		t.Fatalf("net fields=%q,%q want 123456,789", record[12], record[13])
+	}
+	emptyRow := NodeMetricRow{TsMs: 1}
+	if emptyRow.CSVRecord()[12] != "" {
+		t.Fatal("nil NetRxBytes must render empty (v1 12-column rows read back as nil)")
+	}
+}
+
+func TestPlatformMetaStringRoundTrip(t *testing.T) {
+	manifest := RunManifest{
+		SchemaVersion: SchemaVersion,
+		PlatformMeta:  map[string]string{"node_count": "7", "batch_timeout": "200ms"},
+	}
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"node_count":"7"`) {
+		t.Fatalf("node_count must stay a JSON string in %s", data)
+	}
+	var back RunManifest
+	if err := json.Unmarshal(data, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.PlatformMeta["node_count"] != "7" {
+		t.Fatalf("round-trip node_count=%q want 7", back.PlatformMeta["node_count"])
+	}
+}
+
+func TestParseManifestTopology(t *testing.T) {
+	topo, err := ParseManifestTopology(map[string]string{
+		"node_count": "7", "orderer_count": "7", "peer_count": "4", "batch_timeout": "200ms",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if topo.NodeCount == nil || *topo.NodeCount != 7 {
+		t.Fatalf("NodeCount=%v want 7", topo.NodeCount)
+	}
+	if topo.OrdererCount == nil || *topo.OrdererCount != 7 || topo.PeerCount == nil || *topo.PeerCount != 4 {
+		t.Fatalf("orderer/peer=%v/%v want 7/4", topo.OrdererCount, topo.PeerCount)
+	}
+	if topo.BatchTimeout != "200ms" {
+		t.Fatalf("BatchTimeout=%q want 200ms", topo.BatchTimeout)
+	}
+	for _, bad := range []map[string]string{
+		{"node_count": "abc"},
+		{"node_count": ""},
+		{"orderer_count": "0"},
+		{"peer_count": "-1"},
+		{"batch_timeout": ""},
+		{"batch_timeout": "abc"},
+		{"batch_timeout": "0s"},
+	} {
+		if _, err := ParseManifestTopology(bad); err == nil {
+			t.Fatalf("meta %v must be rejected", bad)
+		}
+	}
+	if _, err := ParseManifestTopology(map[string]string{"consensus": "etcdraft"}); err != nil {
+		t.Fatalf("absent topology keys must be accepted: %v", err)
 	}
 }

@@ -209,7 +209,7 @@ type RawEvent struct {
 	Window            string `json:"window"`
 }
 
-const NodeMetricCSVHeader = "ts_ms,node_id,role,height,connected_weight_pct,health_ok,peers,polls_total,accepted_blocks_total,cpu_pct,mem_mb,leader_id"
+const NodeMetricCSVHeader = "ts_ms,node_id,role,height,connected_weight_pct,health_ok,peers,polls_total,accepted_blocks_total,cpu_pct,mem_mb,leader_id,net_rx_bytes,net_tx_bytes"
 
 type NodeMetricRow struct {
 	TsMs                int64    `json:"ts_ms"`
@@ -224,21 +224,30 @@ type NodeMetricRow struct {
 	CPUPct              *float64 `json:"cpu_pct"`
 	MemMB               *float64 `json:"mem_mb"`
 	LeaderID            string   `json:"leader_id"`
+	NetRxBytes          *uint64  `json:"net_rx_bytes"`
+	NetTxBytes          *uint64  `json:"net_tx_bytes"`
 }
 
 type FaultRecord struct {
-	FaultType        string `json:"fault_type"`
-	TargetNode       string `json:"target_node"`
-	TargetRole       string `json:"target_role"`
-	SignalTsMs       int64  `json:"signal_ts_ms"`
-	ActualStopTsMs   *int64 `json:"actual_stop_ts_ms"`
-	ObservedLossTsMs *int64 `json:"observed_loss_ts_ms"`
-	ActualStartTsMs  *int64 `json:"actual_start_ts_ms"`
-	ResyncTsMs       *int64 `json:"resync_ts_ms"`
-	OverlapTxCount   *int64 `json:"overlap_tx_count"`
-	NetemRttBeforeMs *int64 `json:"netem_rtt_before_ms"`
-	NetemRttDuringMs *int64 `json:"netem_rtt_during_ms"`
-	NetemRttAfterMs  *int64 `json:"netem_rtt_after_ms"`
+	FaultType         string            `json:"fault_type"`
+	TargetNode        string            `json:"target_node"`
+	TargetRole        string            `json:"target_role"`
+	SignalTsMs        int64             `json:"signal_ts_ms"`
+	ActualStopTsMs    *int64            `json:"actual_stop_ts_ms"`
+	ObservedLossTsMs  *int64            `json:"observed_loss_ts_ms"`
+	ActualStartTsMs   *int64            `json:"actual_start_ts_ms"`
+	ResyncTsMs        *int64            `json:"resync_ts_ms"`
+	OverlapTxCount    *int64            `json:"overlap_tx_count"`
+	NetemRttBeforeMs  *int64            `json:"netem_rtt_before_ms"`
+	NetemRttDuringMs  *int64            `json:"netem_rtt_during_ms"`
+	NetemRttAfterMs   *int64            `json:"netem_rtt_after_ms"`
+	TargetNodes       []string          `json:"target_nodes,omitempty"`
+	TargetContainers  []string          `json:"target_containers,omitempty"`
+	RestartedNodes    []string          `json:"restarted_nodes,omitempty"`
+	KeptDownNodes     []string          `json:"kept_down_nodes,omitempty"`
+	RecoveryStartTsMs *int64            `json:"recovery_start_ts_ms,omitempty"`
+	KeptDownConfirmed *bool             `json:"kept_down_confirmed,omitempty"`
+	TargetErrors      map[string]string `json:"target_errors,omitempty"`
 }
 
 type RunManifest struct {
@@ -293,4 +302,10 @@ type RunSummary struct {
 	DrainCutoffSec             float64                         `json:"drain_cutoff_sec"`
 	WindowBreakdown            map[string]WindowBreakdownEntry `json:"window_breakdown"`
 	PollsPerBlock              *float64                        `json:"polls_per_block"`
+	PostRecoveryApplied        *int64                          `json:"post_recovery_applied,omitempty"`
+	OutageHeightDelta          *int64                          `json:"outage_height_delta,omitempty"`
+	OutageStallObserved        *bool                           `json:"outage_stall_observed,omitempty"`
+	ObservedInOutageCount      *int64                          `json:"observed_in_outage_count,omitempty"`
+	OutageLostCount            *int64                          `json:"outage_lost_count,omitempty"`
+	ScheduleSkewCount          int64                           `json:"schedule_skew_count"`
 }
