@@ -60,7 +60,23 @@ set -u
 STATE="${NETEM_SHIM_STATE:?}"
 mkdir -p "$STATE"
 echo "docker $*" >>"$STATE/calls.log"
-resolve_name() { case "$1" in id-*) printf '%s' "${1#id-}" ;; *) printf '%s' "$1" ;; esac; }
+resolve_name() {
+    case "$1" in
+        *[!0-9a-f]*|"") printf '%s' "$1" ;;
+        *)
+            if [ "${#1}" -eq 64 ]; then
+                for f in "$STATE"/*.id; do
+                    [ -f "$f" ] || continue
+                    if [ "$(cat "$f")" = "$1" ]; then
+                        basename "$f" .id
+                        return
+                    fi
+                done
+            fi
+            printf '%s' "$1"
+            ;;
+    esac
+}
 cmd="${1:-}"
 if [ "$#" -gt 0 ]; then shift; fi
 last=""
@@ -86,7 +102,19 @@ case "$cmd" in
             exit 1
         fi
         case "$fmt" in
-            *"|"*) printf '%s|%s|%s|%s' "$(cat "$STATE/$container.id" 2>/dev/null || true)" "$(cat "$STATE/$container.running" 2>/dev/null || true)" "$(cat "$STATE/$container.bench" 2>/dev/null || true)" "$(cat "$STATE/$container.project" 2>/dev/null || true)" ;;
+            *'"running"'*)
+                python3 - "$STATE/$container" <<'PYEOF'
+import json, os, sys
+base = sys.argv[1]
+def read(name):
+    try:
+        with open(base + "." + name) as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return ""
+print(json.dumps({"id": read("id").strip(), "running": read("running") == "true", "bench": read("bench"), "project": read("project")}))
+PYEOF
+                ;;
             *State.Running*) cat "$STATE/$container.running" ;;
             *seminar.bench*) cat "$STATE/$container.bench" 2>/dev/null || echo true ;;
             *seminar.project*) cat "$STATE/$container.project" 2>/dev/null || echo proj ;;
@@ -128,12 +156,22 @@ case "$cmd" in
 esac
 SHIM
     chmod +x "$ROOT/bin/docker"
+    cat >"$ROOT/bin/curl" <<'CURLSHIM'
+#!/usr/bin/env bash
+echo "curl $*" >>"${NETEM_SHIM_STATE:?}/calls.log"
+exit 1
+CURLSHIM
+    chmod +x "$ROOT/bin/curl"
     for c in proj-val1 proj-val3 proj-val4; do
         printf 'true' >"$NETEM_SHIM_STATE/$c.running"
         printf 'true' >"$NETEM_SHIM_STATE/$c.bench"
         printf 'proj' >"$NETEM_SHIM_STATE/$c.project"
         printf '100' >"$NETEM_SHIM_STATE/$c.height"
-        printf 'id-%s' "$c" >"$NETEM_SHIM_STATE/$c.id"
+        case "$c" in
+            proj-val1) printf '%064d' 1 >"$NETEM_SHIM_STATE/$c.id" ;;
+            proj-val3) printf '%064d' 3 >"$NETEM_SHIM_STATE/$c.id" ;;
+            proj-val4) printf '%064d' 4 >"$NETEM_SHIM_STATE/$c.id" ;;
+        esac
         printf '31003' >"$NETEM_SHIM_STATE/$c.port"
     done
     : >"$NETEM_SHIM_STATE/calls.log"
@@ -179,20 +217,20 @@ check "restarted_nodes only val3" json_field_is "$ROOT/fault.json" "d.get('resta
 check "kept_down_nodes val4" json_field_is "$ROOT/fault.json" "d.get('kept_down_nodes') == ['val4']"
 check "kept_down_confirmed true" json_field_is "$ROOT/fault.json" "d.get('kept_down_confirmed') is True"
 check "timestamps ordered present" json_field_is "$ROOT/fault.json" "d.get('actual_stop_ts_ms') and d.get('observed_loss_ts_ms') and d.get('actual_start_ts_ms') and d.get('resync_ts_ms') and d['actual_stop_ts_ms'] <= d['observed_loss_ts_ms'] <= d['actual_start_ts_ms'] <= d['resync_ts_ms']"
-check "both SIGKILLs issued" grep -q "docker kill -s SIGKILL id-proj-val3" "$NETEM_SHIM_STATE/calls.log"
-check "second SIGKILL issued" grep -q "docker kill -s SIGKILL id-proj-val4" "$NETEM_SHIM_STATE/calls.log"
-if grep -q "docker start id-proj-val4" "$NETEM_SHIM_STATE/calls.log"; then
+check "both SIGKILLs issued" grep -q "docker kill -s SIGKILL 0000000000000000000000000000000000000000000000000000000000000003" "$NETEM_SHIM_STATE/calls.log"
+check "second SIGKILL issued" grep -q "docker kill -s SIGKILL 0000000000000000000000000000000000000000000000000000000000000004" "$NETEM_SHIM_STATE/calls.log"
+if grep -q "docker start 0000000000000000000000000000000000000000000000000000000000000004" "$NETEM_SHIM_STATE/calls.log"; then
     not_ok "target2 is never started"
 else
     ok "target2 is never started"
 fi
-check "target1 started" grep -q "docker start id-proj-val3" "$NETEM_SHIM_STATE/calls.log"
+check "target1 started" grep -q "docker start 0000000000000000000000000000000000000000000000000000000000000003" "$NETEM_SHIM_STATE/calls.log"
 check "target1 port changed on restart" test "$(cat "$NETEM_SHIM_STATE/proj-val3.port")" != "$port_before"
 check "resync required height>height_at_stop (frozen first probe rejected)" test "$(cat "$NETEM_SHIM_STATE/resync_probe_count")" -ge 2
 check "before_stop probe ran exactly once before kills" test "$(cat "$NETEM_SHIM_STATE/before_probe_count")" = "1"
 check "resync received numeric height_at_stop from before_stop" test "$(cat "$NETEM_SHIM_STATE/resync_height_at_stop")" = "100"
 probe_line="$(grep -n "probe before_stop" "$NETEM_SHIM_STATE/calls.log" | head -n 1 | cut -d: -f1)"
-kill_line="$(grep -n "docker kill -s SIGKILL id-proj-val3" "$NETEM_SHIM_STATE/calls.log" | head -n 1 | cut -d: -f1)"
+kill_line="$(grep -n "docker kill -s SIGKILL 0000000000000000000000000000000000000000000000000000000000000003" "$NETEM_SHIM_STATE/calls.log" | head -n 1 | cut -d: -f1)"
 check "before_stop probe logged before first kill" test -n "$probe_line" -a -n "$kill_line" -a "$probe_line" -lt "$kill_line"
 
 echo "== kill2-cycle project mismatch =="
@@ -252,7 +290,7 @@ echo "== kill2-cycle name replacement during baseline probe fails before kill ==
 setup_state
 export KILL2_RESYNC_PROBE_CMD='
 if [ "$KILL2_PROBE_PHASE" = "before_stop" ]; then
-    printf "id-other" > "$NETEM_SHIM_STATE/$KILL2_TARGET_CONTAINER.id"
+    printf "%064d" 9 > "$NETEM_SHIM_STATE/$KILL2_TARGET_CONTAINER.id"
     printf "other-proj" > "$NETEM_SHIM_STATE/$KILL2_TARGET_CONTAINER.project"
     echo 100
 else
@@ -321,7 +359,7 @@ run_netem kill2-cycle proj-val3 proj-val4 proj-val1 "$ROOT/trace-start.json" 0 1
 rc=$?
 if [ "$rc" -ne 0 ]; then ok "empty resync output exits nonzero"; else not_ok "empty resync output exits nonzero"; fi
 check "empty resync has no resync_ts and is diagnosed" json_field_is "$ROOT/fault.json" "d.get('resync_ts_ms') is None and d.get('error') == 'resync_probe_unavailable' and 'val3' in (d.get('target_errors') or {})"
-check "empty resync still restarted only target1" grep -q "docker start id-proj-val3" "$NETEM_SHIM_STATE/calls.log"
+check "empty resync still restarted only target1" grep -q "docker start 0000000000000000000000000000000000000000000000000000000000000003" "$NETEM_SHIM_STATE/calls.log"
 
 echo "== kill2-cycle pre-state recheck after wait =="
 setup_state
@@ -365,7 +403,7 @@ bash "$NETEM" kill2-cycle proj-val3 proj-val4 proj-val1 "$ROOT/trace-start.json"
     --target1-id val3 --target2-id val4 --project proj &
 pid=$!
 tries=0
-while ! grep -q "docker kill -s SIGKILL id-proj-val4" "$NETEM_SHIM_STATE/calls.log" 2>/dev/null && [ "$tries" -lt 50 ]; do
+while ! grep -q "docker kill -s SIGKILL 0000000000000000000000000000000000000000000000000000000000000004" "$NETEM_SHIM_STATE/calls.log" 2>/dev/null && [ "$tries" -lt 50 ]; do
     sleep 0.1
     tries=$((tries + 1))
 done
@@ -386,7 +424,7 @@ bash "$NETEM" kill2-cycle proj-val3 proj-val4 proj-val1 "$ROOT/trace-start.json"
     --target1-id val3 --target2-id val4 --project proj &
 pid=$!
 tries=0
-while ! grep -q "docker kill -s SIGKILL id-proj-val4" "$NETEM_SHIM_STATE/calls.log" 2>/dev/null && [ "$tries" -lt 50 ]; do
+while ! grep -q "docker kill -s SIGKILL 0000000000000000000000000000000000000000000000000000000000000004" "$NETEM_SHIM_STATE/calls.log" 2>/dev/null && [ "$tries" -lt 50 ]; do
     sleep 0.1
     tries=$((tries + 1))
 done
@@ -421,6 +459,118 @@ t1="$(date +%s%3N)"
 if [ "$rc" -eq 143 ]; then ok "TERM during resync probe exits 143"; else not_ok "TERM during resync probe exits 143 (rc=$rc)"; fi
 check "TERM during resync probe is prompt" test $((t1 - t0)) -lt 1500
 check "TERM during resync probe claims no resync" json_field_is "$ROOT/fault.json" "d.get('resync_ts_ms') is None and d.get('error') == 'interrupted'"
+
+echo "== kill2-cycle exact project values with pipe and trailing newline =="
+for suffix_case in pipe newline; do
+    setup_state
+    if [ "$suffix_case" = "pipe" ]; then
+        printf 'proj|' >"$NETEM_SHIM_STATE/proj-val3.project"
+    else
+        printf 'proj\n' >"$NETEM_SHIM_STATE/proj-val3.project"
+    fi
+    run_netem kill2-cycle proj-val3 proj-val4 proj-val1 "$ROOT/trace-start.json" 0 1 "$ROOT/fault.json" \
+        --target1-id val3 --target2-id val4 --project proj
+    rc=$?
+    if [ "$rc" -ne 0 ]; then ok "project suffix $suffix_case exits nonzero"; else not_ok "project suffix $suffix_case exits nonzero"; fi
+    if grep -q "docker kill" "$NETEM_SHIM_STATE/calls.log"; then
+        not_ok "project suffix $suffix_case issues no docker kill"
+    else
+        ok "project suffix $suffix_case issues no docker kill"
+    fi
+    check "project suffix $suffix_case diagnosed as mismatch" json_field_is "$ROOT/fault.json" "(d.get('target_errors') or {}).get('val3') == 'project_label_mismatch'"
+done
+
+echo "== kill2-cycle env without SIGINT reset support =="
+setup_state
+mkdir -p "$ROOT/noenvbin"
+cat >"$ROOT/noenvbin/env" <<'ENVSHIM'
+#!/usr/bin/env bash
+for a in "$@"; do
+    case "$a" in
+        --default-signal*) echo "env: unsupported option --default-signal" >&2; exit 1 ;;
+    esac
+done
+exec /usr/bin/env "$@"
+ENVSHIM
+chmod +x "$ROOT/noenvbin/env"
+PATH="$ROOT/noenvbin:$PATH" timeout 30 bash "$NETEM" kill2-cycle proj-val3 proj-val4 proj-val1 "$ROOT/trace-start.json" 0 1 "$ROOT/fault.json" --target1-id val3 --target2-id val4 --project proj >"$ROOT/noenv.out" 2>&1
+rc=$?
+if [ "$rc" -ne 0 ]; then ok "unsupported env live exits nonzero"; else not_ok "unsupported env live exits nonzero"; fi
+check "unsupported env diagnostic mentions --default-signal" grep -q "default-signal" "$ROOT/noenv.out"
+if grep -q "docker" "$NETEM_SHIM_STATE/calls.log"; then
+    not_ok "unsupported env makes no docker call"
+else
+    ok "unsupported env makes no docker call"
+fi
+PATH="$ROOT/noenvbin:$PATH" bash "$NETEM" kill2-cycle proj-val3 proj-val4 proj-val1 "$ROOT/trace-start.json" 0 1 "$ROOT/fault.json" --target1-id val3 --target2-id val4 --project proj --dry-run >/dev/null 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "unsupported env still allows dry-run"; else not_ok "unsupported env still allows dry-run (rc=$rc)"; fi
+
+echo "== kill2-cycle second target stops during baseline probe =="
+setup_state
+export KILL2_RESYNC_PROBE_CMD='if [ "$KILL2_PROBE_PHASE" = "before_stop" ]; then printf "false" > "$NETEM_SHIM_STATE/proj-val4.running"; echo 100; else echo 101; fi'
+run_netem kill2-cycle proj-val3 proj-val4 proj-val1 "$ROOT/trace-start.json" 0 1 "$ROOT/fault.json" \
+    --target1-id val3 --target2-id val4 --project proj
+rc=$?
+if [ "$rc" -ne 0 ]; then ok "target2 stopped during baseline exits nonzero"; else not_ok "target2 stopped during baseline exits nonzero"; fi
+if grep -q "docker kill" "$NETEM_SHIM_STATE/calls.log"; then
+    not_ok "target2 stopped during baseline issues no kill"
+else
+    ok "target2 stopped during baseline issues no kill"
+fi
+check "target2 stop reported as per-target not_running" json_field_is "$ROOT/fault.json" "d.get('error') == 'pre_state_failed' and (d.get('target_errors') or {}).get('val4') == 'not_running'"
+
+echo "== kill2-cycle without custom probe ignores RPC/static fallbacks =="
+setup_state
+export KILL2_RPC_URL='http://127.0.0.1:9'
+export KILL2_HEIGHT_AT_STOP=100
+run_netem kill2-cycle proj-val3 proj-val4 proj-val1 "$ROOT/trace-start.json" 0 1 "$ROOT/fault.json" \
+    --target1-id val3 --target2-id val4 --project proj
+rc=$?
+if [ "$rc" -ne 0 ]; then ok "no custom probe exits nonzero"; else not_ok "no custom probe exits nonzero"; fi
+if grep -q "curl" "$NETEM_SHIM_STATE/calls.log"; then
+    not_ok "no custom probe never runs curl"
+else
+    ok "no custom probe never runs curl"
+fi
+if grep -qE "docker (kill|start)" "$NETEM_SHIM_STATE/calls.log"; then
+    not_ok "no custom probe issues no kill/start"
+else
+    ok "no custom probe issues no kill/start"
+fi
+check "no custom probe diagnosed baseline unavailable" json_field_is "$ROOT/fault.json" "d.get('error') == 'resync_baseline_unavailable'"
+
+echo "== kill2-cycle basename invocation =="
+setup_state
+export KILL2_RESYNC_PROBE_CMD='if [ "$KILL2_PROBE_PHASE" = "before_stop" ]; then echo 100; else echo 101; fi'
+(cd "$SCRIPT_DIR" && timeout 30 bash netem.sh kill2-cycle proj-val3 proj-val4 proj-val1 "$ROOT/trace-start.json" 0 1 "$ROOT/fault.json" --target1-id val3 --target2-id val4 --project proj)
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "basename live invocation succeeds"; else not_ok "basename live invocation succeeds (rc=$rc)"; fi
+(cd "$SCRIPT_DIR" && bash netem.sh kill2-cycle a b p /unused/trace 0 1 /unused/fault --target1-id a --target2-id b --project proj --dry-run) >/dev/null 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then ok "basename dry-run succeeds"; else not_ok "basename dry-run succeeds (rc=$rc)"; fi
+
+echo "== kill2-cycle TERM after resync deadline during in-flight probe =="
+setup_state
+export KILL2_RESYNC_TIMEOUT_SEC=1
+export KILL2_RESYNC_PROBE_CMD='if [ "$KILL2_PROBE_PHASE" = "before_stop" ]; then echo 100; else echo resync-started >> "$NETEM_SHIM_STATE/calls.log"; sleep 5; echo 101; fi'
+bash "$NETEM" kill2-cycle proj-val3 proj-val4 proj-val1 "$ROOT/trace-start.json" 0 1 "$ROOT/fault.json" \
+    --target1-id val3 --target2-id val4 --project proj &
+pid=$!
+tries=0
+while ! grep -q "resync-started" "$NETEM_SHIM_STATE/calls.log" 2>/dev/null && [ "$tries" -lt 100 ]; do
+    sleep 0.1
+    tries=$((tries + 1))
+done
+sleep 1.15
+t0="$(date +%s%3N)"
+kill -TERM "$pid" 2>/dev/null || true
+wait "$pid"
+rc=$?
+t1="$(date +%s%3N)"
+if [ "$rc" -eq 143 ]; then ok "TERM after deadline exits 143"; else not_ok "TERM after deadline exits 143 (rc=$rc)"; fi
+check "TERM after deadline is prompt" test $((t1 - t0)) -lt 1500
+check "TERM after deadline reports interrupted without resync" json_field_is "$ROOT/fault.json" "d.get('resync_ts_ms') is None and d.get('error') == 'interrupted'"
 
 echo "== kill1-cycle regression =="
 setup_state

@@ -414,37 +414,35 @@ container_stopped_confirmed() {
 }
 
 kill2_inspect_container() {
-    local name="$1" error_key="$2" expected_project="$3" out id state bench proj extra
+    local name="$1" error_key="$2" expected_project="$3" out parsed reason
     KILL2_INSPECT_ID=""
-    out="$(bounded 10 docker inspect -f '{{.Id}}|{{.State.Running}}|{{index .Config.Labels "seminar.bench"}}|{{index .Config.Labels "seminar.project"}}' "$name" 2>/dev/null)" || { kill2_add_target_error "$error_key" "inspect_failed"; return 1; }
-    case "$out" in
-        *$'\n'*) kill2_add_target_error "$error_key" "malformed_inspect_response"; return 1 ;;
-    esac
-    IFS='|' read -r id state bench proj extra <<< "$out"
-    if [ -n "${extra:-}" ] || [ -z "${id:-}" ] || [ -z "${state:-}" ] || [ -z "${bench:-}" ]; then
-        kill2_add_target_error "$error_key" "malformed_inspect_response"
-        return 1
-    fi
-    case "$id" in
-        "<no value>"|"{}") kill2_add_target_error "$error_key" "malformed_inspect_response"; return 1 ;;
-    esac
-    if [ "$state" = "false" ]; then
-        kill2_add_target_error "$error_key" "not_running"
-        return 1
-    fi
-    if [ "$state" != "true" ]; then
-        kill2_add_target_error "$error_key" "malformed_inspect_response"
-        return 1
-    fi
-    if [ "$bench" != "true" ]; then
-        kill2_add_target_error "$error_key" "bench_label_mismatch"
-        return 1
-    fi
-    if [ "$proj" != "$expected_project" ]; then
-        kill2_add_target_error "$error_key" "project_label_mismatch"
-        return 1
-    fi
-    KILL2_INSPECT_ID="$id"
+    out="$(bounded 10 docker inspect --type container -f '{"id":{{json .Id}},"running":{{json .State.Running}},"bench":{{json (index .Config.Labels "seminar.bench")}},"project":{{json (index .Config.Labels "seminar.project")}}}' -- "$name" 2>/dev/null)" || { kill2_add_target_error "$error_key" "inspect_failed"; return 1; }
+    parsed="$(printf '%s' "$out" | python3 -c '
+import json, re, sys
+def fail(reason):
+    print("ERROR:" + reason)
+    sys.exit(1)
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    fail("malformed_inspect_response")
+if not isinstance(d, dict):
+    fail("malformed_inspect_response")
+idv = d.get("id")
+if not isinstance(idv, str) or not re.fullmatch(r"[0-9a-f]{64}", idv):
+    fail("malformed_inspect_response")
+running = d.get("running")
+if not isinstance(running, bool):
+    fail("malformed_inspect_response")
+if running is False:
+    fail("not_running")
+if d.get("bench") != "true":
+    fail("bench_label_mismatch")
+if d.get("project") != sys.argv[1]:
+    fail("project_label_mismatch")
+print(idv)
+' "$expected_project" 2>/dev/null)" || { reason="${parsed#ERROR:}"; if [ "$reason" = "$parsed" ] || [ -z "$reason" ]; then reason="malformed_inspect_response"; fi; kill2_add_target_error "$error_key" "$reason"; return 1; }
+    KILL2_INSPECT_ID="$parsed"
     return 0
 }
 
@@ -513,42 +511,26 @@ kill2_probe_height() {
 }
 
 kill2_resync_probe_status() {
-    local target="$1" peer="$2" height_before="$3" rc=0 height_after="" target_url peer_url height peer_height
+    local target="$1" peer="$2" height_before="$3" rc=0 height_after=""
     if [ -z "${KILL2_BOUND_TARGET1_ID:-}" ] || [ -z "${KILL2_BOUND_PEER_ID:-}" ]; then
         return 2
     fi
-    if [ -n "${KILL2_RESYNC_PROBE_CMD:-}" ]; then
-        case "$height_before" in
-            ""|*[!0-9]*) return 2 ;;
-        esac
-        kill2_probe_height resync "$target" "$peer" "$height_before" || rc=$?
-        if [ "$rc" = "2" ]; then
-            return 2
-        fi
-        if [ "$rc" != "0" ]; then
-            return 1
-        fi
-        height_after="$KILL2_PROBE_HEIGHT_OUT"
-        if [ "$height_after" -le "$height_before" ]; then
-            return 1
-        fi
-    else
-        case "$height_before" in
-            ""|*[!0-9]*) return 2 ;;
-        esac
-        target_url="${KILL2_RPC_URL:-${KILL1_RPC_URL:-}}"
-        peer_url="${KILL2_PEER_RPC_URL:-${KILL1_PEER_RPC_URL:-}}"
-        if [ -z "$target_url" ] || [ -z "$peer_url" ]; then
-            return 2
-        fi
-        height="$(rpc_block_height "$target_url")" || return 1
-        peer_height="$(rpc_block_height "$peer_url")" || return 1
-        if [ "$height" -le "$height_before" ]; then
-            return 1
-        fi
-        if [ "$height" -lt $((peer_height - 1)) ]; then
-            return 1
-        fi
+    if [ -z "${KILL2_RESYNC_PROBE_CMD:-}" ]; then
+        return 2
+    fi
+    case "$height_before" in
+        ""|*[!0-9]*) return 2 ;;
+    esac
+    kill2_probe_height resync "$target" "$peer" "$height_before" || rc=$?
+    if [ "$rc" = "2" ]; then
+        return 2
+    fi
+    if [ "$rc" != "0" ]; then
+        return 1
+    fi
+    height_after="$KILL2_PROBE_HEIGHT_OUT"
+    if [ "$height_after" -le "$height_before" ]; then
+        return 1
     fi
     if [ "$KILL2_INTERRUPTED" = "1" ]; then
         return 1
@@ -936,22 +918,25 @@ kill2_cycle() {
         if [ "$baseline_rc" = "0" ]; then
             height_at_stop="$KILL2_PROBE_HEIGHT_OUT"
         fi
-    elif [ -n "${KILL2_HEIGHT_AT_STOP:-}" ]; then
-        case "${KILL2_HEIGHT_AT_STOP}" in
-            ""|*[!0-9]*) height_at_stop="" ;;
-            *) height_at_stop="${KILL2_HEIGHT_AT_STOP}" ;;
-        esac
-    elif [ -n "${KILL2_RPC_URL:-}" ] || [ -n "${KILL1_RPC_URL:-}" ]; then
-        height_at_stop="$(rpc_block_height "${KILL2_RPC_URL:-${KILL1_RPC_URL:-}}")" || height_at_stop=""
-    fi
-    if [ -n "$height_at_stop" ]; then
-        if ! kill2_verify_bound_container "$target1" "$bound1_container_id" "$target1_id" "$expected_project" || ! kill2_verify_bound_container "$peer" "$bound_peer_container_id" "$peer" "$expected_project"; then
-            height_at_stop=""
-        fi
     fi
     if [ "$KILL2_INTERRUPTED" = "1" ]; then
         write_fault_json "$out_json" "$signal_ms" "" "" "" "" "interrupted" "kill2"
         return "$(kill2_interrupt_exit_code)"
+    fi
+    if [ -n "$height_at_stop" ]; then
+        local post_probe_failed=0
+        kill2_verify_bound_container "$target1" "$bound1_container_id" "$target1_id" "$expected_project" || post_probe_failed=1
+        kill2_verify_bound_container "$target2" "$bound2_container_id" "$target2_id" "$expected_project" || post_probe_failed=1
+        kill2_verify_bound_container "$peer" "$bound_peer_container_id" "$peer" "$expected_project" || post_probe_failed=1
+        if [ "$KILL2_INTERRUPTED" = "1" ]; then
+            write_fault_json "$out_json" "$signal_ms" "" "" "" "" "interrupted" "kill2"
+            return "$(kill2_interrupt_exit_code)"
+        fi
+        if [ "$post_probe_failed" != "0" ]; then
+            write_fault_json "$out_json" "$signal_ms" "" "" "" "" "pre_state_failed" "kill2"
+            echo "kill2-cycle: pre-state recheck after baseline probe failed; no container was killed" >&2
+            return 1
+        fi
     fi
     case "$height_at_stop" in
         ""|*[!0-9]*)
@@ -1041,11 +1026,11 @@ kill2_cycle() {
         fi
         kill2_resync_probe_status "$target1" "$peer" "$height_at_stop"
         probe_rc=$?
+        if [ "$KILL2_INTERRUPTED" = "1" ]; then
+            write_fault_json "$out_json" "$signal_ms" "$stop_ms" "$loss_ms" "$start_ms" "" "interrupted" "kill2"
+            return "$(kill2_interrupt_exit_code)"
+        fi
         if [ "$probe_rc" = "0" ]; then
-            if [ "$KILL2_INTERRUPTED" = "1" ]; then
-                write_fault_json "$out_json" "$signal_ms" "$stop_ms" "$loss_ms" "$start_ms" "" "interrupted" "kill2"
-                return "$(kill2_interrupt_exit_code)"
-            fi
             resync_ms="$(now_ms)"
             break
         elif [ "$probe_rc" = "2" ]; then
@@ -1102,12 +1087,17 @@ case "$cmd" in
         kill1_cycle "${rest[@]}"
         ;;
     kill2-cycle)
-        if [ -z "${NETEM_KILL2_SIGINT_REEXEC:-}" ] && env --default-signal=INT true 2>/dev/null; then
-            export NETEM_KILL2_SIGINT_REEXEC=1
-            if [ "$DRY_RUN" = "1" ]; then
-                exec env --default-signal=INT "$0" kill2-cycle --dry-run "${rest[@]}"
-            else
-                exec env --default-signal=INT "$0" kill2-cycle "${rest[@]}"
+        if [ -z "${NETEM_KILL2_SIGINT_REEXEC:-}" ]; then
+            if env --default-signal=INT true 2>/dev/null; then
+                export NETEM_KILL2_SIGINT_REEXEC=1
+                if [ "$DRY_RUN" = "1" ]; then
+                    exec env --default-signal=INT bash -- "$0" kill2-cycle --dry-run "${rest[@]}"
+                else
+                    exec env --default-signal=INT bash -- "$0" kill2-cycle "${rest[@]}"
+                fi
+            elif [ "$DRY_RUN" != "1" ]; then
+                echo "netem.sh: kill2-cycle requires GNU env --default-signal=INT to reset the SIGINT disposition; refusing live run" >&2
+                exit 2
             fi
         fi
         kill2_cycle "${rest[@]}"
