@@ -3,7 +3,8 @@
 <title>Согласованная работа частей системы при нестабильной связи</title><style>
 :root{--paper:#F3F6F3;--ink:#132630;--teal:#0B695D;--amber:#9D560C;--navy:#153D67;--line:#9FB4AE;--card:#FFFFFF}
 *{box-sizing:border-box}html,body{margin:0;padding:0;background:#26343A;font-family:-apple-system,"Segoe UI","Noto Sans",Ubuntu,Roboto,"Helvetica Neue",Arial,sans-serif;color:var(--ink)}
-.slide{position:relative;width:min(100vw,177.78vh);height:min(56.25vw,100vh);margin:0 auto;background:var(--paper);overflow:hidden;display:none;padding:4.2% 5% 6% 5%}
+#stage{position:absolute;left:50%;top:50%;width:1280px;height:720px;transform-origin:center center}
+.slide{position:absolute;inset:0;width:1280px;height:720px;background:var(--paper);overflow:hidden;display:none;padding:34px 48px 30px 48px}
 .slide.active{display:block}
 .slide::before{content:"";position:absolute;inset:0 0 auto 0;height:6px;background:var(--ink)}
 .slide::after{content:"";position:absolute;left:5%;right:5%;bottom:3.2%;height:2px;background:var(--line)}
@@ -30,9 +31,10 @@ td{font-size:15px}
 [data-claim] .clab{font-weight:400;color:var(--navy);font-size:12px}
 svg.chart{width:100%;height:auto;max-height:52vh;display:block;background:#fff;border:2px solid var(--ink)}
 svg.chart.big{max-height:58vh}
-.chart-slide{padding-top:2.2%}.chart-slide svg.chart{width:56%;height:auto;max-height:none;margin:0 auto}
+.chart-slide{padding-top:2.2%}.chart-slide svg.chart{width:52%;height:auto;max-height:none;margin:0 auto}
+.chart-slide.chart-wide svg.chart{width:60%}
 .chart-slide p,.chart-slide li{font-size:16px}
-@media print{.chart-slide h2{font-size:29px;margin-bottom:6px}}
+@media print{.chart-slide h2{font-size:29px;margin-bottom:6px}.chart-wide svg.chart{width:52%}}
 .chart-slide table{font-size:13px}.chart-slide td,.chart-slide th{padding:4px 6px}.chart-slide [data-claim]{font-size:11px}.chart-slide [data-claim] .clab{font-size:10px}
 .caption{font-size:14px;color:#33535E;margin-top:6px}
 .tight h2{font-size:31px}.tight .card{padding:10px 14px}.tight .card p{font-size:15px}
@@ -52,12 +54,14 @@ svg.chart.big{max-height:58vh}
 @media print{
  @page{size:12in 6.75in;margin:0}
  body{background:#fff}
- .slide{display:block!important;width:12in;height:6.75in;page-break-after:always;break-after:page;margin:0}
+ #stage{position:static;transform:none!important;width:auto;height:auto}
+ .slide{position:relative;display:block!important;width:12in;height:6.75in;page-break-after:always;break-after:page;margin:0}
  #nav{display:none!important}
 }
 </style></head>
 <body>
 <div id="nav"><button id="prev" aria-label="Предыдущий слайд">‹</button><span id="counter"></span><button id="next" aria-label="Следующий слайд">›</button></div>
+<div id="stage">
 
 <section class="slide"><div class="kicker">Тема №2 · Сетевые технологии и распределённые цифровые системы</div>
 <h1>Как обеспечить согласованную работу частей системы при ограничениях и нестабильности связи?</h1>
@@ -120,11 +124,12 @@ svg.chart.big{max-height:58vh}
 <section class="slide" data-source="pilot"><div class="kicker">[пилот] Постановка</div><h2>Один и тот же трейс для всех: одно действие — одна транзакция</h2>
 <ul>
 <li>Подписанный трейс; untimed warm-up, затем окно 180 с; микс операций 25% на четыре класса; всего 720 timed-действий.</li>
-<li>Режимы сети на четырёх узлах: baseline, rtt50, slow200 и kill1 — SIGKILL одного узла на 60 с. Режимы rtt50 и slow200 задают дополнительную задержку 50 мс и 200 мс на канале к одному узлу — это методические константы режима, а не результат.</li>
+<li>Режимы: baseline, rtt50, slow200, kill1 (SIGKILL одного узла на 60 с). rtt50: +25 мс egress у каждого валидатора, около +50 мс RTT между ними. slow200: +200 мс egress только у одного валидатора. Константы режима, не результат.</li>
+<li>У ордереров та же топология по именам ролей: rtt50 — у каждого, slow200 — у одного фолловера.</li>
 <li>Имя отказа зависит от платформы: на EVM убивается четвёртый валидатор (kill1-val4), а в Fabric-пилоте целью был ордерер-лидер (kill1-leader).</li>
 <li>Три повтора последовательно; показатель — медиана повторов (разброс показываем отдельно, доверительным это не называем).</li>
 <li>Моделируются краши: kill1-val4 на EVM и сеть с задержкой. Византийских атак нет — это зафиксированная граница пилота.</li>
-<li>Fabric в пилот не вошёл как числовое сравнение: статус measurement_failed, подробность — на следующем результате.</li>
+<li>Fabric: статус measurement_failed — числового сравнения нет.</li>
 </ul></section>
 
 <section class="slide chart-slide" data-source="pilot"><div class="kicker">[пилот] Результат — Snowman</div><h2>Порог здоровья наблюдателя — не кворум протокола</h2>
@@ -509,9 +514,9 @@ svg.chart.big{max-height:58vh}
 <div><p><span data-claim="avalanche-snow32:kill1:submit_to_observe_p95:ms:pilot" data-label="Snowman snow32 · kill1 · submit→observe p95, медиана повторов (мс)"><b class="clab">Snowman snow32 · kill1 · submit→observe p95, медиана повторов (мс)</b> 4440 мс</span></p><p><span data-claim="avalanche-snow43:kill1:submit_to_observe_p95:ms:pilot" data-label="Snowman snow43 · kill1 · submit→observe p95, медиана повторов (мс)"><b class="clab">Snowman snow43 · kill1 · submit→observe p95, медиана повторов (мс)</b> 7047 мс</span></p></div>
 <div><p>Одинаковые веса: потеря одного из четырёх оставляет 75% веса валидаторов. Пороги связности observer health: snow32 — 73.33%, snow43 — 80%: остаток проходит первый и не проходит второй.</p>
 <p><span class="tag amber">[архив v1, только snow32 3/2]</span> порог 73.33% для sample 3 / quorum 2 — отдельный ранний замер из архивного отчёта о геораспределённом стенде; на snow43 не переносится.</p></div></div>
-<p class="caption">График: высота принятых блоков по времени в kill1 (поднабор опроса val1). Плато высоты, здоровье наблюдателя и прогресс валидаторов — три разных наблюдения.</p></section>
+<p class="caption">График: высота принятых блоков (kill1, поднабор опроса val1). Плато, здоровье наблюдателя и прогресс не совпадают.</p></section>
 
-<section class="slide chart-slide" data-source="pilot"><div class="kicker">[пилот] Результат — EVM-дуэль</div><h2>Задержка submit→observe по режимам сети</h2>
+<section class="slide chart-slide chart-wide" data-source="pilot"><div class="kicker">[пилот] Результат — EVM-дуэль</div><h2>Задержка submit→observe по режимам сети</h2>
 <svg class="chart" data-chart="latency-by-mode-evm" xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540" role="img">
 <rect x="0" y="0" width="100%" height="100%" fill="#ffffff"/>
 <text x="78" y="28" font-family="sans-serif" font-size="17" font-weight="bold" fill="#111827">Submit-to-observe latency by profile and mode (median, min-max)</text>
@@ -647,7 +652,7 @@ svg.chart.big{max-height:58vh}
 <p><span data-claim="besu-qbft:baseline:submit_to_observe_p95:ms:pilot" data-label="Besu QBFT · baseline · submit→observe p95, медиана повторов (мс)"><b class="clab">Besu QBFT · baseline · submit→observe p95, медиана повторов (мс)</b> 921 мс</span> · <span data-claim="besu-qbft:kill1:submit_to_observe_p95:ms:pilot" data-label="Besu QBFT · kill1 · submit→observe p95, медиана повторов (мс)"><b class="clab">Besu QBFT · kill1 · submit→observe p95, медиана повторов (мс)</b> 4037 мс</span> · <span data-claim="avalanche-snow32:baseline:submit_to_observe_p95:ms:pilot" data-label="Snowman snow32 · baseline · submit→observe p95, медиана повторов (мс)"><b class="clab">Snowman snow32 · baseline · submit→observe p95, медиана повторов (мс)</b> 2054 мс</span> · <span data-claim="avalanche-snow32:kill1:submit_to_observe_p95:ms:pilot" data-label="Snowman snow32 · kill1 · submit→observe p95, медиана повторов (мс)"><b class="clab">Snowman snow32 · kill1 · submit→observe p95, медиана повторов (мс)</b> 4440 мс</span> · <span data-claim="avalanche-snow43:slow200:submit_to_observe_p95:ms:pilot" data-label="Snowman snow43 · slow200 · submit→observe p95, медиана повторов (мс)"><b class="clab">Snowman snow43 · slow200 · submit→observe p95, медиана повторов (мс)</b> 2860 мс</span> · <span data-claim="avalanche-snow43:kill1:submit_to_observe_p95:ms:pilot" data-label="Snowman snow43 · kill1 · submit→observe p95, медиана повторов (мс)"><b class="clab">Snowman snow43 · kill1 · submit→observe p95, медиана повторов (мс)</b> 7047 мс</span></p>
 <p class="caption">EVM-only проекция полного прогона (summary.json), те же рендереры отчёта. Fabric в пилотных графиках не участвует: статус measurement_failed, числового сравнения нет. Литературная пара для Fabric — Barger и Kilic на литературном слайде.</p></section>
 
-<section class="slide chart-slide" data-source="pilot"><div class="kicker">[пилот] Результат — отказ одного узла</div><h2>Пауза блоков и доводка после окна отправки</h2>
+<section class="slide chart-slide chart-wide" data-source="pilot"><div class="kicker">[пилот] Результат — отказ одного узла</div><h2>Пауза блоков и доводка после окна отправки</h2>
 <svg class="chart" data-chart="kill1-stall-drain-evm" xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540" role="img">
 <rect x="0" y="0" width="100%" height="100%" fill="#ffffff"/>
 <text x="78" y="28" font-family="sans-serif" font-size="17" font-weight="bold" fill="#111827">kill1: max block stall and drain by platform</text>
@@ -704,7 +709,7 @@ svg.chart.big{max-height:58vh}
 <li>Полный жизненный цикл ключей, отзыв и ротация в пилот не входили.</li>
 <li>Следующий шаг: масштаб 7, 16 и 32 узла; реальный WAN с потерями пакетов; византийские тесты; повтор Fabric после чинки замера.</li>
 </ul>
-<p class="lead">Вывод пилота узкий и полезный: при потере одного узла из четырёх протоколы расходятся именно там, где теория обещает развилку safety/liveness и пороги наблюдателя.</p></section>
+<div data-source="pilot"><p><span class="tag teal">[пилот]</span> Вывод по эмпирическим результатам пилота: при потере одного узла из четырёх протоколы расходятся именно там, где теория обещает развилку safety/liveness и пороги наблюдателя.</p></div></section>
 
 <section class="slide"><div class="kicker">14 · Источники</div><h2>Проверенные источники</h2>
 <ol class="bib"><li><b>[1]</b> Ongaro D., Ousterhout J.. «In Search of an Understandable Consensus Algorithm». <i>2014 USENIX ATC <a href="https://www.usenix.org/conference/atc14/technical-sessions/presentation/ongaro">https://www.usenix.org/conference/atc14/technical-sessions/presentation/ongaro</a></i> DOI отсутствует; страницы не указаны.</li>
@@ -726,8 +731,11 @@ svg.chart.big{max-height:58vh}
 <li><b>[17]</b> Ullah S., Ullah Z., Waqas A.. «Efficiency and Reliability of Avalanche Consensus Protocol in Vehicular Communication Networks». <i>Proc. FedCSIS 2024, pp. 695–700; DOI: 10.15439/2024F3909</i> Методический антипример — слайд 7.</li>
 </ol>
 <p class="small">DOI указаны только там, где они проверены; для работ без DOI даны устойчивые URL издателя или arXiv.</p></section>
+</div>
 <script>
-const slides=[...document.querySelectorAll('section.slide')];let cur=0;
+const slides=[...document.querySelectorAll('section.slide')];let cur=0;const stage=document.getElementById('stage');
+function fit(){const k=Math.min(window.innerWidth/1280,window.innerHeight/720);stage.style.transform='translate(-50%,-50%) scale('+k+')';}
+window.addEventListener('resize',fit);fit();
 function show(i){cur=Math.max(0,Math.min(slides.length-1,i));slides.forEach((s,j)=>s.classList.toggle('active',j===cur));document.getElementById('counter').textContent=(cur+1)+' / '+slides.length;location.hash='slide-'+(cur+1);}
 document.getElementById('prev').addEventListener('click',()=>show(cur-1));
 document.getElementById('next').addEventListener('click',()=>show(cur+1));

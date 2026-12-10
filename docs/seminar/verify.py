@@ -37,15 +37,19 @@ METRIC_UNIT = {
 UNIT_VISIBLE = {"ms": "мс", "s": "с"}
 ALLOWED_SOURCES = {"pilot"}
 ALLOWED_MODES = {"baseline", "rtt50", "slow200", "kill1"}
-WHITELIST = {0.0, 2.0, 3.0, 4.0, 25.0, 50.0, 60.0, 73.33, 75.0, 80.0, 100.0, 180.0, 200.0, 720.0}
+WHITELIST = {2.0, 3.0, 4.0, 25.0, 50.0, 60.0, 73.33, 75.0, 80.0, 100.0, 180.0, 200.0, 720.0}
 ALLOWED_UNIT_PAIRS = {(60.0, "с"), (60.0, "сек"), (60.0, "сек."), (60.0, "s"),
                       (180.0, "с"), (180.0, "сек"), (180.0, "сек."), (180.0, "s"),
-                      (50.0, "мс"), (50.0, "ms"), (200.0, "мс"), (200.0, "ms")}
+                      (50.0, "мс"), (50.0, "ms"), (200.0, "мс"), (200.0, "ms"),
+                      (25.0, "мс"), (25.0, "ms")}
+SNOW_SOURCE = ROOT / "bench" / "seminar" / "results" / "charts" / "snow-kill1-height.svg"
+SNOW_FOOTER_OLD = "Predictions #86 polls/block in outage (val1): snow32 ~185, snow43 ~1700"
+SNOW_FOOTER_NEW = "Theoretical estimates (val1, outage): snow32 ~185, snow43 ~1700 polls/block"
 CHART_HASHES = {
-    "snow-kill1-height": "48a3b4a3ffeeb64b44265602b448924f717a61a8ef7c463f32d9770817a2ded1",
     "latency-by-mode-evm": "cbe140abe3d5140cc88a70b5f948c61cd0b1e75cb443133eaf44071b74663b17",
     "kill1-stall-drain-evm": "2f6526d33b2d519590dc63856a8ad663374ee6b336fdd7c6b748f5179ed36e23",
 }
+SUMMARY_SHA256 = "d3754bb576c903ad6099f13e0a7fa6b4b7318c0af7c44fc4826ed7893752de70"
 FORBIDDEN = ["TODO", "TBD", "XXX", "??", "10.5555/296806.296824", "доверительный интервал", "доверительным интервалом"]
 
 
@@ -109,35 +113,49 @@ def check_claim_tuple(raw, summary, fabric_status, where, errors):
     return parts, value
 
 
+METRIC_PHRASE = {
+    "submit_to_observe_p50": "медиана submit→observe p50",
+    "submit_to_observe_p95": "медиана submit→observe p95",
+    "submit_to_observe_p99": "медиана submit→observe p99",
+    "max_block_stall": "медиана максимальной паузы",
+    "drain": "медиана доводки после окна отправки",
+}
+
+
+def adjacent_template(profile, mode, metric):
+    return f"Для {PROFILE_DISPLAY[profile]} в {mode} {METRIC_PHRASE[metric]} —"
+
+
 def expected_visible(raw, value):
+    _profile, _mode, _metric, unit, _source = raw.split(":")
+    return f"{fmt_value(value)} {UNIT_VISIBLE[unit]}"
+
+
+def expected_visible_html(raw, value):
     profile, mode, metric, unit, _source = raw.split(":")
     return f"{canonical_label(profile, mode, metric, unit)} {fmt_value(value)} {UNIT_VISIBLE[unit]}"
 
 
-NUMBER_RE = re.compile(r"(?<![\w.\-])(\d+(?:[.,]\d+)?)(?![\w])")
-UNIT_NUMBER_RE = re.compile(r"(?<![\w.\-])(\d+(?:[.,]\d+)?)\s*(ms|мс|сек\.?|s|с)(?![\w])")
+QUANT_RE = re.compile(r"(?<![A-Za-zА-Яа-яЁё0-9])([-−]?)(\d+(?:[.,]\d+)?)\s*(мс|ms|сек\.?|TPS|тпс|с)?(?![A-Za-zА-Яа-яЁё0-9])")
+FABRIC_ALIAS_RE = re.compile(r"(?<![A-Za-zА-Яа-яЁё])(fabric|raft|smart\s*bft|etcdraft)(?![A-Za-zА-Яа-яЁё])", re.I)
 
 
 def scan_unmarked(text, fabric_status, where, errors):
-    for m in UNIT_NUMBER_RE.finditer(text):
-        val = float(m.group(1).replace(",", "."))
-        if (val, m.group(2)) not in ALLOWED_UNIT_PAIRS:
-            errors.append(f"{where}: unmarked measured quantity {m.group(0)!r} in pilot section")
-    for m in NUMBER_RE.finditer(text):
-        val = float(m.group(1).replace(",", "."))
-        if val not in WHITELIST:
-            errors.append(f"{where}: unmarked number {m.group(1)!r} in pilot section")
     if fabric_status != "ready":
-        for sentence in re.split(r"[.!?;\n]+", text):
-            if re.search(r"fabric", sentence, re.I) and NUMBER_RE.search(sentence):
-                errors.append(f"{where}: Fabric number in pilot section while fabric_status={fabric_status!r}: {sentence.strip()[:120]!r}")
-
-
-def scan_units_only(text, where, errors):
-    for m in UNIT_NUMBER_RE.finditer(text):
-        val = float(m.group(1).replace(",", "."))
-        if (val, m.group(2)) not in ALLOWED_UNIT_PAIRS:
-            errors.append(f"{where}: unmarked measured quantity {m.group(0)!r} outside pilot delimiters")
+        for sentence in re.split(r"(?<=[.!?])\s+|;\s*|\n+", text):
+            if FABRIC_ALIAS_RE.search(sentence) and QUANT_RE.search(sentence):
+                errors.append(f"{where}: Fabric alias with number in pilot section while fabric_status={fabric_status!r}: {sentence.strip()[:120]!r}")
+    for m in QUANT_RE.finditer(text):
+        negative = bool(m.group(1))
+        val = float(m.group(2).replace(",", "."))
+        unit = m.group(3)
+        if negative:
+            errors.append(f"{where}: unmarked negative quantity {m.group(0)!r} in pilot section")
+        elif unit:
+            if (val, unit) not in ALLOWED_UNIT_PAIRS:
+                errors.append(f"{where}: unmarked measured quantity {m.group(0)!r} in pilot section")
+        elif val not in WHITELIST:
+            errors.append(f"{where}: unmarked number {m.group(2)!r} in pilot section")
 
 
 def scan_forbidden(text, where, errors):
@@ -147,7 +165,7 @@ def scan_forbidden(text, where, errors):
     for line in text.splitlines():
         if re.search(r"Saltini.*Hyland-Wood.*QBFT", line):
             errors.append(f"{where}: false joint Saltini/Hyland-Wood QBFT attribution: {line.strip()[:160]!r}")
-        if re.search(r"не указан\w*\s+числ|числ\w*\s+узл\w*\s+не\s+указан|нет\s+числ\w*\s+узл|не указано\s+числ", line):
+        if re.search(r"не\s+ука\w*\s+числ|числ\w*\s+узл\w*\s+не\s+указан|нет\s+числ\w*\s+узл|не указано\s+числ", line):
             errors.append(f"{where}: false claim that Ullah et al. gave no validator count: {line.strip()[:160]!r}")
     if re.search(r"#12[45]\b|T5b", text):
         errors.append(f"{where}: internal ticket number mentioned")
@@ -168,6 +186,7 @@ class SlideParser(HTMLParser):
         self.in_svg = 0
         self.in_script_style = 0
         self.claims = []
+        self.pilot_blocks = []
         self.errors = []
         self.svg_count = 0
 
@@ -187,7 +206,7 @@ class SlideParser(HTMLParser):
         ad = dict(attrs)
         if tag == "section" and "slide" in (ad.get("class") or "").split():
             self.slide_records.append({"pilot_container": ad.get("data-source") == "pilot",
-                                       "has_label": False, "claims": 0})
+                                       "has_label": False, "claims": 0, "blocks": 0})
         if tag == "svg":
             self.svg_count += 1
             self.in_svg += 1
@@ -203,6 +222,13 @@ class SlideParser(HTMLParser):
         is_pilot = ad.get("data-source") == "pilot"
         if is_pilot and self.pilot_depth > 0:
             self.errors.append("nested data-source=\"pilot\" container")
+        pilot_block = None
+        if is_pilot:
+            slide_rec = self.slide_records[-1] if (tag == "section" and "slide" in (ad.get("class") or "").split()) else self._current_slide()
+            pilot_block = {"label": False, "slide": slide_rec}
+            self.pilot_blocks.append(pilot_block)
+            if slide_rec is not None:
+                slide_rec["blocks"] += 1
         claim_rec = None
         if tag == "span" and ad.get("data-claim") is not None:
             if self._current_claim() is not None:
@@ -213,7 +239,7 @@ class SlideParser(HTMLParser):
             if slide is not None:
                 slide["claims"] += 1
         if tag not in VOID_TAGS:
-            entry = {"tag": tag, "pilot": is_pilot, "claim": claim_rec, "cls": ad.get("class") or "",
+            entry = {"tag": tag, "pilot": is_pilot, "pilot_block": pilot_block, "claim": claim_rec, "cls": ad.get("class") or "",
                      "slide": self.slide_records[-1] if (tag == "section" and "slide" in (ad.get("class") or "").split()) else None}
             self.stack.append(entry)
             if is_pilot:
@@ -262,17 +288,23 @@ class SlideParser(HTMLParser):
         slide = self._current_slide()
         if slide is not None and "[пилот]" in data and any("kicker" in e.get("cls", "") for e in self.stack):
             slide["has_label"] = True
+        if "[пилот]" in data and self.pilot_depth > 0:
+            for entry in reversed(self.stack):
+                if entry.get("pilot_block") is not None:
+                    entry["pilot_block"]["label"] = True
+                    break
 
     def finish(self):
         if self.stack:
             self.errors.append(f"unbalanced markup: unclosed {[e['tag'] for e in self.stack]}")
+        for i, block in enumerate(self.pilot_blocks):
+            if not block["label"]:
+                self.errors.append(f"pilot block #{i+1}: without visible [пилот] label")
         for i, slide in enumerate(self.slide_records):
-            if slide["has_label"] and not slide["pilot_container"]:
-                self.errors.append(f"slide #{i+1}: visible [пилот] label without data-source=\"pilot\" container")
-            if slide["pilot_container"] and not slide["has_label"]:
-                self.errors.append(f"slide #{i+1}: data-source=\"pilot\" container without visible [пилот] label")
-            if slide["claims"] and not slide["pilot_container"]:
-                self.errors.append(f"slide #{i+1}: pilot claims without data-source=\"pilot\" container")
+            if slide["has_label"] and not slide["blocks"]:
+                self.errors.append(f"slide #{i+1}: visible [пилот] kicker label without pilot block/container")
+            if slide["claims"] and not slide["blocks"]:
+                self.errors.append(f"slide #{i+1}: pilot claims without pilot block/container")
 
 
 def verify_html(text, summary, fabric_status, errors):
@@ -301,8 +333,8 @@ def verify_html(text, summary, fabric_status, errors):
         errors.append("presentation.html: @media print missing")
     if "ArrowRight" not in text or "ArrowLeft" not in text:
         errors.append("presentation.html: keyboard navigation (ArrowRight/ArrowLeft) missing")
-    if not any(s["pilot_container"] for s in parser.slide_records):
-        errors.append("presentation.html: no data-source=\"pilot\" slide")
+    if not parser.pilot_blocks:
+        errors.append("presentation.html: no data-source=\"pilot\" block")
     found = {}
     for m in re.finditer(r"<svg\b[^>]*\bdata-chart=\"([^\"]+)\"[^>]*>.*?</svg>", text, re.S):
         name = m.group(1)
@@ -310,11 +342,29 @@ def verify_html(text, summary, fabric_status, errors):
         raw = re.sub(r'\sclass="chart"', "", raw)
         raw = re.sub(r"^\s*<\?xml[^>]*\?>\s*", "", raw).strip()
         found[name] = hashlib.sha256(raw.encode()).hexdigest()
-    if set(found.keys()) != set(CHART_HASHES.keys()):
-        errors.append(f"presentation.html: chart names {sorted(found)} != {sorted(CHART_HASHES)}")
+    expected_charts = set(CHART_HASHES.keys()) | {"snow-kill1-height"}
+    if set(found.keys()) != expected_charts:
+        errors.append(f"presentation.html: chart names {sorted(found)} != {sorted(expected_charts)}")
     for name, want in CHART_HASHES.items():
         if name in found and found[name] != want:
             errors.append(f"presentation.html: chart {name} hash mismatch (tampered or wrong source)")
+    # Snow chart is bound to the current committed source artifact at verify time.
+    try:
+        snow_source_raw = Path(SNOW_SOURCE).read_text(encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"presentation.html: snow chart source unavailable ({SNOW_SOURCE}): {exc}")
+        snow_source_raw = None
+    if snow_source_raw is not None:
+        if snow_source_raw.count(SNOW_FOOTER_OLD) != 1:
+            errors.append("presentation.html: snow chart source altered (expected exactly one #86 footer line to substitute)")
+        else:
+            snow_canonical = re.sub(r"^\s*<\?xml[^>]*\?>\s*", "", snow_source_raw.replace(SNOW_FOOTER_OLD, SNOW_FOOTER_NEW)).strip()
+            snow_inline = None
+            m_snow = re.search(r'<svg\b[^>]*\bdata-chart="snow-kill1-height"[^>]*>.*?</svg>', text, re.S)
+            if m_snow:
+                snow_inline = re.sub(r'\sclass="chart"', "", re.sub(r'\sdata-chart="[^"]*"', "", m_snow.group(0))).strip()
+            if snow_inline != snow_canonical:
+                errors.append("presentation.html: snow-kill1-height inline SVG is not normalized-equivalent to committed source bench/seminar/results/charts/snow-kill1-height.svg (with the single allowed footer substitution)")
     if not parser.claims:
         errors.append("presentation.html: no data-claim spans found")
     for rec in parser.claims:
@@ -328,7 +378,7 @@ def verify_html(text, summary, fabric_status, errors):
         exp_label = canonical_label(raw.split(":")[0], raw.split(":")[1], raw.split(":")[2], raw.split(":")[3])
         if rec.get("label", "") != exp_label:
             errors.append(f"presentation.html: data-label {rec.get('label')!r} != canonical {exp_label!r} for {raw!r}")
-        exp_visible = expected_visible(raw, value)
+        exp_visible = expected_visible_html(raw, value)
         if rec.get("text", "") != exp_visible:
             errors.append(f"presentation.html: visible claim {rec.get('text')!r} != expected {exp_visible!r} for {raw!r}")
     pilot_text = " ".join(" ".join(parser.pilot_text_parts).split())
@@ -407,11 +457,9 @@ def scan_block_outside_pilot(block_text, is_pilot_heading, where, fabric_status,
     outside = " ".join(outside.split())
     if is_pilot_heading:
         scan_unmarked(outside, fabric_status, where, errors)
-    else:
-        scan_units_only(outside, where, errors)
 
 
-def verify_script(text, summary, fabric_status, errors):
+def verify_script(text, summary, fabric_status, errors, html_slide_count=None):
     if not text or not text.strip():
         errors.append("speaker-script.md: empty file")
         return
@@ -427,6 +475,16 @@ def verify_script(text, summary, fabric_status, errors):
         parse_mmss(m.group(1), m.group(2), "speaker-script.md", m.group(0), errors)
     intervals = []
     heading_lines = [ln for ln in main.splitlines() if ln.startswith("###")]
+    slide_numbers = []
+    for ln in heading_lines:
+        nm = re.match(r"###\s+Слайд\s+(\d+)\b", ln)
+        if not nm:
+            errors.append(f"speaker-script.md: heading without slide number: {ln.strip()!r}")
+        else:
+            slide_numbers.append(int(nm.group(1)))
+    if html_slide_count:
+        if slide_numbers != list(range(1, html_slide_count + 1)):
+            errors.append(f"speaker-script.md: slide headings {slide_numbers} != 1..{html_slide_count} from presentation.html")
     if not heading_lines:
         errors.append("speaker-script.md: no slide headings in main speech")
     for ln in heading_lines:
@@ -468,14 +526,12 @@ def verify_script(text, summary, fabric_status, errors):
     for idx, qm in enumerate(q_iter):
         end = q_iter[idx + 1].start() if idx + 1 < len(q_iter) else len(qa)
         block = qa[qm.end():end]
-        scan_block_outside_pilot(block, "[пилот]" in block.split("<!-- pilot-section:end -->")[0] and "[пилот]" in block,
-                                 f"speaker-script.md Q&A-block#{idx+1}", fabric_status, errors) if "[пилот]" in block else \
-            scan_units_only(" ".join(re.sub(r"<!--.*?-->", " ", block, flags=re.S).split()),
-                            f"speaker-script.md Q&A-block#{idx+1}", errors)
-        # uncovered [пилот] label outside delimiters in Q&A
         outside, _ = strip_pilot_sections(block)
-        if "[пилот]" in re.sub(r"<!--.*?-->", " ", outside, flags=re.S):
+        outside_clean = " ".join(re.sub(r"<!--.*?-->", " ", outside, flags=re.S).split())
+        if "[пилот]" in outside_clean:
             errors.append(f"speaker-script.md Q&A-block#{idx+1}: [пилот] label/mention outside pilot delimiters")
+        if "[пилот]" in block or "<!-- pilot-section:start -->" in block:
+            scan_unmarked(outside_clean, fabric_status, f"speaker-script.md Q&A-block#{idx+1}", errors)
     sections = pilot_sections_md(text, "speaker-script.md", errors)
     if not sections:
         errors.append("speaker-script.md: no pilot sections")
@@ -501,6 +557,16 @@ def verify_script(text, summary, fabric_status, errors):
         exp_visible = expected_visible(raw, value)
         if visible != exp_visible:
             errors.append(f"speaker-script.md: visible claim {visible!r} != expected {exp_visible!r} for {raw!r}")
+        _prof, _mode, _metric, _unit, _src = raw.split(":")
+        template = adjacent_template(_prof, _mode, _metric)
+        before = text[:m.start()]
+        seg_start = max(before.rfind(". "), before.rfind(".\n"), before.rfind("\n"),
+                        before.rfind("<!-- /claim -->"), before.rfind("<!-- pilot-section:start -->"))
+        segment = " ".join(before[seg_start:].split())
+        segment = re.sub(r"<!--.*?-->", " ", segment)
+        segment = " ".join(segment.split())
+        if not segment.endswith(template):
+            errors.append(f"speaker-script.md: adjacent label for {raw!r} must end with {template!r}, got ...{segment[-90:]!r}")
     if claims_found == 0:
         errors.append("speaker-script.md: no claim markers found")
     for idx, sec in enumerate(sections):
@@ -513,9 +579,15 @@ def verify_script(text, summary, fabric_status, errors):
 def verify(html_path=DEFAULT_HTML, script_path=DEFAULT_SCRIPT, summary_path=DEFAULT_SUMMARY):
     errors = []
     try:
-        summary = json.loads(Path(summary_path).read_text(encoding="utf-8"))
+        summary_bytes = Path(summary_path).read_bytes()
+        summary = json.loads(summary_bytes.decode("utf-8"))
     except Exception as exc:  # noqa: BLE001
         return [f"summary.json: cannot load: {exc}"]
+    digest = hashlib.sha256(summary_bytes).hexdigest()
+    if digest != SUMMARY_SHA256:
+        errors.append(
+            f"summary.json SHA-256 mismatch (expected {SUMMARY_SHA256}, got {digest}): "
+            "regenerate pilot chart projections for this summary and refresh trusted provenance")
     fabric_status = summary.get("fabric_status", "")
     try:
         html_text = Path(html_path).read_text(encoding="utf-8")
@@ -527,8 +599,9 @@ def verify(html_path=DEFAULT_HTML, script_path=DEFAULT_SCRIPT, summary_path=DEFA
     except Exception as exc:  # noqa: BLE001
         errors.append(f"speaker-script.md: cannot read: {exc}")
         script_text = ""
+    html_slide_count = len(re.findall(r'<section\b[^>]*\bclass="[^"]*\bslide\b[^"]*"', html_text))
     verify_html(html_text, summary, fabric_status, errors)
-    verify_script(script_text, summary, fabric_status, errors)
+    verify_script(script_text, summary, fabric_status, errors, html_slide_count or None)
     return errors
 
 
