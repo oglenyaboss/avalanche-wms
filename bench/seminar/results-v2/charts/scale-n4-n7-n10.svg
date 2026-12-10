@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540" role="img">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="580" viewBox="0 0 960 580" role="img">
 <rect x="0" y="0" width="100%" height="100%" fill="#ffffff"/>
 <text x="70" y="28" font-family="sans-serif" font-size="17" font-weight="bold" fill="#111827">Exp C scale: N=4 → 7 (→ 10) network cost, latency and Snowman polls</text>
 <text x="80" y="58" font-family="sans-serif" font-size="13" fill="#111827">(a) NetIO per action + p95 latency by consensus size N</text>
@@ -7,21 +7,21 @@
 <line x1="80" y1="280" x2="720" y2="280" stroke="#e5e7eb" stroke-width="1"/>
 <text x="72" y="284" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">0</text>
 <line x1="80" y1="227.5" x2="720" y2="227.5" stroke="#e5e7eb" stroke-width="1"/>
-<text x="72" y="231.5" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">22.390674603174606</text>
+<text x="72" y="231.5" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">22.39</text>
 <line x1="80" y1="175" x2="720" y2="175" stroke="#e5e7eb" stroke-width="1"/>
-<text x="72" y="179" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">44.78134920634921</text>
+<text x="72" y="179" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">44.78</text>
 <line x1="80" y1="122.5" x2="720" y2="122.5" stroke="#e5e7eb" stroke-width="1"/>
-<text x="72" y="126.5" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">67.17202380952382</text>
+<text x="72" y="126.5" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">67.17</text>
 <line x1="80" y1="70" x2="720" y2="70" stroke="#e5e7eb" stroke-width="1"/>
-<text x="72" y="74" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">89.56269841269842</text>
+<text x="72" y="74" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">89.56</text>
 <text x="80" y="298" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="middle">4</text>
 <text x="400" y="298" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="middle">7</text>
 <text x="720" y="298" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="middle">10</text>
 <text x="728" y="284" font-family="sans-serif" font-size="11" fill="#7c2d12" text-anchor="start">0</text>
-<text x="728" y="231.5" font-family="sans-serif" font-size="11" fill="#7c2d12" text-anchor="start">662.3375000000001</text>
-<text x="728" y="179" font-family="sans-serif" font-size="11" fill="#7c2d12" text-anchor="start">1324.6750000000002</text>
-<text x="728" y="126.5" font-family="sans-serif" font-size="11" fill="#7c2d12" text-anchor="start">1987.0125000000003</text>
-<text x="728" y="74" font-family="sans-serif" font-size="11" fill="#7c2d12" text-anchor="start">2649.3500000000004</text>
+<text x="728" y="231.5" font-family="sans-serif" font-size="11" fill="#7c2d12" text-anchor="start">662.3</text>
+<text x="728" y="179" font-family="sans-serif" font-size="11" fill="#7c2d12" text-anchor="start">1325</text>
+<text x="728" y="126.5" font-family="sans-serif" font-size="11" fill="#7c2d12" text-anchor="start">1987</text>
+<text x="728" y="74" font-family="sans-serif" font-size="11" fill="#7c2d12" text-anchor="start">2649</text>
 <text x="762" y="175" font-family="sans-serif" font-size="12" fill="#7c2d12" text-anchor="middle" transform="rotate(-90 762 175)">p95 latency, ms</text>
 <text x="400" y="318" font-family="sans-serif" font-size="12" fill="#111827" text-anchor="middle">consensus nodes N</text>
 <text x="18" y="175" font-family="sans-serif" font-size="12" fill="#111827" text-anchor="middle" transform="rotate(-90 18 175)">net KB/action/consensus node (decimal KB)</text>
@@ -62,23 +62,23 @@
 <line x1="80" y1="490" x2="720" y2="490" stroke="#e5e7eb" stroke-width="1"/>
 <text x="72" y="494" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">0</text>
 <line x1="80" y1="452.5" x2="720" y2="452.5" stroke="#e5e7eb" stroke-width="1"/>
-<text x="72" y="456.5" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">431.8569444444445</text>
+<text x="72" y="456.5" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">553.9</text>
 <line x1="80" y1="415" x2="720" y2="415" stroke="#e5e7eb" stroke-width="1"/>
-<text x="72" y="419" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">863.713888888889</text>
+<text x="72" y="419" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">1108</text>
 <line x1="80" y1="377.5" x2="720" y2="377.5" stroke="#e5e7eb" stroke-width="1"/>
-<text x="72" y="381.5" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">1295.5708333333334</text>
+<text x="72" y="381.5" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">1662</text>
 <line x1="80" y1="340" x2="720" y2="340" stroke="#e5e7eb" stroke-width="1"/>
-<text x="72" y="344" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">1727.427777777778</text>
+<text x="72" y="344" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">2216</text>
 <text x="80" y="508" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="middle">4</text>
 <text x="400" y="508" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="middle">7</text>
 <text x="720" y="508" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="middle">10</text>
 <text x="400" y="528" font-family="sans-serif" font-size="12" fill="#111827" text-anchor="middle">consensus nodes N</text>
 <text x="18" y="415" font-family="sans-serif" font-size="12" fill="#111827" text-anchor="middle" transform="rotate(-90 18 415)">polls/block (snow43, kill1)</text>
-<polyline fill="none" stroke="#dc2626" stroke-width="2" points="80,353.6363636363636 400,483.8912062572161"/>
-<circle cx="80" cy="353.6363636363636" r="4" fill="#dc2626"/>
-<text x="80" y="345.6363636363636" font-family="sans-serif" font-size="11" fill="#111827" text-anchor="middle">1570.388888888889</text>
-<circle cx="400" cy="483.8912062572161" r="4" fill="#dc2626"/>
-<text x="400" y="475.8912062572161" font-family="sans-serif" font-size="11" fill="#111827" text-anchor="middle">70.35</text>
-<text x="80" y="524" font-family="sans-serif" font-size="11" fill="#374151">N=10 status: skipped_host_cpu_bound — missing/skipped N points are absent (gap), trends are plotted exactly as measured (growth, plateau, or inversion).</text>
-<text x="80" y="540" font-family="sans-serif" font-size="11" fill="#374151">Panel (a): solid = net KB/action/consensus node (left axis); dashed squares = p95 latency ms (right axis). Cells with net_io_status != ok are excluded.</text>
+<polyline fill="none" stroke="#dc2626" stroke-width="2" points="80,353.6363636363637 400,485.3183886862"/>
+<circle cx="80" cy="353.6363636363637" r="4" fill="#dc2626"/>
+<text x="88" y="345.6363636363637" font-family="sans-serif" font-size="11" fill="#111827" text-anchor="start">2014.1666666666665</text>
+<circle cx="400" cy="485.3183886862" r="4" fill="#dc2626"/>
+<text x="400" y="477.3183886862" font-family="sans-serif" font-size="11" fill="#111827" text-anchor="middle">69.15</text>
+<text x="80" y="548" font-family="sans-serif" font-size="11" fill="#374151">N=10 status: skipped_host_cpu_bound — missing/skipped N points are absent (gap), trends are plotted exactly as measured (growth, plateau, or inversion).</text>
+<text x="80" y="564" font-family="sans-serif" font-size="11" fill="#374151">Panel (a): solid = net KB/action/consensus node (left axis); dashed squares = p95 latency ms (right axis). Cells with net_io_status != ok are excluded.</text>
 </svg>

@@ -39,12 +39,12 @@ Notes:
 
 | profile | nodes | batch_timeout | mode | coverage | eligible/total | cell_statuses | p50 ms | p95 ms | net KB/action/node (median) | polls/block (median) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| avalanche-snow43 | 4 | na | baseline | complete | 2/2 | valid,valid | 1073.5 | 2067 | 81.79375 | 20.802854122621564 |
-| avalanche-snow43 | 4 | na | kill1 | complete | 2/2 | valid,valid | 1302 | 6556.5 | 120.75208333333333 | 1570.388888888889 |
+| avalanche-snow43 | 4 | na | baseline | complete | 2/2 | valid,valid | 1073.5 | 2067 | 81.79375 | 20.965644820295985 |
+| avalanche-snow43 | 4 | na | kill1 | complete | 2/2 | valid,valid | 1302 | 6556.5 | 120.75208333333333 | 2014.1666666666665 |
 | avalanche-snow43 | 4 | na | rtt50 | complete | 2/2 | valid,valid | 1444.5 | 2406 | 81.31944444444446 | 21.875 |
-| avalanche-snow43 | 7 | na | baseline | complete | 2/2 | valid,valid | 971.5 | 1941 | 82.37896825396825 | 20.65909090909091 |
-| avalanche-snow43 | 7 | na | kill1 | complete | 2/2 | valid,valid | 1202 | 3757.5 | 81.56150793650794 | 70.35 |
-| avalanche-snow43 | 7 | na | rtt50 | complete | 2/2 | valid,valid | 1448 | 2408.5 | 81.42063492063492 | 21.80681818181818 |
+| avalanche-snow43 | 7 | na | baseline | complete | 2/2 | valid,valid | 971.5 | 1941 | 82.37896825396825 | 20.988636363636363 |
+| avalanche-snow43 | 7 | na | kill1 | complete | 2/2 | valid,valid | 1202 | 3757.5 | 81.56150793650794 | 69.15 |
+| avalanche-snow43 | 7 | na | rtt50 | complete | 2/2 | valid,valid | 1448 | 2408.5 | 81.42063492063492 | 22.05681818181818 |
 | avalanche-snow43 | 10 | na | baseline | failed | 0/2 | skipped_guard,skipped_guard | null | null | null | null |
 | avalanche-snow43 | 10 | na | kill1 | failed | 0/2 | skipped_guard,skipped_guard | null | null | null | null |
 | avalanche-snow43 | 10 | na | rtt50 | failed | 0/2 | skipped_guard,skipped_guard | null | null | null | null |
