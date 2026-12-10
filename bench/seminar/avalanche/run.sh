@@ -162,6 +162,9 @@ else
 fi
 
 COMPLETED=0
+LOGS_STARTED=0
+FINALIZE_STAGE=""
+FINALIZE_REASON=""
 # Teardown is armed before any resource-creating call (partial compose up
 # failures must still run `down -v`).
 STARTED=1
@@ -376,6 +379,11 @@ run_report() {
 }
 
 save_node_logs() {
+    # Captured at most once: a signal mid-capture re-enters finalize via
+    # EXIT, which must progress straight to teardown/report, not repeat
+    # the long bounded log capture.
+    [ "$LOGS_STARTED" = "1" ] && return 0
+    LOGS_STARTED=1
     mkdir -p "$OUT_DIR/logs"
     local _i _node
     for _i in $(seq 1 "$NODES"); do
@@ -389,27 +397,33 @@ save_node_logs() {
 
 finalize() {
     # finalize <stage> <reason>: teardown, terminal manifest, then runreport.
-    # Sets COMPLETED first so the EXIT trap never re-enters.
-    COMPLETED=1
+    # The first stage/reason wins across a signal re-entry. COMPLETED is
+    # set only after teardown + report, so a signal during log capture
+    # re-enters via EXIT and still runs teardown/report exactly once
+    # (LOGS_STARTED skips recapture; TEARDOWN_DONE guards the down).
+    if [ -z "$FINALIZE_REASON" ]; then FINALIZE_STAGE="$1"; FINALIZE_REASON="$2"; fi
     stop_background
     save_node_logs
     local td_rc=0
     do_teardown || td_rc=$?
-    local stage="$1" reason="$2"
+    local stage="$FINALIZE_STAGE" reason="$FINALIZE_REASON"
     if [ "$TEARDOWN_OK" != "true" ]; then
         if [ "$stage" = "ok" ]; then
             stage="failed_teardown"; reason="teardown_failed_rc=$td_rc"
         fi
     fi
     write_manifest "$stage" "$reason" || return 1
-    run_report
+    local rr_rc=0
+    run_report || rr_rc=$?
+    COMPLETED=1
+    return $rr_rc
 }
 
 on_exit() {
     local rc=$?
     trap - EXIT INT TERM
     if [ "$COMPLETED" != "1" ]; then
-        finalize "$STAGE_CURRENT" "${STAGE_REASON:-exit_rc=$rc}" || rc=1
+        finalize "${FINALIZE_STAGE:-$STAGE_CURRENT}" "${FINALIZE_REASON:-${STAGE_REASON:-exit_rc=$rc}}" || rc=1
     fi
     exit "$rc"
 }
@@ -957,6 +971,19 @@ PYEOF
     fi
     if [ -f "$OUT_DIR/run-summary.json" ]; then
         echo "==> run summary:"; cat "$OUT_DIR/run-summary.json"
+    fi
+    if [ "$MODE" = "kill2" ]; then
+        # Terminal kill2 gate, after the final report: require genuine
+        # valid output with positive, consistent post-recovery applied
+        # counts. outage_stall_observed is measured evidence and is NOT
+        # gated on. Manifest stage stays as written; callers map
+        # ok+invalid to failed measurement via this nonzero exit.
+        local _post_ok
+        _post_ok="$(jq -r 'if (.valid == true) and (.post_recovery_applied == .window_breakdown.post.applied) and (.post_recovery_applied > 0) then "yes" else "no" end' "$OUT_DIR/run-summary.json" 2>/dev/null || echo no)"
+        if [ "$_post_ok" != "yes" ]; then
+            echo "run.sh: kill2 post-recovery gate failed (see run-summary.json)" >&2
+            return 1
+        fi
     fi
     return 0
 }

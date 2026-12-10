@@ -69,9 +69,10 @@ case "$OUT" in
 esac
 # Field alignment regression: empty fields must not shift (tab IFS collapses).
 fetch_node "http://127.0.0.1:1" "$CHAIN" "$SRVROOT/out.tsv"
-IFS='|' read -r _st _h _pct _health _polls _acc < "$SRVROOT/out.tsv"
+IFS='|' read -r _st _h _pct _health _polls _acc _ts < "$SRVROOT/out.tsv"
 check "unreachable row alignment height empty" "$_h" ""
 check "unreachable row alignment healthy field" "$_health" "false"
+case "$_ts" in *[!0-9]*|"") echo "FAIL: unreachable scrape ts numeric got='$_ts'"; fail=1 ;; *) echo "PASS: unreachable scrape ts numeric" ;; esac
 kill $SRV_PID 2>/dev/null || true
 rm -rf "$SRVROOT"
 

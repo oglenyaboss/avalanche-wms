@@ -27,7 +27,7 @@ The whole run (builds/pulls, stack up/down) executes under one
 
 - `baseline` — no fault.
 - `rtt50` — netem sidecars (profile `netem`, `network_mode: service:<node>`)
-  add +25ms egress on val1..val4 (+50ms RTT).
+  add +25ms egress on val1..valN (+50ms RTT).
 - `slow200` — +200ms egress on val4 only.
 - `kill1` — `netem.sh kill1-cycle` SIGKILLs val4 at
   `trace_start + offset` for `duration` (netem sidecars are NOT started).

@@ -4,9 +4,10 @@
 # peers,polls_total,accepted_blocks_total,cpu_pct,mem_mb,leader_id,
 # net_rx_bytes,net_tx_bytes). cpu/mem/net come from one bounded
 # `docker stats --no-stream` snapshot per cycle, concurrent with the RPC
-# scans; the cycle ts_ms is taken after those reads complete (never
-# backdated), and the next cycle is scheduled against the interval
-# budget instead of sleeping a full interval after the reads.
+# scans; each row is timestamped at its own height scrape (see
+# fetch_node), never backdated to cycle start nor delayed to stats
+# completion; the next cycle is scheduled against the interval budget
+# instead of sleeping a full interval after the reads.
 #
 # Prometheus counters are selected strictly by label chain="<chainID>"
 # (avalanche_snowman_*), never by metric prefix alone. Connected weight comes
@@ -146,13 +147,18 @@ netio_to_bytes() {
 }
 
 # fetch_node <url> <chain_id> <outfile>
-# Writes "<status>|<height>|<pct>|<healthy>|<polls>|<accepted>" (pipe:
-# bash read with tab IFS would collapse empty fields) where
-# status ∈ ok|unreachable|malformed.
+# Writes "<status>|<height>|<pct>|<healthy>|<polls>|<accepted>|<ts_ms>"
+# (pipe: bash read with tab IFS would collapse empty fields) where
+# status ∈ ok|unreachable|malformed. ts_ms is captured at this node's
+# own height scrape — immediately when the /ext/metrics request
+# completes, before health parsing and before any unrelated wait
+# (e.g. docker stats) — so a pre-stop height can never be timestamped
+# into the outage window by stats latency.
 fetch_node() {
     local url="$1" chain_id="$2" outfile="$3"
     local metrics_text="" health_text=""
     metrics_text="$(curl -s -m 3 "${url}/ext/metrics" 2>/dev/null || true)"
+    local scrape_ts; scrape_ts="$(now_ms)"
     health_text="$(curl -s -m 3 "${url}/ext/health" 2>/dev/null || true)"
     local healthy="false" pct=""
     if [ -n "$health_text" ]; then
@@ -164,7 +170,7 @@ fetch_node() {
         fi
     fi
     if [ -z "$metrics_text" ]; then
-        printf 'unreachable||%s|%s||\n' "$pct" "$healthy" > "$outfile"
+        printf 'unreachable||%s|%s|||%s\n' "$pct" "$healthy" "$scrape_ts" > "$outfile"
         return 0
     fi
     local height acc ps pf
@@ -173,10 +179,10 @@ fetch_node() {
     ps="$(metric_value "$metrics_text" avalanche_snowman_polls_successful "$chain_id")"
     pf="$(metric_value "$metrics_text" avalanche_snowman_polls_failed "$chain_id")"
     if [ -z "$height" ] || [ -z "$acc" ] || [ -z "$ps" ] || [ -z "$pf" ]; then
-        printf 'malformed||%s|%s||\n' "$pct" "$healthy" > "$outfile"
+        printf 'malformed||%s|%s|||%s\n' "$pct" "$healthy" "$scrape_ts" > "$outfile"
         return 0
     fi
-    printf 'ok|%s|%s|%s|%s|%s\n' "$height" "$pct" "$healthy" $((ps + pf)) "$acc" > "$outfile"
+    printf 'ok|%s|%s|%s|%s|%s|%s\n' "$height" "$pct" "$healthy" $((ps + pf)) "$acc" "$scrape_ts" > "$outfile"
 }
 
 collect_main() {
@@ -263,11 +269,16 @@ collect_main() {
         fi
 
         # Parallel fetch: a dead node's timeouts must not delay others.
+        # fetch_start is the fallback row ts for fetchers that do not
+        # report their own scrape ts (request-boundary start).
         local -a pids=()
+        local -A fetch_start=()
         for i in "${!names[@]}"; do
             if [ -z "${urls[$i]:-}" ]; then
-                printf 'unreachable||%s|%s||\n' "" "false" > "$tmpdir/$i.tsv"
+                # Cleared dynamic endpoint: detection time is now.
+                printf 'unreachable||%s|%s|||%s\n' "" "false" "$(now_ms)" > "$tmpdir/$i.tsv"
             else
+                fetch_start[$i]="$(now_ms)"
                 fetch_node "${urls[$i]}" "$chain_id" "$tmpdir/$i.tsv" &
                 pids+=($!)
             fi
@@ -297,20 +308,16 @@ collect_main() {
             stats_pid=""
         fi
 
-        # Sample timestamp: taken now, after stats+RPC reads completed —
-        # near observation completion, never backdated to cycle start.
-        local cycle_ts_ms
-        cycle_ts_ms="$(now_ms)"
-
         local cycle_failed=0
         for i in "${!names[@]}"; do
             local name="${names[$i]}"
             local role="validator"
             [ "$name" = "obs1" ] && role="observer"
             local node_id="${node_ids[$name]:-$name}"
-            local ts="$cycle_ts_ms"
-            local status="" height="" pct="" healthy="false" polls="" acc=""
-            IFS='|' read -r status height pct healthy polls acc < "$tmpdir/$i.tsv" || true
+            local ts=""
+            local status="" height="" pct="" healthy="false" polls="" acc="" node_ts=""
+            IFS='|' read -r status height pct healthy polls acc node_ts < "$tmpdir/$i.tsv" || true
+            ts="${node_ts:-${fetch_start[$i]:-$(now_ms)}}"
 
             case "$status" in
                 ok)
