@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # run.sh — one isolated avalanche bench run (issue #119).
 #
-#   run.sh <snow32|snow43> <baseline|rtt50|slow200|kill1> <trace_dir> <out_dir>
-#        [--preset smoke|full] [--fault-offset-sec N] [--fault-duration-sec N]
+#   run.sh <snow32|snow43> <baseline|rtt50|slow200|kill1|kill2> <trace_dir> <out_dir>
+#        [--preset smoke|full|mech90] [--nodes 4|7|10] [--fault-offset-sec N] [--fault-duration-sec N]
 #        [--owner-seed N] [--repeat N] [--project NAME]
 #
 # Repeat is inferred from a trailing rep-<N> out_dir component (matrix
@@ -21,15 +21,17 @@ LEASE="${SEMINAR_DOCKER_LEASE:-$SEMINAR_DIR/scripts/docker-lease.sh}"
 NETEM="${SEMINAR_NETEM:-$SEMINAR_DIR/scripts/netem.sh}"
 
 usage() {
-    echo "usage: run.sh <snow32|snow43> <baseline|rtt50|slow200|kill1> <trace_dir> <out_dir> [--preset smoke|full] [--fault-offset-sec N] [--fault-duration-sec N] [--owner-seed N] [--repeat N] [--project NAME]" >&2
+    echo "usage: run.sh <snow32|snow43> <baseline|rtt50|slow200|kill1|kill2> <trace_dir> <out_dir> [--preset smoke|full|mech90] [--nodes 4|7|10] [--fault-offset-sec N] [--fault-duration-sec N] [--owner-seed N] [--repeat N] [--project NAME]" >&2
     exit 2
 }
 
 PROFILE="" MODE="" TRACE_DIR_RAW="" OUT_DIR_RAW=""
-PRESET="smoke" FAULT_OFFSET="" FAULT_DURATION="" OWNER_SEED=20261209 REPEAT="" PROJECT_OVERRIDE=""
+PRESET="smoke" FAULT_OFFSET="" FAULT_DURATION="" OWNER_SEED=20261209 REPEAT="" PROJECT_OVERRIDE="" NODES=4
 while [ $# -gt 0 ]; do
     case "$1" in
         --preset) PRESET="$2"; shift 2 ;;
+        --nodes) NODES="$2"; shift 2 ;;
+        --nodes=*) NODES="${1#--nodes=}"; shift ;;
         --fault-offset-sec) FAULT_OFFSET="$2"; shift 2 ;;
         --fault-duration-sec) FAULT_DURATION="$2"; shift 2 ;;
         --owner-seed) OWNER_SEED="$2"; shift 2 ;;
@@ -47,14 +49,26 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$PROFILE" ] && [ -n "$MODE" ] && [ -n "$TRACE_DIR_RAW" ] && [ -n "$OUT_DIR_RAW" ] || usage
 case "$PROFILE" in snow32|snow43) ;; *) echo "run.sh: profile $PROFILE want snow32|snow43" >&2; exit 2 ;; esac
-case "$MODE" in baseline|rtt50|slow200|kill1) ;; *) echo "run.sh: mode $MODE want baseline|rtt50|slow200|kill1" >&2; exit 2 ;; esac
-case "$PRESET" in smoke|full) ;; *) echo "run.sh: preset $PRESET want smoke|full" >&2; exit 2 ;; esac
+case "$MODE" in baseline|rtt50|slow200|kill1|kill2) ;; *) echo "run.sh: mode $MODE want baseline|rtt50|slow200|kill1|kill2" >&2; exit 2 ;; esac
+case "$PRESET" in smoke|full|mech90) ;; *) echo "run.sh: preset $PRESET want smoke|full|mech90" >&2; exit 2 ;; esac
+case "$NODES" in 4|7|10) ;; *) echo "run.sh: --nodes $NODES want 4|7|10" >&2; exit 2 ;; esac
+if [ "$MODE" = "kill2" ] && [ "$NODES" != "4" ]; then
+    echo "run.sh: kill2 requires --nodes 4 (got $NODES)" >&2; exit 2
+fi
 case "$PRESET" in
     smoke) EXPECTED_TIMED=80; EXPECTED_WARMUP=120; PRESET_DURATION_MS=20000; PRESET_GAP_MS=5000 ;;
     full) EXPECTED_TIMED=720; EXPECTED_WARMUP=1080; PRESET_DURATION_MS=180000; PRESET_GAP_MS=60000 ;;
+    mech90) EXPECTED_TIMED=360; EXPECTED_WARMUP=540; PRESET_DURATION_MS=90000; PRESET_GAP_MS=30000 ;;
 esac
-if [ -z "$FAULT_OFFSET" ]; then [ "$PRESET" = "full" ] && FAULT_OFFSET=60 || FAULT_OFFSET=6; fi
-if [ -z "$FAULT_DURATION" ]; then [ "$PRESET" = "full" ] && FAULT_DURATION=60 || FAULT_DURATION=6; fi
+if [ -z "$FAULT_OFFSET" ] || [ -z "$FAULT_DURATION" ]; then
+    case "$PRESET" in
+        full) DEF_OFF=60; DEF_DUR=60 ;;
+        mech90) DEF_OFF=30; DEF_DUR=30 ;;
+        *) DEF_OFF=6; DEF_DUR=6 ;;
+    esac
+    [ -n "$FAULT_OFFSET" ] || FAULT_OFFSET=$DEF_OFF
+    [ -n "$FAULT_DURATION" ] || FAULT_DURATION=$DEF_DUR
+fi
 case "$FAULT_OFFSET$FAULT_DURATION$OWNER_SEED" in *[!0-9]*)
     echo "run.sh: fault offset/duration/seed must be non-negative integers" >&2; exit 2 ;; esac
 MEASURE_TIMEOUT_SEC="${MEASURE_TIMEOUT_SEC:-900}"
@@ -92,12 +106,12 @@ fi
 PROJECT="$(printf '%s' "$PROJECT" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-_')"
 
 # --- single lease owner, with signal forwarding -------------------------------
-if [ "${SEMINAR_LEASE_HELD:-0}" != "1" ]; then
-    echo "==> run.sh: acquiring docker lease for project=$PROJECT repeat=$REPEAT"
-    env SEMINAR_LEASE_HELD=1 SEMINAR_PROJECT="$PROJECT" \
+if [ "${SEMINAR_LEASE_HELD:-0}" != "1" ] && [ "${SEMINAR_DOCKER_LEASE_HELD:-0}" != "1" ]; then
+    echo "==> run.sh: acquiring docker lease for project=$PROJECT repeat=$REPEAT nodes=$NODES"
+    env SEMINAR_LEASE_HELD=1 SEMINAR_DOCKER_LEASE_HELD=1 SEMINAR_PROJECT="$PROJECT" \
         "$LEASE" run "$PROJECT" -- \
         bash "$SCRIPT_DIR/run.sh" "$PROFILE" "$MODE" "$TRACE_DIR" "$OUT_DIR" \
-            --preset "$PRESET" --fault-offset-sec "$FAULT_OFFSET" \
+            --preset "$PRESET" --nodes "$NODES" --fault-offset-sec "$FAULT_OFFSET" \
             --fault-duration-sec "$FAULT_DURATION" --owner-seed "$OWNER_SEED" \
             --repeat "$REPEAT" --project "$PROJECT" &
     LEASE_PID=$!
@@ -134,8 +148,12 @@ for artifact in manifest.json run-summary.json raw-events.jsonl node-metrics.csv
     fi
 done
 export SEMINAR_PROJECT="$PROJECT"
+export SEMINAR_DOCKER_LEASE_HELD=1
+export NODES
 RUNTIME_DIR="$SEMINAR_DIR/.runtime/$PROJECT"
 export RUNTIME_DIR
+COMPOSE_FILE="$RUNTIME_DIR/compose.generated.yaml"
+export COMPOSE_FILE
 mkdir -p "$OUT_DIR" "$RUNTIME_DIR/chains"
 if [ "$MODE" = "rtt50" ] || [ "$MODE" = "slow200" ]; then
     NETEM_MODE=1
@@ -154,6 +172,7 @@ STAGE_REASON=""
 COLLECT_PID=""
 COLLECT_RC=0
 KILL_PID=""
+KILL_LOG="kill1.log"
 MEASURE_RC=0
 SUBNET_ID=""
 BLOCKCHAIN_ID=""
@@ -163,8 +182,13 @@ BENCH_PREFIX=""
 
 bounded() { timeout -k 5s "$1" "${@:2}"; }
 
-compose_cmd() { docker compose -p "$PROJECT" -f "$SCRIPT_DIR/compose.yaml" "$@"; }
-compose_bounded() { local t="$1"; shift; timeout -k 5s "${t}s" docker compose -p "$PROJECT" -f "$SCRIPT_DIR/compose.yaml" "$@"; }
+# Prefer the generated compose (per --nodes); fall back to the static
+# 4-validator file for early failures before render-compose has run.
+compose_file_resolved() {
+    if [ -f "$COMPOSE_FILE" ]; then printf '%s' "$COMPOSE_FILE"; else printf '%s' "$SCRIPT_DIR/compose.yaml"; fi
+}
+compose_cmd() { docker compose --project-directory "$SCRIPT_DIR" -p "$PROJECT" -f "$(compose_file_resolved)" "$@"; }
+compose_bounded() { local t="$1"; shift; timeout -k 5s "${t}s" docker compose --project-directory "$SCRIPT_DIR" -p "$PROJECT" -f "$(compose_file_resolved)" "$@"; }
 
 now_ms() {
     local v; v="$(date +%s%3N 2>/dev/null || true)"
@@ -223,8 +247,23 @@ wait_chain_live() {
     return 1
 }
 
+# cancel_kill_helper <pid>: TERM the fault helper exactly once, bounded
+# wait, then reap it exactly once. Callers clear KILL_PID after return;
+# the pid is never aliased into a second variable.
+cancel_kill_helper() {
+    local _pid="$1" _waited=0
+    [ -n "$_pid" ] || return 0
+    kill -TERM "$_pid" 2>/dev/null || true
+    while kill -0 "$_pid" 2>/dev/null && [ "$_waited" -lt 10 ]; do
+        sleep 1; _waited=$((_waited + 1))
+    done
+    kill -9 "$_pid" 2>/dev/null || true
+    wait "$_pid" 2>/dev/null || true
+}
+
 stop_background() {
-    [ -n "$KILL_PID" ] && kill "$KILL_PID" 2>/dev/null || true
+    [ -n "$KILL_PID" ] && cancel_kill_helper "$KILL_PID"
+    KILL_PID=""
     if [ -n "$COLLECT_PID" ]; then
         touch "$OUT_DIR/.collect-stop" 2>/dev/null || true
         local waited=0
@@ -235,8 +274,6 @@ stop_background() {
         wait "$COLLECT_PID" 2>/dev/null || COLLECT_RC=$?
         COLLECT_PID=""
     fi
-    [ -n "$KILL_PID" ] && wait "$KILL_PID" 2>/dev/null || true
-    KILL_PID=""
 }
 
 do_teardown() {
@@ -279,8 +316,8 @@ write_manifest() {
     fi
     local pm="{}"
     [ -f "$OUT_DIR/platform-meta.json" ] && pm="$(cat "$OUT_DIR/platform-meta.json")"
-    pm="$(printf '%s' "$pm" | jq --arg td "$TEARDOWN_OK" --arg lease "docker-lease:$PROJECT" \
-        '. + {teardown_ok: $td, docker_lease_project: $lease}')"
+    pm="$(printf '%s' "$pm" | jq --arg td "$TEARDOWN_OK" --arg lease "docker-lease:$PROJECT" --arg node_count "$NODES" \
+        '. + {teardown_ok: $td, docker_lease_project: $lease, node_count: $node_count}')"
     local trace_start="null" fault_json="null"
     [ -f "$OUT_DIR/trace-start.json" ] && trace_start="$(jq -c '.trace_start_ts_ms // null' "$OUT_DIR/trace-start.json" 2>/dev/null || echo null)"
     [ -f "$OUT_DIR/fault.json" ] && fault_json="$(jq -c '.' "$OUT_DIR/fault.json" 2>/dev/null || echo null)"
@@ -327,7 +364,7 @@ run_report() {
     local args=(--trace "$TRACE_DIR/trace.jsonl" --raw "$OUT_DIR/raw-events.jsonl"
         --manifest "$OUT_DIR/manifest.json" --out "$OUT_DIR/run-summary.json"
         --metrics "$OUT_DIR/node-metrics.csv")
-    if [ "$MODE" = "kill1" ]; then
+    if [ "$MODE" = "kill1" ] || [ "$MODE" = "kill2" ]; then
         args+=(--fault "$OUT_DIR/fault.json"
             --expected-fault-offset-sec "$FAULT_OFFSET" --expected-fault-duration-sec "$FAULT_DURATION")
     fi
@@ -338,11 +375,24 @@ run_report() {
     return $rc
 }
 
+save_node_logs() {
+    mkdir -p "$OUT_DIR/logs"
+    local _i _node
+    for _i in $(seq 1 "$NODES"); do
+        _node="val$_i"
+        timeout -k 5s 30s docker logs --tail 200 "$PROJECT-$_node" > "$OUT_DIR/logs/$_node.log" 2>&1 || true
+        [ -f "$OUT_DIR/logs/$_node.log" ] || : > "$OUT_DIR/logs/$_node.log"
+    done
+    timeout -k 5s 30s docker logs --tail 200 "$PROJECT-obs1" > "$OUT_DIR/logs/obs1.log" 2>&1 || true
+    [ -f "$OUT_DIR/logs/obs1.log" ] || : > "$OUT_DIR/logs/obs1.log"
+}
+
 finalize() {
     # finalize <stage> <reason>: teardown, terminal manifest, then runreport.
     # Sets COMPLETED first so the EXIT trap never re-enters.
     COMPLETED=1
     stop_background
+    save_node_logs
     local td_rc=0
     do_teardown || td_rc=$?
     local stage="$1" reason="$2"
@@ -441,7 +491,7 @@ ping_avg_remote() {
 }
 
 inner_main() {
-    echo "==> run.sh inner: profile=$PROFILE mode=$MODE preset=$PRESET repeat=$REPEAT project=$PROJECT"
+    echo "==> run.sh inner: profile=$PROFILE mode=$MODE preset=$PRESET nodes=$NODES repeat=$REPEAT project=$PROJECT"
     echo "==> trace_dir=$TRACE_DIR out_dir=$OUT_DIR runtime=$RUNTIME_DIR"
     for tool in docker jq curl python3 go; do
         command -v "$tool" >/dev/null || { fail_stage failed_preflight "$tool missing"; return 1; }
@@ -477,8 +527,10 @@ inner_main() {
     echo "    trace_sha256=$TRACE_SHA warmup_sha256=$WARMUP_SHA"
 
     echo "==> generating runtime keys/genesis"
-    timeout -k 5s 300s "$RUNTIME_DIR/seminar-init" generate --runtime-dir "$RUNTIME_DIR" --trace-dir "$TRACE_DIR" \
+    timeout -k 5s 300s "$RUNTIME_DIR/seminar-init" generate --runtime-dir "$RUNTIME_DIR" --trace-dir "$TRACE_DIR" --nodes "$NODES" \
         || { fail_stage failed_preflight "seminar-init generate failed"; return 1; }
+    timeout -k 5s 60s "$RUNTIME_DIR/seminar-init" render-compose --runtime-dir "$RUNTIME_DIR" --nodes "$NODES" \
+        || { fail_stage failed_preflight "render-compose failed"; return 1; }
     mkdir -p "$RUNTIME_DIR/chains"
 
     echo "==> allocating bench subnet (lease-serialized, overlap-checked)"
@@ -490,13 +542,16 @@ inner_main() {
 
     echo "==> rendering phase-1 configs (no subnet tracked yet)"
     timeout -k 5s 120s "$RUNTIME_DIR/seminar-init" render-configs --runtime-dir "$RUNTIME_DIR" \
-        --profile "$PROFILE" --template-dir "$SCRIPT_DIR" \
+        --profile "$PROFILE" --template-dir "$SCRIPT_DIR" --nodes "$NODES" \
         || { fail_stage failed_preflight "render phase1 failed"; return 1; }
 
     if [ "$NETEM_MODE" = "1" ]; then export COMPOSE_PROFILES=netem; fi
 
-    local -a up_services=(val1 val2 val3 val4 obs1)
-    [ "$NETEM_MODE" = "1" ] && up_services+=(val1-netem val2-netem val3-netem val4-netem)
+    local -a up_services=() VAL_NAMES=()
+    local _i
+    for _i in $(seq 1 "$NODES"); do VAL_NAMES+=("val$_i"); up_services+=("val$_i"); done
+    up_services+=(obs1)
+    [ "$NETEM_MODE" = "1" ] && for _i in $(seq 1 "$NODES"); do up_services+=("val${_i}-netem"); done
 
     echo "==> compose build (subnet-node image, subnetcreate, foundry, netem sidecars)"
     compose_bounded 1200 build > "$OUT_DIR/compose-build.log" 2>&1 \
@@ -506,19 +561,17 @@ inner_main() {
     compose_bounded 300 up -d "${up_services[@]}" > "$OUT_DIR/compose-up1.log" 2>&1 \
         || { cat "$OUT_DIR/compose-up1.log" >&2; fail_stage failed_preflight "compose up phase1 failed"; return 1; }
 
-    local VAL1_URL VAL2_URL VAL3_URL VAL4_URL OBS_URL
-    VAL1_URL="$(svc_port_url val1)" || { fail_stage failed_preflight "val1 port discovery failed"; return 1; }
-    VAL2_URL="$(svc_port_url val2)" || { fail_stage failed_preflight "val2 port discovery failed"; return 1; }
-    VAL3_URL="$(svc_port_url val3)" || { fail_stage failed_preflight "val3 port discovery failed"; return 1; }
-    VAL4_URL="$(svc_port_url val4)" || { fail_stage failed_preflight "val4 port discovery failed"; return 1; }
-    OBS_URL="$(svc_port_url obs1)" || { fail_stage failed_preflight "obs1 port discovery failed"; return 1; }
-    echo "==> urls val1=$VAL1_URL val2=$VAL2_URL val3=$VAL3_URL val4=$VAL4_URL obs=$OBS_URL"
+    local -A NODE_URL=()
+    local _node _var
+    for _node in "${VAL_NAMES[@]}" obs1; do
+        NODE_URL["$_node"]="$(svc_port_url "$_node")" || { fail_stage failed_preflight "$_node port discovery failed"; return 1; }
+        if [ "$_node" != "obs1" ]; then _var="${_node/val/VAL}_URL"; printf -v "$_var" '%s' "${NODE_URL[$_node]}"; else OBS_URL="${NODE_URL[$_node]}"; fi
+    done
+    echo "==> urls: ${NODE_URL[*]}"
 
-    wait_healthy "$VAL1_URL" 300 "val1" || { fail_stage failed_preflight "val1 phase1 not healthy"; return 1; }
-    wait_healthy "$VAL2_URL" 300 "val2" || { fail_stage failed_preflight "val2 phase1 not healthy"; return 1; }
-    wait_healthy "$VAL3_URL" 300 "val3" || { fail_stage failed_preflight "val3 phase1 not healthy"; return 1; }
-    wait_healthy "$VAL4_URL" 300 "val4" || { fail_stage failed_preflight "val4 phase1 not healthy"; return 1; }
-    wait_healthy "$OBS_URL" 300 "obs1" || { fail_stage failed_preflight "obs1 phase1 not healthy"; return 1; }
+    for _node in "${VAL_NAMES[@]}" obs1; do
+        wait_healthy "${NODE_URL[$_node]}" 300 "$_node" || { fail_stage failed_preflight "$_node phase1 not healthy"; return 1; }
+    done
 
     echo "==> creating subnet + chain + validators (subnet-create service)"
     compose_bounded 600 up subnet-create > "$OUT_DIR/subnet-create.log" 2>&1 \
@@ -530,7 +583,7 @@ inner_main() {
 
     echo "==> rendering phase-2 configs (track subnet, chain caches)"
     timeout -k 5s 120s "$RUNTIME_DIR/seminar-init" render-configs --runtime-dir "$RUNTIME_DIR" \
-        --profile "$PROFILE" --template-dir "$SCRIPT_DIR" \
+        --profile "$PROFILE" --template-dir "$SCRIPT_DIR" --nodes "$NODES" \
         --subnet-id "$SUBNET_ID" --chain-id "$BLOCKCHAIN_ID" \
         || { fail_stage failed_preflight "render phase2 failed"; return 1; }
 
@@ -538,28 +591,28 @@ inner_main() {
     compose_bounded 300 up -d --force-recreate "${up_services[@]}" > "$OUT_DIR/compose-up2.log" 2>&1 \
         || { cat "$OUT_DIR/compose-up2.log" >&2; fail_stage failed_preflight "compose up phase2 failed"; return 1; }
 
-    VAL1_URL="$(svc_port_url val1)" || { fail_stage failed_preflight "val1 port rediscovery failed"; return 1; }
-    VAL2_URL="$(svc_port_url val2)" || { fail_stage failed_preflight "val2 port rediscovery failed"; return 1; }
-    VAL3_URL="$(svc_port_url val3)" || { fail_stage failed_preflight "val3 port rediscovery failed"; return 1; }
-    VAL4_URL="$(svc_port_url val4)" || { fail_stage failed_preflight "val4 port rediscovery failed"; return 1; }
-    OBS_URL="$(svc_port_url obs1)" || { fail_stage failed_preflight "obs1 port rediscovery failed"; return 1; }
-    local CHAIN_RPC="$VAL1_URL/ext/bc/$BLOCKCHAIN_ID/rpc"
+    for _node in "${VAL_NAMES[@]}" obs1; do
+        NODE_URL["$_node"]="$(svc_port_url "$_node")" || { fail_stage failed_preflight "$_node port rediscovery failed"; return 1; }
+        if [ "$_node" != "obs1" ]; then _var="${_node/val/VAL}_URL"; printf -v "$_var" '%s' "${NODE_URL[$_node]}"; else OBS_URL="${NODE_URL[$_node]}"; fi
+    done
+    local CHAIN_RPC="${NODE_URL[val1]}/ext/bc/$BLOCKCHAIN_ID/rpc"
     echo "==> chain rpc=$CHAIN_RPC"
 
     wait_chain_live "$CHAIN_RPC" 300 || { fail_stage failed_preflight "chain not live on val1"; return 1; }
-    wait_healthy "$VAL1_URL" 300 "val1-phase2" || { fail_stage failed_preflight "val1 phase2 not healthy"; return 1; }
+    wait_healthy "${NODE_URL[val1]}" 300 "val1-phase2" || { fail_stage failed_preflight "val1 phase2 not healthy"; return 1; }
 
     STAGE_CURRENT="failed_preflight"
     echo "==> preflight"
+    for _i in $(seq 1 10); do printf -v "VAL${_i}_URL" '%s' "${NODE_URL[val${_i}]:-}"; export "VAL${_i}_URL"; done
+    OBS_URL="${NODE_URL[obs1]}"; export OBS_URL
     PROFILE="$PROFILE" RUNTIME_DIR="$RUNTIME_DIR" TRACE_DIR="$TRACE_DIR" OUT_DIR="$OUT_DIR" \
     PLATFORM_META_OUT="$OUT_DIR/platform-meta.json" \
-    P_RPC_URL="$VAL1_URL/ext/bc/P" RPC_URL="$CHAIN_RPC" \
-    VAL1_URL="$VAL1_URL" VAL2_URL="$VAL2_URL" VAL3_URL="$VAL3_URL" VAL4_URL="$VAL4_URL" OBS_URL="$OBS_URL" \
+    P_RPC_URL="${NODE_URL[val1]}/ext/bc/P" RPC_URL="$CHAIN_RPC" \
     SUBNET_ID="$SUBNET_ID" BLOCKCHAIN_ID="$BLOCKCHAIN_ID" \
     EVMRUNNER_BIN="$RUNTIME_DIR/evmrunner" SEMINAR_INIT_BIN="$RUNTIME_DIR/seminar-init" \
     DEPLOYER_BIN="$RUNTIME_DIR/deployer" \
-    OWNER_SEED="$OWNER_SEED" SEMINAR_PROJECT="$PROJECT" \
-    COMPOSE_FILE="$SCRIPT_DIR/compose.yaml" \
+    OWNER_SEED="$OWNER_SEED" SEMINAR_PROJECT="$PROJECT" NODES="$NODES" \
+    COMPOSE_FILE="$COMPOSE_FILE" \
     timeout -k 5s 900s bash "$SCRIPT_DIR/preflight.sh" > "$OUT_DIR/preflight.log" 2>&1 \
         || { cat "$OUT_DIR/preflight.log" >&2; fail_stage failed_preflight "preflight failed"; return 1; }
     cat "$OUT_DIR/preflight.log"
@@ -567,10 +620,12 @@ inner_main() {
     # Netem shaping is setup: failures here are failed_preflight, and the
     # measured delta must already be in band before measurement starts.
     if [ "$MODE" = "rtt50" ]; then
-        echo "==> netem apply-rtt50 (+25ms egress on val1..val4)"
+        echo "==> netem apply-rtt50 (+25ms egress on val1..val$NODES)"
+        local -a _rtt_sidecars=()
+        for _i in $(seq 1 "$NODES"); do _rtt_sidecars+=("$PROJECT-val${_i}-netem"); done
         NETEM_FAULT_JSON="$OUT_DIR/netem-apply.json" \
             timeout -k 5s 300s "$NETEM" apply-rtt50 \
-                "$PROJECT-val1-netem" "$PROJECT-val2-netem" "$PROJECT-val3-netem" "$PROJECT-val4-netem" \
+                "${_rtt_sidecars[@]}" \
                 > "$OUT_DIR/netem-apply.stdout" 2> "$OUT_DIR/netem-apply.log" \
             || { cat "$OUT_DIR/netem-apply.log" >&2; fail_stage failed_preflight "netem apply-rtt50 failed"; return 1; }
         if ! netem_delta_check "$OUT_DIR/netem-apply.json" rtt50 > "$OUT_DIR/netem-delta-check.log" 2>&1; then
@@ -595,13 +650,19 @@ inner_main() {
 
     STAGE_CURRENT="failed_measurement"
 
-    # Metrics collection (background): loopback published ports; val4's port
-    # is re-resolved every cycle (Docker remaps it on kill/start restart).
+    # Metrics collection (background): loopback published ports; in kill
+    # modes the target's port is re-resolved every cycle (Docker remaps
+    # it on kill/start restart) and cleared while stopped.
     local -a collect_args=(--out "$OUT_DIR/node-metrics.csv" --chain-id "$BLOCKCHAIN_ID"
-        --interval 1 --stop-file "$OUT_DIR/.collect-stop"
-        --url "val1=$VAL1_URL" --url "val2=$VAL2_URL" --url "val3=$VAL3_URL"
-        --url "val4=$VAL4_URL" --url "obs1=$OBS_URL"
-        --dynamic "val4=$PROJECT-val4")
+        --interval 1 --stop-file "$OUT_DIR/.collect-stop")
+    for _node in "${VAL_NAMES[@]}" obs1; do
+        collect_args+=(--url "$_node=${NODE_URL[$_node]}" --container "$_node=$PROJECT-$_node")
+    done
+    if [ "$MODE" = "kill1" ]; then
+        collect_args+=(--dynamic "val4=$PROJECT-val4")
+    elif [ "$MODE" = "kill2" ]; then
+        collect_args+=(--dynamic "val3=$PROJECT-val3" --dynamic "val4=$PROJECT-val4")
+    fi
     rm -f "$OUT_DIR/.collect-stop"
     bash "$SCRIPT_DIR/collect-metrics.sh" "${collect_args[@]}" > "$OUT_DIR/collect.log" 2>&1 &
     COLLECT_PID=$!
@@ -613,7 +674,7 @@ inner_main() {
         # two-node resync probe that re-resolves both published ports on
         # every probe (restart-safe without bridge-IP routing).
         local ARM_HEIGHT="" probe_py="$RUNTIME_DIR/kill1-resync-probe.py"
-        ARM_HEIGHT="$(rpc_height "$VAL4_URL/ext/bc/$BLOCKCHAIN_ID/rpc" || true)"
+        ARM_HEIGHT="$(rpc_height "${NODE_URL[val4]}/ext/bc/$BLOCKCHAIN_ID/rpc" || true)"
         cat > "$probe_py" <<'PROBEPY'
 import json, os, subprocess, sys, urllib.request
 c4, c1, arm = sys.argv[1], sys.argv[2], int(sys.argv[3] or 0)
@@ -643,7 +704,7 @@ PROBEPY
         echo "==> kill1-cycle in background (target val4, offset=${FAULT_OFFSET}s duration=${FAULT_DURATION}s arm_height=${ARM_HEIGHT:-unset})"
         KILL1_TARGET_ROLE=validator \
         KILL1_CHAIN_ID="$BLOCKCHAIN_ID" \
-        KILL1_RPC_URL="$VAL4_URL/ext/bc/$BLOCKCHAIN_ID/rpc" \
+        KILL1_RPC_URL="${NODE_URL[val4]}/ext/bc/$BLOCKCHAIN_ID/rpc" \
         KILL1_PEER_RPC_URL="$CHAIN_RPC" \
         KILL1_RESYNC_PROBE_CMD="python3 $probe_py $PROJECT-val4 $PROJECT-val1 ${ARM_HEIGHT:-0}" \
         KILL1_CATCHUP_BLOCK_TOLERANCE="${KILL1_CATCHUP_BLOCK_TOLERANCE:-1}" \
@@ -654,6 +715,32 @@ PROBEPY
                 > "$OUT_DIR/kill1.log" 2>&1 &
         KILL_PID=$!
         echo "    kill1 pid=$KILL_PID"
+    elif [ "$MODE" = "kill2" ]; then
+        # kill2: SIGKILL val3+val4, restart only val3. The shared helper
+        # (scripts/netem.sh) binds full container IDs, requires a numeric
+        # KILL2_HEIGHT_AT_STOP from the before_stop phase (refuses to kill
+        # otherwise), and in resync requires strict height increase plus
+        # catch-up to val1 within one block. No outage outcome is forced:
+        # snow32 may keep finalizing with 2/4 — runreport records that
+        # neutrally (outage_stall_observed is evidence, not a gate here).
+        local probe_py="$SCRIPT_DIR/kill2-resync-probe.py"
+        [ -f "$probe_py" ] || { echo "run.sh: kill2 probe $probe_py missing" >&2; return 1; }
+        local kill2_probe_cmd=""
+        printf -v kill2_probe_cmd 'python3 %q %q' "$probe_py" "$BLOCKCHAIN_ID"
+        echo "==> kill2-cycle in background (targets val3,val4 restart val3 only, offset=${FAULT_OFFSET}s duration=${FAULT_DURATION}s)"
+        KILL_LOG="kill2.log"
+        KILL1_TARGET_ROLE=validator \
+        KILL2_CHAIN_ID="$BLOCKCHAIN_ID" \
+        KILL2_RESYNC_PROBE_CMD="$kill2_probe_cmd" \
+        KILL2_CATCHUP_BLOCK_TOLERANCE="${KILL2_CATCHUP_BLOCK_TOLERANCE:-1}" \
+        KILL2_RESYNC_TIMEOUT_SEC="${KILL2_RESYNC_TIMEOUT_SEC:-600}" \
+        KILL2_TRACE_START_TIMEOUT_SEC="$((MEASURE_TIMEOUT_SEC + 120))" \
+            "$NETEM" kill2-cycle "$PROJECT-val3" "$PROJECT-val4" "$PROJECT-val1" "$OUT_DIR/trace-start.json" \
+                "$FAULT_OFFSET" "$FAULT_DURATION" "$OUT_DIR/fault.json" \
+                --target1-id val3 --target2-id val4 --project "$PROJECT" \
+                > "$OUT_DIR/kill2.log" 2>&1 &
+        KILL_PID=$!
+        echo "    kill2 pid=$KILL_PID"
     fi
 
     echo "==> evmrunner replay (--skip-bootstrap)"
@@ -672,11 +759,35 @@ PROBEPY
     [ "$MEASURE_RC" != "0" ] && cat "$OUT_DIR/evmrunner.log" >&2
 
     if [ -n "$KILL_PID" ]; then
+        if [ "$MODE" = "kill2" ] && [ "$MEASURE_RC" != "0" ] && [ ! -f "$OUT_DIR/trace-start.json" ]; then
+            # Replay failed before the trace-start marker: the helper is
+            # still parked on its marker deadline (MEASURE_TIMEOUT+120s)
+            # and fault injection is marker-gated, so nothing has been
+            # killed. Cancel + reap it promptly instead of waiting out
+            # that deadline; keep its log, fabricate no fault.json.
+            echo "run.sh: replay failed before trace-start marker; cancelling kill2 helper pid=$KILL_PID"
+            cancel_kill_helper "$KILL_PID"
+            KILL_PID=""
+            kill_rc=1
+            echo "==> kill2-cycle cancelled rc=$kill_rc"
+            cat "$OUT_DIR/$KILL_LOG" >&2 || true
+        else
         wait "$KILL_PID" || kill_rc=$?
         KILL_PID=""
-        echo "==> kill1-cycle rc=$kill_rc"
-        cat "$OUT_DIR/kill1.log" >&2 || true
+        echo "==> $MODE-cycle rc=$kill_rc"
+        cat "$OUT_DIR/$KILL_LOG" >&2 || true
         [ -f "$OUT_DIR/fault.json" ] && cat "$OUT_DIR/fault.json"
+        if [ "$MODE" = "kill2" ] && [ "$kill_rc" = "0" ]; then
+            # Restart-safe postconditions (helper already proved resync):
+            # val3 running, val4 still stopped before teardown.
+            _v3run="$(timeout -k 5s 15s docker inspect -f '{{.State.Running}}' "$PROJECT-val3" 2>/dev/null || true)"
+            _v4run="$(timeout -k 5s 15s docker inspect -f '{{.State.Running}}' "$PROJECT-val4" 2>/dev/null || true)"
+            _kd="$(jq -r '.kept_down_confirmed // false' "$OUT_DIR/fault.json" 2>/dev/null || echo false)"
+            if [ "$_v3run" != "true" ] || [ "$_v4run" != "false" ] || [ "$_kd" != "true" ]; then
+                echo "run.sh: kill2 postcondition failed val3_running=$_v3run val4_running=$_v4run kept_down_confirmed=$_kd" >&2
+                kill_rc=1
+            fi
+        fi
         if [ "$kill_rc" != "0" ]; then
             {
                 echo "=== inspect val4:"
@@ -690,6 +801,7 @@ PROBEPY
             } > "$OUT_DIR/val4-diagnostics.log" 2>&1 || true
             echo "==> val4 diagnostics tail:"
             tail -40 "$OUT_DIR/val4-diagnostics.log" >&2 || true
+        fi
         fi
     fi
 
@@ -748,10 +860,12 @@ PYEOF
     if [ "$MODE" = "rtt50" ] || [ "$MODE" = "slow200" ]; then
         local restore_ok=1 after_ms=""
         if [ "$MODE" = "rtt50" ]; then
-            echo "==> netem clear (all shaped: val1..val4; pair val1->val2)"
+            echo "==> netem clear (all shaped: val1..val$NODES)"
+            local -a _clear_sidecars=()
+            for _i in $(seq 1 "$NODES"); do _clear_sidecars+=("$PROJECT-val${_i}-netem"); done
             NETEM_FAULT_JSON="$OUT_DIR/netem-clear.json" \
                 timeout -k 5s 300s "$NETEM" clear \
-                    "$PROJECT-val1-netem" "$PROJECT-val2-netem" "$PROJECT-val3-netem" "$PROJECT-val4-netem" \
+                    "${_clear_sidecars[@]}" \
                     > "$OUT_DIR/netem-clear.stdout" 2> "$OUT_DIR/netem-clear.log" || restore_ok=0
         else
             echo "==> netem clear (only shaped val4; pair val1->val4 measured separately)"
@@ -823,6 +937,10 @@ PYEOF
     fi
     if [ "$MODE" = "kill1" ] && [ "$kill_rc" != "0" ]; then
         fail_stage failed_measurement "kill1-cycle rc=$kill_rc"
+        return 1
+    fi
+    if [ "$MODE" = "kill2" ] && [ "$kill_rc" != "0" ]; then
+        fail_stage failed_measurement "kill2-cycle rc=$kill_rc"
         return 1
     fi
     if [ ! -f "$OUT_DIR/raw-events.jsonl" ]; then

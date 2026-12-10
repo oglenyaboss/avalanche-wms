@@ -79,9 +79,9 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 {
     echo "$NODE_METRIC_CSV_HEADER"
-    echo "1000,val1,validator,10,100,true,,200,10,,,"
-    echo "2000,val1,validator,25,100,true,,650,25,,,"
-    echo "2000,obs1,observer,25,100,true,,650,25,,,"
+    echo "1000,val1,validator,10,100,true,,200,10,1.5,10,,100,200"
+    echo "2000,val1,validator,25,100,true,,650,25,2,20,,300,400"
+    echo "2000,obs1,observer,25,100,true,,650,25,2,20,,300,400"
 } > "$TMP/m.csv"
 OUT=$(polls_per_block_csv "$TMP/m.csv" val1)
 case "$OUT" in
@@ -92,13 +92,31 @@ esac
 
 {
     echo "$NODE_METRIC_CSV_HEADER"
-    echo "1000,val1,validator,10,100,true,,200,10,,,"
-    echo "2000,val1,validator,10,100,true,,500,10,,,"
+    echo "1000,val1,validator,10,100,true,,200,10,1.5,10,,100,200"
+    echo "2000,val1,validator,10,100,true,,500,10,1,1,,1,1"
 } > "$TMP/z.csv"
 OUT=$(polls_per_block_csv "$TMP/z.csv" val1)
 case "$OUT" in
     *'"polls_per_block":null'*) echo "PASS: zero delta_blocks -> null" ;;
     *) echo "FAIL: zero delta_blocks -> null got=$OUT"; fail=1 ;;
 esac
+
+check "header has 14 columns" "$(printf '%s' "$NODE_METRIC_CSV_HEADER" | awk -F, '{print NF}')" "14"
+check "mem_to_mb MiB" "$(mem_to_mb '12.5MiB')" "12.5"
+check "mem_to_mb GiB" "$(mem_to_mb '1.5GiB')" "1536"
+check "netio bytes" "$(netio_to_bytes '1.5MB / 2kB')" "1500000|2000"
+check "netio zero" "$(netio_to_bytes '0B / 0B')" "0|0"
+check "bytes 3GB not clipped by %d" "$(bytes_to_int '3GB')" "3000000000"
+check "bytes 4.1MB FP rounds not truncates" "$(bytes_to_int '4.1MB')" "4100000"
+check "bytes 1.5kB" "$(bytes_to_int '1.5kB')" "1500"
+check "bytes binary KiB distinct" "$(bytes_to_int '2KiB')" "2048"
+check "bytes binary MiB distinct" "$(bytes_to_int '1MiB')" "1048576"
+check "bytes binary GiB distinct" "$(bytes_to_int '1GiB')" "1073741824"
+check "bytes unsupported unit empty" "$(bytes_to_int '12XB')" ""
+check "bytes malformed alpha empty" "$(bytes_to_int 'abc')" ""
+check "bytes malformed two dots empty" "$(bytes_to_int '1.2.3MB')" ""
+check "bytes missing unit empty" "$(bytes_to_int '12')" ""
+check "bytes empty empty" "$(bytes_to_int '')" ""
+check "netio GB/MB live-smoke values" "$(netio_to_bytes '3GB / 4.1MB')" "3000000000|4100000"
 
 exit $fail

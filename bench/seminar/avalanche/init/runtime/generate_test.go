@@ -3,8 +3,10 @@ package runtime
 import (
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ava-labs/avalanchego/utils/crypto/bls"
@@ -89,10 +91,10 @@ func TestGenerateRuntimeKeysAndGenesis(t *testing.T) {
 		t.Fatal(err)
 	}
 	var genFields struct {
-		StartTime    uint64 `json:"startTime"`
-		Duration     uint64 `json:"initialStakeDuration"`
-		Offset       uint64 `json:"initialStakeDurationOffset"`
-		Stakers      []struct {
+		StartTime uint64 `json:"startTime"`
+		Duration  uint64 `json:"initialStakeDuration"`
+		Offset    uint64 `json:"initialStakeDurationOffset"`
+		Stakers   []struct {
 			NodeID string `json:"nodeID"`
 		} `json:"initialStakers"`
 	}
@@ -116,7 +118,7 @@ func TestGenerateRuntimeKeysAndGenesis(t *testing.T) {
 		t.Fatal(err)
 	}
 	var genesis struct {
-		NetworkID      int `json:"networkID"`
+		NetworkID      int    `json:"networkID"`
 		StartTime      uint64 `json:"startTime"`
 		InitialStakers []struct {
 			NodeID string `json:"nodeID"`
@@ -184,6 +186,71 @@ func TestMinPrimaryEndAndSubnetEndDynamic(t *testing.T) {
 	}
 	if SubnetValidatorEnd(min) != 1900000000-3600 {
 		t.Fatalf("dynamic end wrong")
+	}
+}
+
+func TestGenerateNodeCounts(t *testing.T) {
+	for _, n := range []int{4, 7, 10} {
+		t.Run(fmt.Sprintf("N=%d", n), func(t *testing.T) {
+			traceDir := t.TempDir()
+			writeBootstrap(t, traceDir, OwnerAddressHex(42))
+			runtimeDir := t.TempDir()
+			meta, err := GenerateN(runtimeDir, traceDir, 1780000000, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(meta.Nodes) != n+1 {
+				t.Fatalf("nodes=%d want %d", len(meta.Nodes), n+1)
+			}
+			if meta.NodeCount != n || meta.ValidatorCount() != n {
+				t.Fatalf("node_count=%d validators=%d want %d", meta.NodeCount, meta.ValidatorCount(), n)
+			}
+			idsSeen := map[string]bool{}
+			blsSeen := map[string]bool{}
+			for _, nd := range meta.Nodes {
+				if idsSeen[nd.NodeID] {
+					t.Fatalf("duplicate NodeID %s", nd.NodeID)
+				}
+				idsSeen[nd.NodeID] = true
+				if nd.Role == "validator" {
+					if blsSeen[nd.SignerPublicKey] {
+						t.Fatalf("duplicate BLS %s", nd.Name)
+					}
+					blsSeen[nd.SignerPublicKey] = true
+				}
+			}
+			if got := ValidatorWeightsFor(n); len(got) != n {
+				t.Fatalf("weights len=%d want %d", len(got), n)
+			}
+			for _, w := range ValidatorWeightsFor(n) {
+				if w != 100 {
+					t.Fatalf("weight=%d want 100", w)
+				}
+			}
+			path, err := RenderCompose(runtimeDir, n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := 1; i <= n; i++ {
+				if !strings.Contains(string(data), fmt.Sprintf("\n  val%d:", i)) {
+					t.Fatalf("compose missing val%d", i)
+				}
+			}
+			obsWant := ".30"
+			if n == 4 {
+				obsWant = ".15"
+			}
+			if !strings.Contains(string(data), obsWant+"\"") {
+				t.Fatalf("compose missing obs ip %s", obsWant)
+			}
+		})
+	}
+	if _, err := GenerateN(t.TempDir(), t.TempDir(), 1, 5); err == nil {
+		t.Fatal("N=5 must fail")
 	}
 }
 

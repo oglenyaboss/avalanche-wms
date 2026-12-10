@@ -207,12 +207,22 @@ func BenchPrefix(runtimeDir string) string {
 
 // NodeIPsForPrefix maps node names to fixed bench IPs under a prefix
 // (avalanchego bootstrap-ips/public-ip require IP literals, not hostnames).
+// Default 4-validator layout: val1..val4=.11..14, obs1=.15.
 func NodeIPsForPrefix(prefix string) map[string]string {
-	return map[string]string{
-		"val1": prefix + ".11",
-		"val2": prefix + ".12",
-		"val3": prefix + ".13",
-		"val4": prefix + ".14",
-		"obs1": prefix + ".15",
+	return NodeIPsForPrefixN(prefix, len(ValidatorNames))
+}
+
+// NodeIPsForPrefixN maps val1..valN to .11..(.10+N) and obs1 to .15 for
+// N=4 or .30 for N>4 (avoiding collision with val5 at .15).
+func NodeIPsForPrefixN(prefix string, n int) map[string]string {
+	out := map[string]string{}
+	for i := 1; i <= n; i++ {
+		out[fmt.Sprintf("val%d", i)] = fmt.Sprintf("%s.%d", prefix, 10+i)
 	}
+	obs := ".30"
+	if n == 4 {
+		obs = ".15"
+	}
+	out[ObserverName] = prefix + obs
+	return out
 }
