@@ -6,7 +6,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -1055,6 +1057,7 @@ type nonceRecoveryBackend struct {
 	loseFirst     bool
 	nonces        []uint64
 	distantLeft   int
+	sendErr       error
 	attemptHashes []string
 }
 
@@ -1082,9 +1085,12 @@ func (b *nonceRecoveryBackend) SendTransaction(ctx context.Context, tx *types.Tr
 	defer b.mu.Unlock()
 	b.nonces = append(b.nonces, tx.Nonce())
 	b.attemptHashes = append(b.attemptHashes, tx.Hash().Hex())
+	if b.sendErr != nil {
+		return b.sendErr
+	}
 	if b.distantLeft > 0 {
 		b.distantLeft--
-		return fmt.Errorf("rpc error -32000: Transaction nonce is too distant from current sender nonce")
+		return &rpcErrorBody{Code: besuNonceTooDistantCode, Message: besuNonceTooDistantMessage}
 	}
 	if b.loseFirst {
 		b.loseFirst = false
@@ -1121,7 +1127,7 @@ func TestSendRetriesSameTxOnNonceTooDistant(t *testing.T) {
 
 	backend := &nonceRecoveryBackend{distantLeft: 3}
 	r := newRunner(backend)
-	hash1, _, err := r.send(context.Background(), testRegistry, nil, 21000, "demo")
+	hash1, _, err := r.sendInternal(context.Background(), testRegistry, nil, 21000, "demo", true)
 	if err != nil {
 		t.Fatalf("send must ride out pool backpressure by retrying the same tx: %v", err)
 	}
@@ -1133,7 +1139,7 @@ func TestSendRetriesSameTxOnNonceTooDistant(t *testing.T) {
 			t.Fatalf("retry must resubmit the identical signed tx: attempt hash %s want %s", h, hash1.Hex())
 		}
 	}
-	if _, _, err := r.send(context.Background(), testRegistry, nil, 21000, "demo2"); err != nil {
+	if _, _, err := r.sendInternal(context.Background(), testRegistry, nil, 21000, "demo2", true); err != nil {
 		t.Fatalf("second send: %v", err)
 	}
 	wantNonces := []uint64{0, 0, 0, 0, 1}
@@ -1148,10 +1154,16 @@ func TestSendRetriesSameTxOnNonceTooDistant(t *testing.T) {
 
 	stuck := &nonceRecoveryBackend{distantLeft: 1 << 30}
 	r2 := newRunner(stuck)
-	r2.cfg.DrainTimeout = 150 * time.Millisecond
-	_, _, err = r2.send(context.Background(), testRegistry, nil, 21000, "demo-stuck")
-	if err == nil || !strings.Contains(err.Error(), "too distant") {
-		t.Fatalf("exhausted backpressure must surface the pool error, got %v", err)
+	r2.cfg.SubmitTimeout = 150 * time.Millisecond
+	_, submitTs, err := r2.sendInternal(context.Background(), testRegistry, nil, 21000, "demo-stuck", true)
+	if !errors.Is(err, errNonceExhausted) {
+		t.Fatalf("exhausted backpressure must return the typed nonce cause, got %v", err)
+	}
+	if submitTs != 0 {
+		t.Fatalf("exhausted retry must not fabricate a submit timestamp, got %d", submitTs)
+	}
+	if strings.Contains(err.Error(), besuNonceTooDistantMessage) {
+		t.Fatalf("exhausted error must carry only the safe local cause, got %q", err.Error())
 	}
 	if len(stuck.attemptHashes) < 2 {
 		t.Fatalf("stuck backend attempts=%d want >=2 retries before giving up", len(stuck.attemptHashes))
@@ -1266,10 +1278,13 @@ func TestWarmupErrorSurfacesDetail(t *testing.T) {
 		t.Fatal("warmup estimate failure must fail the run")
 	}
 	msg := err.Error()
-	for _, want := range []string{victim.ActionID, "transaction pool is full", ErrorSubmit} {
+	for _, want := range []string{victim.ActionID, "operation=estimate_gas", "rpc_code=-32000", ErrorSubmit} {
 		if !strings.Contains(msg, want) {
-			t.Fatalf("warmup error must surface %q, got: %s", want, msg)
+			t.Fatalf("warmup error must surface safe detail %q, got: %s", want, msg)
 		}
+	}
+	if strings.Contains(msg, "transaction pool is full") {
+		t.Fatalf("warmup error must never embed remote backend text, got: %s", msg)
 	}
 	if _, statErr := os.Stat(filepath.Join(outDir, "trace-start.json")); !os.IsNotExist(statErr) {
 		t.Fatalf("trace-start.json must not exist on warmup failure, stat err=%v", statErr)
@@ -1396,5 +1411,373 @@ func TestDrainAnchoredAtWindowEnd(t *testing.T) {
 	}
 	if receiveB.Window != "drain" {
 		t.Fatalf("timedReceiveB window=%q want drain (observed after window end)", receiveB.Window)
+	}
+}
+
+// --- F1/F2/F5/F6 corrections: strict typed match, warmup-only retry,
+// single submit budget, safe diagnostics, fail-fast reap. ---
+
+func TestNonceTooDistantMatchStrict(t *testing.T) {
+	cases := []struct {
+		name    string
+		err     error
+		wantHit bool
+	}{
+		{"exact typed -32000", &rpcErrorBody{Code: -32000, Message: besuNonceTooDistantMessage}, true},
+		{"wrapped exact typed", fmt.Errorf("outer: %w", &rpcErrorBody{Code: -32000, Message: besuNonceTooDistantMessage}), true},
+		{"wrong code exact message", &rpcErrorBody{Code: -32603, Message: besuNonceTooDistantMessage}, false},
+		{"right code different message", &rpcErrorBody{Code: -32000, Message: "some other node error"}, false},
+		{"phrase only in data", &rpcErrorBody{Code: -32000, Message: "internal error", Data: json.RawMessage(`"` + besuNonceTooDistantMessage + `"`)}, false},
+		{"plain formatted text", fmt.Errorf("rpc error -32000: %s", besuNonceTooDistantMessage), false},
+		{"transport styled text", fmt.Errorf("rpc eth_sendRawTransaction: http status 502: %s", besuNonceTooDistantMessage), false},
+	}
+	for _, tc := range cases {
+		if got := isExactNonceTooDistant(tc.err); got != tc.wantHit {
+			t.Errorf("%s: isExactNonceTooDistant=%v want %v", tc.name, got, tc.wantHit)
+		}
+	}
+	// Behavior-level: a non-matching persistent error gets exactly one
+	// attempt even on the opt-in path; the exact typed error retries.
+	ownerKey := common.DeployerKey(9)
+	mkRunner := func(b *nonceRecoveryBackend) *runner {
+		return &runner{backend: b, chainID: big.NewInt(99), owner: crypto.PubkeyToAddress(ownerKey.PublicKey),
+			cfg: Config{GasPolicy: GasPolicyZero, OwnerKey: ownerKey, SubmitTimeout: 120 * time.Millisecond, PollInterval: 2 * time.Millisecond, Now: time.Now}}
+	}
+	for _, tc := range cases {
+		b := &nonceRecoveryBackend{sendErr: tc.err}
+		_, _, err := mkRunner(b).sendInternal(context.Background(), testRegistry, nil, 21000, "demo", true)
+		if tc.wantHit {
+			if !errors.Is(err, errNonceExhausted) {
+				t.Errorf("%s: want exhausted after retries, got %v (attempts=%d)", tc.name, err, len(b.attemptHashes))
+			}
+			if len(b.attemptHashes) < 2 {
+				t.Errorf("%s: want >=2 attempts, got %d", tc.name, len(b.attemptHashes))
+			}
+		} else {
+			if errors.Is(err, errNonceExhausted) {
+				t.Errorf("%s: must not enter retry path, got %v", tc.name, err)
+			}
+			if len(b.attemptHashes) != 1 {
+				t.Errorf("%s: want exactly 1 attempt, got %d", tc.name, len(b.attemptHashes))
+			}
+		}
+	}
+	// Opt-in off: even the exact typed rejection is single-attempt.
+	b := &nonceRecoveryBackend{sendErr: &rpcErrorBody{Code: -32000, Message: besuNonceTooDistantMessage}}
+	if _, _, err := mkRunner(b).sendInternal(context.Background(), testRegistry, nil, 21000, "demo", false); err == nil || len(b.attemptHashes) != 1 {
+		t.Errorf("retry disabled: attempts=%d err=%v want 1 attempt", len(b.attemptHashes), err)
+	}
+}
+
+type budgetBackend struct {
+	nonceRecoveryBackend
+	estimateDeadline time.Time
+	sendDeadline     time.Time
+	haveEstimate     bool
+	haveSend         bool
+}
+
+func (b *budgetBackend) EstimateGas(ctx context.Context, call ethereum.CallMsg) (uint64, error) {
+	b.estimateDeadline, b.haveEstimate = ctx.Deadline()
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-time.After(75 * time.Millisecond):
+		return 21000, nil
+	}
+}
+
+func (b *budgetBackend) SendTransaction(ctx context.Context, tx *types.Transaction) error {
+	b.sendDeadline, b.haveSend = ctx.Deadline()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(75 * time.Millisecond):
+		return nil
+	}
+}
+
+func TestSendUsesSingleSubmitDeadline(t *testing.T) {
+	key := common.DeployerKey(9)
+	b := &budgetBackend{}
+	r := &runner{backend: b, chainID: big.NewInt(99), owner: crypto.PubkeyToAddress(key.PublicKey),
+		cfg: Config{Now: time.Now, OwnerKey: key, SubmitTimeout: 120 * time.Millisecond, DrainTimeout: 3 * time.Second, GasPolicy: GasPolicyAuto, PollInterval: 2 * time.Millisecond}}
+	start := time.Now()
+	_, _, err := r.send(context.Background(), testRegistry, nil, 21000, "demo")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("estimate 75ms + send 75ms under one 120ms submit budget must fail, got success after %v", elapsed)
+	}
+	if !b.haveEstimate || !b.haveSend {
+		t.Fatalf("deadlines not captured: estimate=%v send=%v", b.haveEstimate, b.haveSend)
+	}
+	if !b.estimateDeadline.Equal(b.sendDeadline) {
+		t.Fatalf("send must reuse the estimation deadline context: estimate=%v send=%v", b.estimateDeadline, b.sendDeadline)
+	}
+}
+
+func TestWarmupExhaustionReapsWithinOneBudget(t *testing.T) {
+	fx := buildFixture(t)
+	cfg := testConfig(fx, t.TempDir(), false, GasPolicyZero, 3*time.Second)
+	cfg.SubmitTimeout = 150 * time.Millisecond
+	cfg.PollInterval = 5 * time.Millisecond
+	cfg.RetryNonceTooDistantWarmup = true
+	cfg.normalize()
+	backend := &nonceRecoveryBackend{sendErr: &rpcErrorBody{Code: -32000, Message: besuNonceTooDistantMessage}}
+	r := &runner{backend: backend, chainID: cfg.ChainID, cfg: cfg, owner: crypto.PubkeyToAddress(cfg.OwnerKey.PublicKey)}
+	actions := []common.TraceAction{fx.warmup[0], fx.timed[1], fx.timed[3]}
+	start := time.Now()
+	_, err := r.runWarmup(context.Background(), actions)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("persistent exact rejection must fail warmup")
+	}
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("3 queued actions took %v; want roughly one 150ms budget, not the sum", elapsed)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "cause=nonce_too_distant_exhausted") || !strings.Contains(msg, "rpc_code=-32000") || !strings.Contains(msg, "operation=send_tx") {
+		t.Fatalf("originating diagnostic must lead, got: %s", msg)
+	}
+	found := false
+	for _, a := range actions {
+		found = found || strings.Contains(msg, a.ActionID)
+	}
+	if !found {
+		t.Fatalf("diagnostic must carry an originating action ID, got: %s", msg)
+	}
+	if strings.Contains(msg, besuNonceTooDistantMessage) {
+		t.Fatalf("diagnostic must not embed the remote message, got: %s", msg)
+	}
+	if r.nonce != 0 {
+		t.Fatalf("no submission was accepted; local nonce=%d want 0", r.nonce)
+	}
+}
+
+// sendGate intercepts eth_sendRawTransaction / eth_estimateGas on the real
+// HTTP backend path, mirroring node responses byte-for-byte.
+type sendGate struct {
+	mu            sync.Mutex
+	active        bool
+	rejectLeft    int
+	rejectMode    string
+	estimate502   bool
+	attemptHashes []string
+	attemptAtMs   []int64
+}
+
+func (g *sendGate) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		req.Body = io.NopCloser(bytes.NewReader(body))
+		var rpcReq rpcRequest
+		if err := json.Unmarshal(body, &rpcReq); err != nil {
+			next.ServeHTTP(w, req)
+			return
+		}
+		g.mu.Lock()
+		active := g.active
+		g.mu.Unlock()
+		if !active {
+			next.ServeHTTP(w, req)
+			return
+		}
+		if req.Method == http.MethodPost && rpcReq.Method == "eth_estimateGas" && g.estimate502 {
+			http.Error(w, "synthetic-marker-credential", http.StatusBadGateway)
+			return
+		}
+		if rpcReq.Method != "eth_sendRawTransaction" {
+			next.ServeHTTP(w, req)
+			return
+		}
+		var rawHex string
+		_ = json.Unmarshal(rpcReq.Params[0], &rawHex)
+		raw, _ := hexutil.Decode(rawHex)
+		var tx types.Transaction
+		_ = tx.UnmarshalBinary(raw)
+		g.mu.Lock()
+		g.attemptHashes = append(g.attemptHashes, tx.Hash().Hex())
+		g.attemptAtMs = append(g.attemptAtMs, time.Now().UnixMilli())
+		if g.rejectLeft > 0 {
+			g.rejectLeft--
+			mode := g.rejectMode
+			g.mu.Unlock()
+			switch mode {
+			case "http502":
+				http.Error(w, "upstream synthetic-marker timeout; earlier: "+besuNonceTooDistantMessage, http.StatusBadGateway)
+			case "wrongcode":
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32603,"message":%q}}`, rpcReq.ID, besuNonceTooDistantMessage)
+			case "dataonly":
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32603,"message":"internal error","data":%q}}`, rpcReq.ID, besuNonceTooDistantMessage)
+			case "diffmsg":
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32000,"message":"synthetic different node error"}}`, rpcReq.ID)
+			default: // exact
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32000,"message":%q}}`, rpcReq.ID, besuNonceTooDistantMessage)
+			}
+			return
+		}
+		g.mu.Unlock()
+		next.ServeHTTP(w, req)
+	})
+}
+
+func (g *sendGate) snapshot() ([]string, []int64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]string(nil), g.attemptHashes...), append([]int64(nil), g.attemptAtMs...)
+}
+
+func gatedRun(t *testing.T, fx *testFixture, gate *sendGate) (*mockChain, string) {
+	t.Helper()
+	mock := newMockChain(fx)
+	server := httptest.NewServer(gate.wrap(mock.handler()))
+	t.Cleanup(server.Close)
+	backend := NewHTTPBackend(server.URL)
+	if err := Run(context.Background(), testConfig(fx, filepath.Join(t.TempDir(), "boot"), true, GasPolicyZero, 3*time.Second), backend); err != nil {
+		t.Fatal(err)
+	}
+	gate.mu.Lock()
+	gate.active = true
+	gate.mu.Unlock()
+	return mock, server.URL
+}
+
+func TestWarmupExactTypedRejectionRetriesSameEnvelopeHTTP(t *testing.T) {
+	fx := buildFixture(t)
+	gate := &sendGate{rejectLeft: 2, rejectMode: "exact"}
+	mock, url := gatedRun(t, fx, gate)
+	outDir := filepath.Join(t.TempDir(), "run")
+	cfg := testConfig(fx, outDir, false, GasPolicyZero, 3*time.Second)
+	cfg.RetryNonceTooDistantWarmup = true
+	cfg.PollInterval = 2 * time.Millisecond
+	cfg.SubmitTimeout = 5 * time.Second
+	if err := Run(context.Background(), cfg, NewHTTPBackend(url)); err != nil {
+		t.Fatalf("warmup must ride out exact typed rejections: %v", err)
+	}
+	attempts, _ := gate.snapshot()
+	if len(attempts) < 3 || attempts[0] != attempts[1] || attempts[1] != attempts[2] {
+		t.Fatalf("first warmup tx attempts must be the identical envelope, got %v", attempts)
+	}
+	byNonce := map[uint64]string{}
+	for _, s := range mock.sendsSnapshot() {
+		if prev, dup := byNonce[s.tx.Nonce()]; dup && prev != s.tx.Hash().Hex() {
+			t.Fatalf("nonce %d carried two distinct envelopes %s and %s", s.tx.Nonce(), prev, s.tx.Hash().Hex())
+		}
+		byNonce[s.tx.Nonce()] = s.tx.Hash().Hex()
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "trace-start.json")); err != nil {
+		t.Fatalf("trace-start must exist after successful warmup: %v", err)
+	}
+}
+
+func TestWarmupNonExactRejectionsNeverRetryHTTP(t *testing.T) {
+	for _, mode := range []string{"http502", "wrongcode", "dataonly", "diffmsg"} {
+		t.Run(mode, func(t *testing.T) {
+			fx := buildFixture(t)
+			gate := &sendGate{rejectLeft: 10, rejectMode: mode}
+			_, url := gatedRun(t, fx, gate)
+			outDir := filepath.Join(t.TempDir(), "run")
+			cfg := testConfig(fx, outDir, false, GasPolicyZero, 3*time.Second)
+			cfg.RetryNonceTooDistantWarmup = true
+			cfg.PollInterval = 2 * time.Millisecond
+			err := Run(context.Background(), cfg, NewHTTPBackend(url))
+			if err == nil {
+				t.Fatalf("%s: warmup must fail on a non-exact rejection", mode)
+			}
+			attempts, _ := gate.snapshot()
+			if len(attempts) != 1 {
+				t.Fatalf("%s: want exactly 1 send attempt, got %d (%v)", mode, len(attempts), attempts)
+			}
+			msg := err.Error()
+			if strings.Contains(msg, "synthetic") || strings.Contains(msg, besuNonceTooDistantMessage) || strings.Contains(msg, "upstream") {
+				t.Fatalf("%s: diagnostic leaked remote text: %s", mode, msg)
+			}
+			if !strings.Contains(msg, "operation=send_tx") {
+				t.Fatalf("%s: diagnostic must carry safe operation, got: %s", mode, msg)
+			}
+			wantCode := map[string]string{"wrongcode": "rpc_code=-32603", "dataonly": "rpc_code=-32603", "diffmsg": "rpc_code=-32000"}[mode]
+			if wantCode != "" && !strings.Contains(msg, wantCode) {
+				t.Fatalf("%s: diagnostic must carry %s, got: %s", mode, wantCode, msg)
+			}
+			if _, statErr := os.Stat(filepath.Join(outDir, "trace-start.json")); !os.IsNotExist(statErr) {
+				t.Fatalf("%s: trace-start must not exist", mode)
+			}
+		})
+	}
+}
+
+func TestWarmupUnsafeEstimateBodyNeverLeaks(t *testing.T) {
+	fx := buildFixture(t)
+	gate := &sendGate{estimate502: true}
+	_, url := gatedRun(t, fx, gate)
+	cfg := testConfig(fx, filepath.Join(t.TempDir(), "run"), false, GasPolicyZero, 3*time.Second)
+	cfg.RetryNonceTooDistantWarmup = true
+	err := Run(context.Background(), cfg, NewHTTPBackend(url))
+	if err == nil {
+		t.Fatal("estimate 502 must fail warmup")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "synthetic-marker") {
+		t.Fatalf("diagnostic leaked the estimate response body: %s", msg)
+	}
+	if !strings.Contains(msg, "operation=estimate_gas") {
+		t.Fatalf("diagnostic must carry operation=estimate_gas, got: %s", msg)
+	}
+	attempts, _ := gate.snapshot()
+	if len(attempts) != 0 {
+		t.Fatalf("no send attempt may follow a failed estimate, got %d", len(attempts))
+	}
+}
+
+func TestTimedExactRejectionSingleAttemptUnchanged(t *testing.T) {
+	fx := buildFixture(t)
+	gate := &sendGate{rejectLeft: 5, rejectMode: "exact"}
+	_, url := gatedRun(t, fx, gate)
+	cfg := testConfig(fx, t.TempDir(), false, GasPolicyZero, 3*time.Second)
+	cfg.RetryNonceTooDistantWarmup = true // warmup opt-in must not affect timed
+	cfg.normalize()
+	backend := NewHTTPBackend(url)
+	r := &runner{cfg: cfg, backend: backend, chainID: cfg.ChainID, owner: crypto.PubkeyToAddress(cfg.OwnerKey.PublicKey)}
+	a := fx.timed[1]
+	a.ScheduledOffsetMs = 0
+	reg := newOutcomeRegistry([]common.TraceAction{a})
+	now := r.nowMs()
+	r.runTimedAction(context.Background(), reg, a, now, now+1000, nil)
+	attempts, attemptAts := gate.snapshot()
+	if len(attempts) != 1 {
+		t.Fatalf("timed send must be attempted exactly once, got %d", len(attempts))
+	}
+	ev := reg.slots[a.ActionID].event
+	if ev.Status != StatusError || ev.ErrorCode != ErrorSubmit {
+		t.Fatalf("timed event=%+v want error/submit_error", ev)
+	}
+	if ev.SubmitTsMs > attemptAts[0] || attemptAts[0]-ev.SubmitTsMs > 100 {
+		t.Fatalf("timed submit_ts must be the single attempt time: event=%d attempt=%d", ev.SubmitTsMs, attemptAts[0])
+	}
+}
+
+func TestWarmupDeterministicRejectSafeDetail(t *testing.T) {
+	fx := buildFixture(t)
+	mock := newMockChain(fx)
+	server := httptest.NewServer(mock.handler())
+	defer server.Close()
+	backend := NewHTTPBackend(server.URL)
+	if err := Run(context.Background(), testConfig(fx, filepath.Join(t.TempDir(), "boot"), true, GasPolicyZero, 3*time.Second), backend); err != nil {
+		t.Fatal(err)
+	}
+	a := flipSig(fx.warmup[0])
+	cfg := testConfig(fx, t.TempDir(), false, GasPolicyZero, 3*time.Second)
+	cfg.RetryNonceTooDistantWarmup = true
+	cfg.normalize()
+	r := &runner{cfg: cfg, backend: backend, chainID: cfg.ChainID, owner: crypto.PubkeyToAddress(cfg.OwnerKey.PublicKey)}
+	_, err := r.runWarmup(context.Background(), []common.TraceAction{a})
+	if err == nil {
+		t.Fatal("bad-signature warmup must fail")
+	}
+	msg := err.Error()
+	for _, want := range []string{a.ActionID, "operation=contract_reject", "reject_reason=3", `"rejected"`} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("deterministic reject diagnostic must surface %q, got: %s", want, msg)
+		}
 	}
 }

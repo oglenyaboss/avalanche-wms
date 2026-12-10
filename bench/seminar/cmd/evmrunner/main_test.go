@@ -30,6 +30,23 @@ func TestParseOptionsValid(t *testing.T) {
 	}
 }
 
+func TestParseOptionsRetryNonceWarmupOptIn(t *testing.T) {
+	_, cfg, err := parseOptions(baseArgs())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RetryNonceTooDistantWarmup {
+		t.Fatal("warmup retry must default off (explicit opt-in only)")
+	}
+	_, cfg, err = parseOptions(append(baseArgs(), "--retry-nonce-too-distant-warmup"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.RetryNonceTooDistantWarmup {
+		t.Fatal("--retry-nonce-too-distant-warmup must set the warmup opt-in")
+	}
+}
+
 func TestParseOptionsMutuallyExclusive(t *testing.T) {
 	args := append(baseArgs(), "--bootstrap-and-probe")
 	_, _, err := parseOptions(args)

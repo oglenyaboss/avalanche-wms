@@ -65,9 +65,15 @@ type Config struct {
 	DurationMs        int64
 	BootstrapAndProbe bool
 	SkipBootstrap     bool
-	PollInterval      time.Duration
-	Workers           int
-	Now               func() time.Time
+	// RetryNonceTooDistantWarmup is an explicit opt-in honored only on the
+	// untimed warmup path: when the node definitively rejects a warmup
+	// submission with the typed Besu nonce-distance error, resend the
+	// identical signed envelope within the original submit budget.
+	// Timed, bootstrap and probe submissions never retry.
+	RetryNonceTooDistantWarmup bool
+	PollInterval               time.Duration
+	Workers                    int
+	Now                        func() time.Time
 }
 
 type TraceStart struct {
@@ -122,6 +128,10 @@ type runner struct {
 	sendMu      sync.Mutex
 	nonce       uint64
 	nonceSeeded bool
+
+	warmupMu     sync.Mutex
+	warmupCancel context.CancelFunc
+	warmupTerm   string
 }
 
 func Run(ctx context.Context, cfg Config, backend Backend) error {
@@ -205,17 +215,80 @@ func RegisterOrganizationGasFloor() uint64 {
 	return 21000 + 135000
 }
 
+// Submission seams, used only to classify warmup diagnostics into an
+// allowlisted operation name. Their texts preserve the historical
+// "<seam> for <label>: <err>" wrapping for other callers.
+var (
+	errSeamNonceSeed  = errors.New("nonce")
+	errSeamGasPrice   = errors.New("gas price")
+	errSeamEstimate   = errors.New("estimate gas")
+	errSeamSign       = errors.New("sign tx")
+	errSeamSend       = errors.New("send tx")
+	errNonceExhausted = errors.New("nonce_too_distant_exhausted")
+)
+
+const besuNonceTooDistantCode = -32000
+const besuNonceTooDistantMessage = "Transaction nonce is too distant from current sender nonce"
+
+// isExactNonceTooDistant matches only the typed JSON-RPC rejection the
+// Besu node returned: code -32000 with the exact observed message. RPC
+// data, transport bodies, other codes and formatted error text never
+// qualify, because none of them prove this submission was rejected.
+func isExactNonceTooDistant(err error) bool {
+	var rpcErr *rpcErrorBody
+	if err == nil || !errors.As(err, &rpcErr) || rpcErr == nil {
+		return false
+	}
+	return rpcErr.Code == besuNonceTooDistantCode && rpcErr.Message == besuNonceTooDistantMessage
+}
+
+// safeSendCause renders a warmup diagnostic from allowlisted local
+// identifiers only: a fixed operation name, numeric RPC code and the
+// local exhausted cause. Backend message/body/data text is never emitted.
+func safeSendCause(err error) string {
+	op := "send_tx"
+	switch {
+	case errors.Is(err, errSeamNonceSeed):
+		op = "nonce_seed"
+	case errors.Is(err, errSeamGasPrice):
+		op = "gas_price"
+	case errors.Is(err, errSeamEstimate):
+		op = "estimate_gas"
+	case errors.Is(err, errSeamSign):
+		op = "sign_tx"
+	}
+	s := "operation=" + op
+	var rpcErr *rpcErrorBody
+	if errors.As(err, &rpcErr) && rpcErr != nil {
+		s += fmt.Sprintf(" rpc_code=%d", rpcErr.Code)
+	}
+	if errors.Is(err, errNonceExhausted) {
+		if !strings.Contains(s, "rpc_code=") {
+			s += fmt.Sprintf(" rpc_code=%d", besuNonceTooDistantCode)
+		}
+		s += " cause=nonce_too_distant_exhausted"
+	}
+	return s
+}
+
 func (r *runner) send(ctx context.Context, to ethcommon.Address, data []byte, minGas uint64, label string) (ethcommon.Hash, int64, error) {
+	return r.sendInternal(ctx, to, data, minGas, label, false)
+}
+
+func (r *runner) sendInternal(ctx context.Context, to ethcommon.Address, data []byte, minGas uint64, label string, allowNonceRetry bool) (ethcommon.Hash, int64, error) {
 	r.sendMu.Lock()
 	defer r.sendMu.Unlock()
 
 	callCtx, cancel := r.withTimeout(ctx, r.cfg.SubmitTimeout)
 	defer cancel()
+	if err := callCtx.Err(); err != nil {
+		return ethcommon.Hash{}, 0, fmt.Errorf("%w for %s: %w", errSeamSend, label, err)
+	}
 
 	if !r.nonceSeeded {
 		nonce, err := r.backend.PendingNonceAt(callCtx, r.owner)
 		if err != nil {
-			return ethcommon.Hash{}, 0, fmt.Errorf("nonce for %s: %w", label, err)
+			return ethcommon.Hash{}, 0, fmt.Errorf("%w for %s: %w", errSeamNonceSeed, label, err)
 		}
 		r.nonce = nonce
 		r.nonceSeeded = true
@@ -228,10 +301,10 @@ func (r *runner) send(ctx context.Context, to ethcommon.Address, data []byte, mi
 	} else {
 		suggested, err := r.backend.SuggestGasPrice(callCtx)
 		if err != nil {
-			return ethcommon.Hash{}, 0, fmt.Errorf("gas price for %s: %w", label, err)
+			return ethcommon.Hash{}, 0, fmt.Errorf("%w for %s: %w", errSeamGasPrice, label, err)
 		}
 		if suggested == nil || suggested.Sign() < 0 {
-			return ethcommon.Hash{}, 0, fmt.Errorf("gas price for %s: invalid suggested price", label)
+			return ethcommon.Hash{}, 0, fmt.Errorf("%w for %s: invalid suggested price", errSeamGasPrice, label)
 		}
 		gasPrice = new(big.Int).Mul(suggested, big.NewInt(3))
 		if gasPrice.Sign() == 0 {
@@ -245,7 +318,7 @@ func (r *runner) send(ctx context.Context, to ethcommon.Address, data []byte, mi
 		Data: data,
 	})
 	if err != nil {
-		return ethcommon.Hash{}, 0, fmt.Errorf("estimate gas for %s: %w", label, err)
+		return ethcommon.Hash{}, 0, fmt.Errorf("%w for %s: %w", errSeamEstimate, label, err)
 	}
 	gasLimit = gasLimit * 3 / 2
 	if gasLimit < minGas {
@@ -255,45 +328,33 @@ func (r *runner) send(ctx context.Context, to ethcommon.Address, data []byte, mi
 	tx := types.NewTransaction(nonce, to, big.NewInt(0), gasLimit, gasPrice, data)
 	signed, err := types.SignTx(tx, types.NewEIP155Signer(r.chainID), r.cfg.OwnerKey)
 	if err != nil {
-		return ethcommon.Hash{}, 0, fmt.Errorf("sign tx for %s: %w", label, err)
+		return ethcommon.Hash{}, 0, fmt.Errorf("%w for %s: %w", errSeamSign, label, err)
 	}
-	// A "nonce too distant" rejection is definitive: the pool refused this
-	// envelope because the single sender account's queued nonces ran ahead
-	// of the mined nonce (burst warmup outpacing block drain). The tx was
-	// NOT accepted, so resubmitting the identical signed bytes after
-	// backoff is safe and cannot order a second distinct transaction.
-	// Any other send error may be ambiguous (lost response) and keeps the
-	// reconcile path below without retrying a new envelope.
-	retryBound := r.cfg.DrainTimeout
-	if retryBound <= 0 {
-		retryBound = DefaultDrainTimeout
-	}
-	retryCtx, retryCancel := context.WithTimeout(ctx, retryBound)
-	defer retryCancel()
+	// One submit context covers estimation through any allowed retry; no
+	// attempt gets a fresh deadline. Only the opt-in warmup path resends,
+	// and only after the exact typed Besu rejection above, which proves
+	// the pool refused this envelope (it was not accepted). The identical
+	// signed bytes are resent, the nonce is not advanced until an attempt
+	// is accepted, and no different envelope is ever created. Every other
+	// error keeps the original single-attempt reconcile behavior.
+	submitTsMs := r.nowMs()
 	backoff := r.cfg.PollInterval
-	if backoff < 25*time.Millisecond {
-		backoff = 25 * time.Millisecond
+	if backoff <= 0 {
+		backoff = 50 * time.Millisecond
 	}
-	var submitTsMs int64
 	for {
-		attemptCtx, attemptCancel := context.WithTimeout(retryCtx, r.cfg.SubmitTimeout)
-		submitTsMs = r.nowMs()
-		sendErr := r.backend.SendTransaction(attemptCtx, signed)
-		attemptCancel()
+		sendErr := r.backend.SendTransaction(callCtx, signed)
 		if sendErr == nil {
 			r.nonce++
 			return signed.Hash(), submitTsMs, nil
 		}
-		if !isNonceTooDistant(sendErr) {
+		if !allowNonceRetry || !isExactNonceTooDistant(sendErr) {
 			r.reconcileAfterSendError(ctx, nonce, sendErr)
-			return signed.Hash(), submitTsMs, fmt.Errorf("send tx for %s: %w", label, sendErr)
-		}
-		if retryCtx.Err() != nil {
-			return signed.Hash(), submitTsMs, fmt.Errorf("send tx for %s: %w", label, sendErr)
+			return signed.Hash(), submitTsMs, fmt.Errorf("%w for %s: %w", errSeamSend, label, sendErr)
 		}
 		select {
-		case <-retryCtx.Done():
-			return signed.Hash(), submitTsMs, fmt.Errorf("send tx for %s: %w", label, sendErr)
+		case <-callCtx.Done():
+			return signed.Hash(), 0, fmt.Errorf("%w: operation=send_tx rpc_code=%d cause=nonce_too_distant_exhausted", errNonceExhausted, besuNonceTooDistantCode)
 		case <-time.After(backoff):
 		}
 		backoff *= 2
@@ -301,13 +362,6 @@ func (r *runner) send(ctx context.Context, to ethcommon.Address, data []byte, mi
 			backoff = time.Second
 		}
 	}
-}
-
-func isNonceTooDistant(err error) bool {
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "nonce is too distant") ||
-		strings.Contains(msg, "nonce too distant") ||
-		strings.Contains(msg, "too distant from current sender nonce")
 }
 
 func (r *runner) reconcileAfterSendError(parent context.Context, attempted uint64, sendErr error) {
@@ -1051,6 +1105,20 @@ func (r *runner) runWarmup(ctx context.Context, warmup []common.TraceAction) (ma
 		}
 	}
 	reg := newOutcomeRegistry(warmup)
+	// Terminal exhaustion of the opt-in warmup retry cancels queued
+	// warmup work so reap stays within roughly one submit budget instead
+	// of one budget per queued action; the originating diagnostic is
+	// returned ahead of any cascade it caused.
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	r.warmupMu.Lock()
+	r.warmupCancel = cancel
+	r.warmupMu.Unlock()
+	defer func() {
+		r.warmupMu.Lock()
+		r.warmupCancel = nil
+		r.warmupMu.Unlock()
+	}()
 	sem := make(chan struct{}, r.cfg.Workers)
 	var wg sync.WaitGroup
 	for i := range warmup {
@@ -1058,7 +1126,7 @@ func (r *runner) runWarmup(ctx context.Context, warmup []common.TraceAction) (ma
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r.runWarmupAction(ctx, reg, action, sem)
+			r.runWarmupAction(wctx, reg, action, sem)
 		}()
 	}
 	wg.Wait()
@@ -1067,12 +1135,32 @@ func (r *runner) runWarmup(ctx context.Context, warmup []common.TraceAction) (ma
 		status, _ := reg.statusOf(action.ActionID)
 		statuses[action.ActionID] = status
 	}
+	r.warmupMu.Lock()
+	term := r.warmupTerm
+	r.warmupMu.Unlock()
+	if term != "" {
+		return statuses, errors.New(term)
+	}
 	for _, action := range warmup {
 		if statuses[action.ActionID] != StatusApplied {
 			return statuses, warmupFailureError(reg, action)
 		}
 	}
 	return statuses, nil
+}
+
+// recordTerminalWarmup stores the first terminal warmup diagnostic and
+// cancels queued warmup work. Later cascades never overwrite it.
+func (r *runner) recordTerminalWarmup(diag string) {
+	r.warmupMu.Lock()
+	if r.warmupTerm == "" {
+		r.warmupTerm = diag
+	}
+	cancel := r.warmupCancel
+	r.warmupMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func warmupFailureError(reg *outcomeRegistry, action common.TraceAction) error {
@@ -1131,39 +1219,52 @@ func (r *runner) runWarmupAction(ctx context.Context, reg *outcomeRegistry, acti
 		depStatus, ok := reg.waitFinal(ctx, action.DependsOnActionID)
 		if !ok {
 			reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusTimeout, ErrorDependencyTimeout, ""),
-				fmt.Sprintf("dependency %s not final: %v", action.DependsOnActionID, ctx.Err()))
+				fmt.Sprintf("operation=dependency_wait cause=dependency_timeout dependency=%s", action.DependsOnActionID))
 			return
 		}
 		if depStatus != StatusApplied {
 			reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusError, ErrorDependencyFailed, ""),
-				fmt.Sprintf("dependency %s finished with status %q", action.DependsOnActionID, depStatus))
+				fmt.Sprintf("operation=dependency_wait cause=dependency_failed dependency=%s dependency_status=%s", action.DependsOnActionID, depStatus))
 			return
 		}
 	}
 	data, err := common.PackApplyActionsFromTrace([]common.TraceAction{action})
 	if err != nil {
-		reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusError, ErrorSubmit, ""), err.Error())
+		reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusError, ErrorSubmit, ""), "operation=pack cause=pack_error")
 		return
 	}
-	txHash, submitMs, err := r.send(ctx, r.cfg.WMS, data, ApplyActionsGasFloor([]common.TraceAction{action}), "warmup applyActions "+action.ActionID)
+	// The nonce-distance retry is opt-in warmup-only; timed submission
+	// always takes the single-attempt path.
+	txHash, submitMs, err := r.sendInternal(ctx, r.cfg.WMS, data, ApplyActionsGasFloor([]common.TraceAction{action}), "warmup applyActions "+action.ActionID, r.cfg.RetryNonceTooDistantWarmup)
 	if err != nil {
 		hashStr := ""
 		if txHash != (ethcommon.Hash{}) {
-			reg.recordSubmission(action.ActionID, submitMs, txHash.Hex())
 			hashStr = txHash.Hex()
 		}
-		reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusError, ErrorSubmit, hashStr), err.Error())
+		if errors.Is(err, errNonceExhausted) {
+			// Never accepted: record no submission for this action. The
+			// signed hash is a local computation and stays diagnostic-safe.
+			detail := safeSendCause(err)
+			reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusError, ErrorSubmit, hashStr), detail)
+			r.recordTerminalWarmup(fmt.Sprintf("warmup seq=%d %s finished with status %q error_code=%q tx_hash=%s error=%q",
+				action.Seq, action.ActionID, StatusError, ErrorSubmit, hashStr, detail))
+			return
+		}
+		if txHash != (ethcommon.Hash{}) {
+			reg.recordSubmission(action.ActionID, submitMs, txHash.Hex())
+		}
+		reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusError, ErrorSubmit, hashStr), safeSendCause(err))
 		return
 	}
 	reg.recordSubmission(action.ActionID, submitMs, txHash.Hex())
 	receipt, err := r.waitReceiptPooled(ctx, txHash, r.cfg.DrainTimeout, sem)
 	if err != nil {
-		reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusTimeout, ErrorReceiptTimeout, txHash.Hex()), err.Error())
+		reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusTimeout, ErrorReceiptTimeout, txHash.Hex()), "operation=receipt_poll cause=receipt_timeout")
 		return
 	}
 	if receipt.Status != types.ReceiptStatusSuccessful {
 		reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusError, ErrorTxReverted, txHash.Hex()),
-			fmt.Sprintf("tx %s reverted (status=0) block=%s", txHash.Hex(), receipt.BlockNumber.String()))
+			fmt.Sprintf("operation=receipt_status cause=tx_reverted block=%s", receipt.BlockNumber.String()))
 		return
 	}
 	for _, lg := range receipt.Logs {
@@ -1183,12 +1284,12 @@ func (r *runner) runWarmupAction(ctx context.Context, reg *outcomeRegistry, acti
 			ev.TxHash = txHash.Hex()
 			ev.RejectReason = decoded.Reason
 			reg.finalizeDetail(action.ActionID, ev,
-				fmt.Sprintf("rejected reason=%d (%s)", decoded.Reason, common.RejectReasonName(decoded.Reason)))
+				fmt.Sprintf("operation=contract_reject cause=action_rejected reject_reason=%d", decoded.Reason))
 			return
 		}
 	}
 	reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusError, ErrorMissingLog, txHash.Hex()),
-		fmt.Sprintf("tx %s receipt has no ActionApplied/ActionRejected log for %s", txHash.Hex(), action.ActionID))
+		"operation=receipt_logs cause=missing_action_log")
 }
 
 func (r *runner) runTimedAction(ctx context.Context, reg *outcomeRegistry, action common.TraceAction, traceStartMs, windowEndMs int64, sem chan struct{}) {

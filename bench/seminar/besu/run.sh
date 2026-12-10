@@ -150,6 +150,25 @@ fail_stage() { # fail_stage <stage> <reason>
     log "stage=$1 reason=$2"
 }
 
+parse_warmup_reason() { # parse_warmup_reason <evmrunner.log>
+    # Extracts only allowlisted safe fields (operation/cause identifiers
+    # and numeric rpc/reject codes) from the first warmup diagnostic
+    # line; fields are charset-validated (identifiers [a-z_]+, codes
+    # digits) so nothing else in the log can reach the manifest reason.
+    local line op cause rr rpc out=""
+    line="$(grep -m 1 'warmup seq=' "$1" 2>/dev/null || true)"
+    [ -n "$line" ] || return 0
+    op="$(printf '%s' "$line" | grep -oE 'operation=[a-z_]+' | head -n 1 | cut -d= -f2 || true)"
+    cause="$(printf '%s' "$line" | grep -oE 'cause=[a-z_]+' | head -n 1 | cut -d= -f2 || true)"
+    rpc="$(printf '%s' "$line" | grep -oE 'rpc_code=-?[0-9]+' | head -n 1 | cut -d= -f2 || true)"
+    rr="$(printf '%s' "$line" | grep -oE 'reject_reason=[0-9]+' | head -n 1 | cut -d= -f2 || true)"
+    [ -n "$op" ] && out="$out operation=$op"
+    [ -n "$cause" ] && out="$out cause=$cause"
+    [ -n "$rpc" ] && out="$out rpc_code=$rpc"
+    [ -n "$rr" ] && out="$out reject_reason=$rr"
+    printf '%s' "$out"
+}
+
 compose() { docker compose -p "$PROJECT" -f "$COMPOSE_FILE" "$@"; }
 
 rpc_result() { # rpc_result <url> <method> <params>
@@ -685,7 +704,7 @@ PROBEPY
         --registry "$REGISTRY_ADDR" --wms "$WMS_ADDR" \
         --owner-seed "$SEED" --gas-policy zero \
         --trace-dir "$TRACE_DIR" --out-dir "$OUT_DIR" \
-        --skip-bootstrap >"$OUT_DIR/evmrunner.log" 2>&1 &
+        --skip-bootstrap --retry-nonce-too-distant-warmup >"$OUT_DIR/evmrunner.log" 2>&1 &
     FOREGROUND_PID=$!
     wait "$FOREGROUND_PID"; rc=$?
     FOREGROUND_PID=""
@@ -697,13 +716,14 @@ PROBEPY
         if [ -f "$OUT_DIR/trace-start.json" ]; then
             fail_stage "failed_measurement" "evmrunner_failed_rc=$rc"
         else
-            # No trace-start marker: the failure happened in warmup, before
-            # the measured window opened (same boundary on_signal uses).
-            # Classify as preflight so the failure stays resumable instead
-            # of masquerading as a measured outcome; the precise warmup
-            # error_code is carried in the reason and evmrunner.log.
-            WARMUP_CODE="$(grep -o 'error_code="[a-z_]*"' "$OUT_DIR/evmrunner.log" 2>/dev/null | head -n 1 | sed 's/error_code="//; s/"$//' || true)"
-            fail_stage "failed_preflight" "warmup_failed_rc=$rc error_code=${WARMUP_CODE:-unknown}"
+            # No trace-start marker: failure occurred in warmup before the
+            # measured window opened. Marker absence alone does not prove
+            # a transient infrastructure cause, so the run stays terminal
+            # (failed_measurement, never resumable here) while the precise
+            # safe fields from the warmup diagnostic distinguish the seam:
+            # estimation vs broadcast, numeric RPC code, numeric contract
+            # reject reason, or exhausted nonce backpressure.
+            fail_stage "failed_measurement" "warmup_failed_rc=$rc$(parse_warmup_reason "$OUT_DIR/evmrunner.log")"
         fi
     fi
     if [ "$MODE" = "kill1" ] && [ -n "$KILL1_PID" ]; then

@@ -29,6 +29,7 @@ type options struct {
 	durationMs        int64
 	bootstrapAndProbe bool
 	skipBootstrap     bool
+	retryNonceWarmup  bool
 }
 
 func parseOptions(args []string) (options, evmrunner.Config, error) {
@@ -47,6 +48,7 @@ func parseOptions(args []string) (options, evmrunner.Config, error) {
 	fs.Int64Var(&opts.durationMs, "duration-ms", 0, "timed window duration in ms (0 = infer from trace offsets)")
 	fs.BoolVar(&opts.bootstrapAndProbe, "bootstrap-and-probe", false, "register org, register 5 keys, verify getKey, run probes")
 	fs.BoolVar(&opts.skipBootstrap, "skip-bootstrap", false, "verify operator keys, run warmup then timed trace")
+	fs.BoolVar(&opts.retryNonceWarmup, "retry-nonce-too-distant-warmup", false, "warmup only: resend identical signed tx after exact Besu nonce-distance rejection within the submit budget")
 	if err := fs.Parse(args); err != nil {
 		return opts, evmrunner.Config{}, err
 	}
@@ -86,6 +88,9 @@ func parseOptions(args []string) (options, evmrunner.Config, error) {
 		DurationMs:        opts.durationMs,
 		BootstrapAndProbe: opts.bootstrapAndProbe,
 		SkipBootstrap:     opts.skipBootstrap,
+		// Explicit opt-in (Besu warmup); never inferred from gas policy,
+		// chain id or labels. Only the warmup send path honors it.
+		RetryNonceTooDistantWarmup: opts.retryNonceWarmup,
 	}
 	return opts, cfg, nil
 }
