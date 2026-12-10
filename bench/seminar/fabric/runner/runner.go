@@ -153,11 +153,6 @@ func isTimeoutErr(err error) bool {
 	return ok && st.Code() == codes.DeadlineExceeded
 }
 
-// isPreBroadcastDiscoveryError is the single classification seam for
-// pre-broadcast retries: only a typed Gateway SDK EndorseError carrying
-// FailedPrecondition and the exact discovery-policy message proves that
-// no envelope was broadcast. Submit/commit-status errors (even with the
-// same status text) and bare gRPC statuses never qualify.
 func isPreBroadcastDiscoveryError(err error) bool {
 	if err == nil {
 		return false

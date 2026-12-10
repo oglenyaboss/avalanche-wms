@@ -1,17 +1,5 @@
 package main
 
-// Pre-broadcast discovery retry regressions (#124 fabric fixes).
-//
-// Only a positively identified pre-broadcast error may be retried, and
-// only on the untimed BootstrapKeys/warmup path: a real Gateway SDK
-// *client.EndorseError (typed) with codes.FailedPrecondition and the
-// exact discovery-policy message. Endorse failures happen before any
-// envelope is broadcast, so re-attempting the whole untimed call cannot
-// create a second ordered envelope. Everything else - SubmitError /
-// CommitStatusError even with the same status text, a bare gRPC status,
-// other codes/messages, any error after onBroadcast fired, and ANY
-// timed-path attempt - must never be retried/rebroadcast.
-
 import (
 	"context"
 	"encoding/json"
