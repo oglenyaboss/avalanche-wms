@@ -28,6 +28,9 @@ const (
 
 const discoveryPolicyMessage = "no combination of peers can be derived which satisfy the endorsement policy"
 
+const payloadMismatchTopMessage = "failed to collect enough transaction endorsements, see attached details for more info"
+const payloadMismatchDetailMessage = "ProposalResponsePayloads do not match"
+
 const (
 	DefaultSubmitTimeout = 120 * time.Second
 	DefaultDrainTimeout  = 180 * time.Second
@@ -150,11 +153,6 @@ func isTimeoutErr(err error) bool {
 	return ok && st.Code() == codes.DeadlineExceeded
 }
 
-// isPreBroadcastDiscoveryError is the single classification seam for
-// pre-broadcast retries: only a typed Gateway SDK EndorseError carrying
-// FailedPrecondition and the exact discovery-policy message proves that
-// no envelope was broadcast. Submit/commit-status errors (even with the
-// same status text) and bare gRPC statuses never qualify.
 func isPreBroadcastDiscoveryError(err error) bool {
 	if err == nil {
 		return false
@@ -169,6 +167,26 @@ func isPreBroadcastDiscoveryError(err error) bool {
 	}
 	msg := st.Message()
 	return msg == discoveryPolicyMessage || strings.HasPrefix(msg, discoveryPolicyMessage+":")
+}
+
+func isPreBroadcastPayloadMismatchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ee *client.EndorseError
+	if !errors.As(err, &ee) || ee == nil {
+		return false
+	}
+	st := ee.GRPCStatus()
+	if st == nil || st.Code() != codes.Aborted || st.Message() != payloadMismatchTopMessage {
+		return false
+	}
+	for _, detail := range ee.Details() {
+		if detail.GetMessage() == payloadMismatchDetailMessage {
+			return true
+		}
+	}
+	return false
 }
 
 func preBroadcastBackoff(base time.Duration, attempt int) time.Duration {
@@ -847,7 +865,7 @@ func (r *runner) runWarmupAction(ctx context.Context, reg *outcomeRegistry, pa p
 		if err == nil || broadcastFired || res.Broadcast {
 			break
 		}
-		if attempt >= preBroadcastRetryAttempts || !isPreBroadcastDiscoveryError(err) {
+		if attempt >= preBroadcastRetryAttempts || !(isPreBroadcastDiscoveryError(err) || isPreBroadcastPayloadMismatchError(err)) {
 			break
 		}
 		if !waitPreBroadcastRetry(txCtx, preBroadcastBackoff(preBroadcastRetryBackoff, attempt)) {

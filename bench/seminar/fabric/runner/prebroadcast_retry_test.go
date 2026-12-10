@@ -1,17 +1,5 @@
 package main
 
-// Pre-broadcast discovery retry regressions (#124 fabric fixes).
-//
-// Only a positively identified pre-broadcast error may be retried, and
-// only on the untimed BootstrapKeys/warmup path: a real Gateway SDK
-// *client.EndorseError (typed) with codes.FailedPrecondition and the
-// exact discovery-policy message. Endorse failures happen before any
-// envelope is broadcast, so re-attempting the whole untimed call cannot
-// create a second ordered envelope. Everything else - SubmitError /
-// CommitStatusError even with the same status text, a bare gRPC status,
-// other codes/messages, any error after onBroadcast fired, and ANY
-// timed-path attempt - must never be retried/rebroadcast.
-
 import (
 	"context"
 	"encoding/json"
@@ -33,6 +21,9 @@ import (
 )
 
 const discoveryPolicyText = "no combination of peers can be derived which satisfy the endorsement policy"
+
+const payloadMismatchTopText = "failed to collect enough transaction endorsements, see attached details for more info"
+const payloadMismatchDetailText = "ProposalResponsePayloads do not match"
 
 // captureRealEndorseError produces a genuine SDK *client.EndorseError by
 // driving the real gateway client against a stub whose Endorse RPC fails
@@ -95,6 +86,90 @@ func captureRealEndorseErrorDetailOnly(t *testing.T, topMsg string) error {
 	}
 	if !strings.Contains(ee.Error(), discoveryPolicyText) {
 		t.Fatalf("precondition: formatted EndorseError %q must quote the phrase in details", ee.Error())
+	}
+	return err
+}
+
+func detailedStatus(t *testing.T, code codes.Code, msg string, details ...*gateway.ErrorDetail) *status.Status {
+	t.Helper()
+	st := status.New(code, msg)
+	var err error
+	for _, d := range details {
+		st, err = st.WithDetails(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return st
+}
+
+func captureRealEndorseErrorWithDetails(t *testing.T, code codes.Code, msg string, details ...*gateway.ErrorDetail) error {
+	t.Helper()
+	st := detailedStatus(t, code, msg, details...)
+	gw, err := client.Connect(fakeID{},
+		client.WithClientConnection(errInvokeConn{err: st.Err()}),
+		client.WithSign(func([]byte) ([]byte, error) { return []byte("s"), nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	g := &gatewayFabricClient{
+		contract:      gw.GetNetwork("warehouse").GetContract("seminar"),
+		submitTimeout: time.Second,
+	}
+	_, err = g.SubmitAction(context.Background(), "{}", nil)
+	if err == nil {
+		t.Fatal("detail stub failure produced no error")
+	}
+	var ee *client.EndorseError
+	if !errors.As(err, &ee) {
+		t.Fatalf("detail stub failure is %T (%v), want *client.EndorseError in chain", err, err)
+	}
+	return err
+}
+
+func captureRealPayloadMismatchError(t *testing.T) error {
+	t.Helper()
+	return captureRealEndorseErrorWithDetails(t, codes.Aborted, payloadMismatchTopText,
+		&gateway.ErrorDetail{Address: "peer0.org2.example.com:7051", MspId: "Org2MSP", Message: payloadMismatchDetailText},
+		&gateway.ErrorDetail{Address: "peer0.org3.example.com:7051", MspId: "Org3MSP", Message: payloadMismatchDetailText})
+}
+
+type failMethodConn struct {
+	grpc.ClientConnInterface
+	inner  grpc.ClientConnInterface
+	method string
+	err    error
+}
+
+func (c failMethodConn) Invoke(ctx context.Context, method string, in, out any, opts ...grpc.CallOption) error {
+	if hasSuffix(method, c.method) {
+		return c.err
+	}
+	return c.inner.Invoke(ctx, method, in, out, opts...)
+}
+
+func captureRealSubmitErrorWithDetails(t *testing.T, code codes.Code, msg string, details ...*gateway.ErrorDetail) error {
+	t.Helper()
+	st := detailedStatus(t, code, msg, details...)
+	gw, err := client.Connect(fakeID{},
+		client.WithClientConnection(failMethodConn{inner: &gatewayStub{}, method: "/Submit", err: st.Err()}),
+		client.WithSign(func([]byte) ([]byte, error) { return []byte("s"), nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	g := &gatewayFabricClient{
+		contract:      gw.GetNetwork("warehouse").GetContract("seminar"),
+		submitTimeout: time.Second,
+	}
+	_, err = g.SubmitAction(context.Background(), "{}", nil)
+	if err == nil {
+		t.Fatal("submit stub failure produced no error")
+	}
+	var se *client.SubmitError
+	if !errors.As(err, &se) {
+		t.Fatalf("submit stub failure is %T (%v), want *client.SubmitError in chain", err, err)
 	}
 	return err
 }
@@ -573,4 +648,234 @@ func TestRealGatewayBootstrapAndWarmupDiscoveryRetry(t *testing.T) {
 			t.Fatalf("event=%+v want applied", ev)
 		}
 	}
+}
+
+func TestWarmupPayloadMismatchRetriedBeforeBroadcast(t *testing.T) {
+	dir := t.TempDir()
+	traceDir, outDir := filepath.Join(dir, "trace"), filepath.Join(dir, "out")
+	writeTestTrace(t, traceDir)
+	mismatchErr := captureRealPayloadMismatchError(t)
+	var ee *client.EndorseError
+	if !errors.As(mismatchErr, &ee) {
+		t.Fatalf("precondition: %T (%v), want *client.EndorseError", mismatchErr, mismatchErr)
+	}
+	st := ee.GRPCStatus()
+	if st == nil || st.Code() != codes.Aborted || st.Message() != payloadMismatchTopText {
+		t.Fatalf("precondition: status=%v want Aborted %q", st, payloadMismatchTopText)
+	}
+	foundDetail := false
+	for _, d := range ee.Details() {
+		if d.GetMessage() == payloadMismatchDetailText {
+			foundDetail = true
+		}
+	}
+	if !foundDetail {
+		t.Fatalf("precondition: details=%v want typed detail %q", ee.Details(), payloadMismatchDetailText)
+	}
+	fake := &preBroadcastClient{outDir: outDir, submitErrs: map[string][]error{"w1": {mismatchErr}}}
+	if err := Run(context.Background(), retryTestConfig(traceDir, outDir), fake); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	submits, broadcasts := fake.counts("w1")
+	if submits != 2 {
+		t.Fatalf("warmup w1 submits=%d want 2 (payload mismatch failure + one retry)", submits)
+	}
+	if broadcasts != 1 {
+		t.Fatalf("warmup w1 broadcasts=%d want exactly 1 (failed attempt never broadcast)", broadcasts)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "trace-start.json")); err != nil {
+		t.Fatalf("trace-start.json missing after warmup recovery: %v", err)
+	}
+}
+
+func TestPreBroadcastPayloadMismatchClassification(t *testing.T) {
+	exactDetail := &gateway.ErrorDetail{Address: "peer0.org2.example.com:7051", MspId: "Org2MSP", Message: payloadMismatchDetailText}
+	bare := detailedStatus(t, codes.Aborted, payloadMismatchTopText, exactDetail).Err()
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"real EndorseError Aborted exact desc and exact detail", captureRealPayloadMismatchError(t), true},
+		{"real EndorseError exact detail as second detail",
+			captureRealEndorseErrorWithDetails(t, codes.Aborted, payloadMismatchTopText,
+				&gateway.ErrorDetail{Address: "peer0.org1.example.com:7051", MspId: "Org1MSP", Message: "some other detail"}, exactDetail), true},
+		{"real EndorseError Aborted exact desc other detail",
+			captureRealEndorseErrorWithDetails(t, codes.Aborted, payloadMismatchTopText,
+				&gateway.ErrorDetail{Address: "peer0.org2.example.com:7051", MspId: "Org2MSP", Message: "some other detail"}), false},
+		{"real EndorseError Aborted exact desc no details",
+			captureRealEndorseErrorWithDetails(t, codes.Aborted, payloadMismatchTopText), false},
+		{"real EndorseError Aborted exact desc detail trailing space",
+			captureRealEndorseErrorWithDetails(t, codes.Aborted, payloadMismatchTopText,
+				&gateway.ErrorDetail{Message: payloadMismatchDetailText + " "}), false},
+		{"real EndorseError Aborted exact desc detail prefixed",
+			captureRealEndorseErrorWithDetails(t, codes.Aborted, payloadMismatchTopText,
+				&gateway.ErrorDetail{Message: "Message: " + payloadMismatchDetailText}), false},
+		{"real EndorseError FailedPrecondition exact desc and detail",
+			captureRealEndorseErrorWithDetails(t, codes.FailedPrecondition, payloadMismatchTopText, exactDetail), false},
+		{"real EndorseError Unavailable exact desc and detail",
+			captureRealEndorseErrorWithDetails(t, codes.Unavailable, payloadMismatchTopText, exactDetail), false},
+		{"real EndorseError Aborted prefix-only desc and exact detail",
+			captureRealEndorseErrorWithDetails(t, codes.Aborted, "failed to collect enough transaction endorsements", exactDetail), false},
+		{"real EndorseError Aborted exact desc plus suffix and exact detail",
+			captureRealEndorseErrorWithDetails(t, codes.Aborted, payloadMismatchTopText+": extra", exactDetail), false},
+		{"real EndorseError Aborted detail phrase only in top message",
+			captureRealEndorseErrorWithDetails(t, codes.Aborted, "endorse failed: "+payloadMismatchDetailText,
+				&gateway.ErrorDetail{Message: "some other detail"}), false},
+		{"real SubmitError Aborted exact desc and detail",
+			captureRealSubmitErrorWithDetails(t, codes.Aborted, payloadMismatchTopText, exactDetail), false},
+		{"bare gRPC Aborted exact desc and detail (untyped)", bare, false},
+		{"phaseError endorse wrapping bare status (untyped)", &phaseError{phase: "endorse", err: bare}, false},
+		{"generic error carrying formatted live text only",
+			fmt.Errorf("endorse error: rpc error: code = Aborted desc = %s\nDetails:\n  - Message: %s", payloadMismatchTopText, payloadMismatchDetailText), false},
+		{"real discovery EndorseError", captureRealEndorseError(t, codes.FailedPrecondition, discoveryPolicyText), false},
+		{"nil", nil, false},
+	}
+	for _, tc := range cases {
+		if got := isPreBroadcastPayloadMismatchError(tc.err); got != tc.want {
+			t.Errorf("%s: isPreBroadcastPayloadMismatchError=%v want %v (err=%v)", tc.name, got, tc.want, tc.err)
+		}
+	}
+	if isPreBroadcastDiscoveryError(captureRealPayloadMismatchError(t)) {
+		t.Error("payload mismatch error must not classify as discovery error")
+	}
+}
+
+func TestWarmupPayloadMismatchPersistentBounded(t *testing.T) {
+	dir := t.TempDir()
+	traceDir, outDir := filepath.Join(dir, "trace"), filepath.Join(dir, "out")
+	writeTestTrace(t, traceDir)
+	mismatchErr := captureRealPayloadMismatchError(t)
+	queue := []error{mismatchErr, mismatchErr, mismatchErr, mismatchErr, mismatchErr, mismatchErr}
+	fake := &preBroadcastClient{outDir: outDir, submitErrs: map[string][]error{"w1": queue}}
+	err := Run(context.Background(), retryTestConfig(traceDir, outDir), fake)
+	if err == nil {
+		t.Fatal("Run must fail when payload mismatch persists past the retry budget")
+	}
+	submits, broadcasts := fake.counts("w1")
+	if submits != 5 {
+		t.Fatalf("warmup w1 submits=%d want exactly 5", submits)
+	}
+	if broadcasts != 0 {
+		t.Fatalf("warmup w1 broadcasts=%d want 0 (failed attempts never broadcast)", broadcasts)
+	}
+	if !strings.Contains(err.Error(), "endorse_error") || !strings.Contains(err.Error(), payloadMismatchDetailText) {
+		t.Fatalf("warmup error %q must carry endorse_error and the payload mismatch detail", err)
+	}
+	assertNoMarker(t, outDir)
+}
+
+func TestWarmupPayloadMismatchAfterBroadcastNotRetried(t *testing.T) {
+	dir := t.TempDir()
+	traceDir, outDir := filepath.Join(dir, "trace"), filepath.Join(dir, "out")
+	writeTestTrace(t, traceDir)
+	mismatchErr := captureRealPayloadMismatchError(t)
+	fake := &preBroadcastClient{
+		outDir:         outDir,
+		submitErrs:     map[string][]error{"w1": {mismatchErr, mismatchErr}},
+		broadcastOnErr: map[string]bool{"w1": true},
+	}
+	err := Run(context.Background(), retryTestConfig(traceDir, outDir), fake)
+	if err == nil {
+		t.Fatal("Run must fail when warmup action errors after broadcast")
+	}
+	submits, broadcasts := fake.counts("w1")
+	if submits != 1 || broadcasts != 1 {
+		t.Fatalf("warmup w1 submits=%d broadcasts=%d want exactly 1/1 (no second envelope)", submits, broadcasts)
+	}
+	if !strings.Contains(err.Error(), `error_code="endorse_error"`) {
+		t.Fatalf("warmup error %q must carry stable error_code endorse_error", err)
+	}
+	assertNoMarker(t, outDir)
+}
+
+func TestWarmupPayloadMismatchNearMissesNotRetried(t *testing.T) {
+	exactDetail := &gateway.ErrorDetail{Address: "peer0.org2.example.com:7051", MspId: "Org2MSP", Message: payloadMismatchDetailText}
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"Aborted exact desc other detail",
+			captureRealEndorseErrorWithDetails(t, codes.Aborted, payloadMismatchTopText,
+				&gateway.ErrorDetail{Message: "some other detail"})},
+		{"FailedPrecondition exact desc and detail",
+			captureRealEndorseErrorWithDetails(t, codes.FailedPrecondition, payloadMismatchTopText, exactDetail)},
+		{"Aborted prefix-only desc and exact detail",
+			captureRealEndorseErrorWithDetails(t, codes.Aborted, "failed to collect enough transaction endorsements", exactDetail)},
+		{"SubmitError Aborted exact desc and detail",
+			captureRealSubmitErrorWithDetails(t, codes.Aborted, payloadMismatchTopText, exactDetail)},
+		{"bare Aborted exact desc and detail",
+			detailedStatus(t, codes.Aborted, payloadMismatchTopText, exactDetail).Err()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			traceDir, outDir := filepath.Join(dir, "trace"), filepath.Join(dir, "out")
+			writeTestTrace(t, traceDir)
+			fake := &preBroadcastClient{outDir: outDir, submitErrs: map[string][]error{"w1": {tc.err, tc.err}}}
+			err := Run(context.Background(), retryTestConfig(traceDir, outDir), fake)
+			if err == nil {
+				t.Fatal("Run must fail on non-retryable warmup error")
+			}
+			submits, broadcasts := fake.counts("w1")
+			if submits != 1 || broadcasts != 0 {
+				t.Fatalf("warmup w1 submits=%d broadcasts=%d want exactly 1/0 (no retry)", submits, broadcasts)
+			}
+			assertNoMarker(t, outDir)
+		})
+	}
+}
+
+func TestTimedPayloadMismatchNotRetried(t *testing.T) {
+	dir := t.TempDir()
+	traceDir, outDir := filepath.Join(dir, "trace"), filepath.Join(dir, "out")
+	writeTestTrace(t, traceDir)
+	mismatchErr := captureRealPayloadMismatchError(t)
+	fake := &preBroadcastClient{outDir: outDir, submitErrs: map[string][]error{"t1": {mismatchErr, mismatchErr}}}
+	if err := Run(context.Background(), retryTestConfig(traceDir, outDir), fake); err != nil {
+		t.Fatalf("Run: %v (timed failures are events, not Run errors)", err)
+	}
+	submits, broadcasts := fake.counts("t1")
+	if submits != 1 {
+		t.Fatalf("timed t1 submits=%d want exactly 1 (timed path never retries)", submits)
+	}
+	if broadcasts != 0 {
+		t.Fatalf("timed t1 broadcasts=%d want 0 (endorse never completed)", broadcasts)
+	}
+	byID := map[string]RawEvent{}
+	for _, ev := range readRawEvents(t, outDir) {
+		byID[ev.ActionID] = ev
+	}
+	t1 := byID["t1"]
+	if t1.Status != StatusError || t1.ErrorCode != "endorse_error" {
+		t.Fatalf("t1 outcome=%+v want error/endorse_error", t1)
+	}
+	if !strings.Contains(t1.ErrorMessage, payloadMismatchDetailText) {
+		t.Fatalf("t1 error_message=%q must preserve payload mismatch detail", t1.ErrorMessage)
+	}
+	if t1.SubmitTsMs != 0 || t1.TxHash != "" {
+		t.Fatalf("t1 endorse failure must carry no submit evidence: %+v", t1)
+	}
+	if n, _ := fake.counts("t2"); n != 0 {
+		t.Fatalf("dependent t2 submits=%d want 0 (dependency failed)", n)
+	}
+}
+
+func TestBootstrapPayloadMismatchNotRetried(t *testing.T) {
+	dir := t.TempDir()
+	traceDir, outDir := filepath.Join(dir, "trace"), filepath.Join(dir, "out")
+	writeTestTrace(t, traceDir)
+	mismatchErr := captureRealPayloadMismatchError(t)
+	fake := &preBroadcastClient{outDir: outDir, bootstrapErrs: []error{mismatchErr, mismatchErr, mismatchErr}}
+	err := Run(context.Background(), retryTestConfig(traceDir, outDir), fake)
+	if err == nil {
+		t.Fatal("Run must fail on BootstrapKeys payload mismatch (warmup-only retry)")
+	}
+	fake.mu.Lock()
+	n := fake.bootstrapN
+	fake.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("BootstrapKeys calls=%d want exactly 1 (no retry)", n)
+	}
+	assertNoMarker(t, outDir)
 }
