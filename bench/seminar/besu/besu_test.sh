@@ -208,6 +208,33 @@ done
                     || { bad "F16 collector wedged after TERM"; kill -9 "$CPID" 2>/dev/null; }
 wait "$CPID" 2>/dev/null
 
+# ---------- F2/F7: safe warmup reason parsing + terminal classification ----
+# Extracts the actual parse_warmup_reason function from run.sh and runs it
+# against synthetic runner diagnostics: deterministic contract rejection,
+# exhausted nonce backpressure, failed estimation behind an unsafe body.
+# Only allowlisted fields may survive; synthetic remote text must not.
+awk '/^parse_warmup_reason\(\) \{/,/^\}/' "$SCRIPT_DIR/run.sh" >"$TMP/parse-warmup.sh"
+printf '%s\n' 'warmup seq=0 00000000-0000-0000-0000-000000000000 finished with status "rejected" reject_reason=3 (BadSignature) tx_hash=0xabc error="operation=contract_reject cause=action_rejected reject_reason=3"' >"$TMP/warmup-reject.log"
+printf '%s\n' 'warmup seq=9 00000000-0000-0000-0000-000000000001 finished with status "error" error_code="submit_error" tx_hash=0xdef error="operation=send_tx rpc_code=-32000 cause=nonce_too_distant_exhausted"' >"$TMP/warmup-exhausted.log"
+printf '%s\n' 'warmup seq=1 00000000-0000-0000-0000-000000000002 finished with status "error" error_code="submit_error" error="synthetic-marker-credential operation=estimate_gas"' >"$TMP/warmup-estimate.log"
+PARSE_OK=1
+. "$TMP/parse-warmup.sh"
+r1="$(parse_warmup_reason "$TMP/warmup-reject.log")"
+r2="$(parse_warmup_reason "$TMP/warmup-exhausted.log")"
+r3="$(parse_warmup_reason "$TMP/warmup-estimate.log")"
+case "$r1" in *"operation=contract_reject"*) ;; *) PARSE_OK=0 ;; esac
+case "$r1" in *"reject_reason=3"*) ;; *) PARSE_OK=0 ;; esac
+case "$r2" in *"operation=send_tx"*) ;; *) PARSE_OK=0 ;; esac
+case "$r2" in *"rpc_code=-32000"*) ;; *) PARSE_OK=0 ;; esac
+case "$r2" in *"cause=nonce_too_distant_exhausted"*) ;; *) PARSE_OK=0 ;; esac
+case "$r3" in *"operation=estimate_gas"*) ;; *) PARSE_OK=0 ;; esac
+case "$r3" in *synthetic-marker*) PARSE_OK=0 ;; esac
+if [ "$PARSE_OK" = "1" ]; then
+    ok "warmup reason carries safe operation/codes; pre-marker stays terminal (r1=$r1 | r2=$r2 | r3=$r3)"
+else
+    bad "warmup reason parsing/classification (r1='$r1' r2='$r2' r3='$r3')"
+fi
+
 echo "---"
 echo "besu_test: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" = "0" ]
