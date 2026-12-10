@@ -1007,6 +1007,7 @@ func pollsInterval(rows []common.NodeMetricRow, manifest common.RunManifest, fau
 
 func pollsPerBlock(rows []common.NodeMetricRow, intervalStartMs, intervalEndMs int64) *float64 {
 	type candidate struct {
+		key           string
 		rows          []common.NodeMetricRow
 		acceptedDelta int64
 		pollsDelta    int64
@@ -1026,7 +1027,7 @@ func pollsPerBlock(rows []common.NodeMetricRow, intervalStartMs, intervalEndMs i
 		byNode[key] = append(byNode[key], row)
 	}
 	var best *candidate
-	for _, series := range byNode {
+	for key, series := range byNode {
 		if len(series) == 0 {
 			continue
 		}
@@ -1034,11 +1035,12 @@ func pollsPerBlock(rows []common.NodeMetricRow, intervalStartMs, intervalEndMs i
 		first := series[0]
 		last := series[len(series)-1]
 		cand := &candidate{
+			key:           key,
 			rows:          series,
 			acceptedDelta: *last.AcceptedBlocksTotal - *first.AcceptedBlocksTotal,
 			pollsDelta:    *last.PollsTotal - *first.PollsTotal,
 		}
-		if best == nil || len(cand.rows) > len(best.rows) || (len(cand.rows) == len(best.rows) && cand.acceptedDelta > best.acceptedDelta) {
+		if best == nil || len(cand.rows) > len(best.rows) || (len(cand.rows) == len(best.rows) && cand.acceptedDelta > best.acceptedDelta) || (len(cand.rows) == len(best.rows) && cand.acceptedDelta == best.acceptedDelta && cand.key < best.key) {
 			best = cand
 		}
 	}
