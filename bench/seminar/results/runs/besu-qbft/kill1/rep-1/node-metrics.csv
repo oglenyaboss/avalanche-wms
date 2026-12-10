@@ -164,7 +164,7 @@ ts_ms,node_id,role,height,connected_weight_pct,health_ok,peers,polls_total,accep
 1796882033189,val3,validator,120,,true,2,,,0.94,885.5,0x5eeb65f711093e51c980b7cac1e45024ccb17cdb
 1796882033189,val4,validator,,,false,,,,0.00,0,
 1796882035211,val1,validator,122,,true,2,,,8.60,866.7,0x3785f62a83b3c74cac5b29c6082e573f207fe7ed
-1796882035211,val2,validator,122,,true,2,,,4.21,823.7,0x5eeb65f711093e51c980b7cac1e45024ccb17cdb
+1796882035211,val2,validator,122,,true,2,,,4.21,823.7,0x3785f62a83b3c74cac5b29c6082e573f207fe7ed
 1796882035211,val3,validator,123,,true,2,,,7.47,884.8,0x5eeb65f711093e51c980b7cac1e45024ccb17cdb
 1796882035211,val4,validator,,,false,,,,0.00,0,
 1796882037239,val1,validator,123,,true,2,,,4.33,861.3,0x5eeb65f711093e51c980b7cac1e45024ccb17cdb
@@ -175,7 +175,7 @@ ts_ms,node_id,role,height,connected_weight_pct,health_ok,peers,polls_total,accep
 1796882039318,val2,validator,123,,true,2,,,0.90,827.2,0x5eeb65f711093e51c980b7cac1e45024ccb17cdb
 1796882039318,val3,validator,123,,true,2,,,1.55,885.1,0x5eeb65f711093e51c980b7cac1e45024ccb17cdb
 1796882039318,val4,validator,,,false,,,,0.00,0,
-1796882041414,val1,validator,124,,true,2,,,18.43,873.2,0x3785f62a83b3c74cac5b29c6082e573f207fe7ed
+1796882041414,val1,validator,124,,true,2,,,18.43,873.2,0xb745eb554efcfff0dc09e5440f9e4d98901127c1
 1796882041414,val2,validator,125,,true,2,,,7.23,828.2,0x3785f62a83b3c74cac5b29c6082e573f207fe7ed
 1796882041414,val3,validator,125,,true,2,,,9.20,886.2,0x3785f62a83b3c74cac5b29c6082e573f207fe7ed
 1796882041414,val4,validator,,,false,,,,0.00,0,
@@ -262,7 +262,7 @@ ts_ms,node_id,role,height,connected_weight_pct,health_ok,peers,polls_total,accep
 1796882084670,val1,validator,144,,true,3,,,9.10,880.5,0x5eeb65f711093e51c980b7cac1e45024ccb17cdb
 1796882084670,val2,validator,144,,true,3,,,6.06,829.3,0x5eeb65f711093e51c980b7cac1e45024ccb17cdb
 1796882084670,val3,validator,144,,true,3,,,7.24,890.8,0x5eeb65f711093e51c980b7cac1e45024ccb17cdb
-1796882084670,val4,validator,119,,true,3,,,78.13,382.6,0x5eeb65f711093e51c980b7cac1e45024ccb17cdb
+1796882084670,val4,validator,119,,true,3,,,78.13,382.6,0x3785f62a83b3c74cac5b29c6082e573f207fe7ed
 1796882086736,val1,validator,146,,true,3,,,13.23,875.4,0xb745eb554efcfff0dc09e5440f9e4d98901127c1
 1796882086736,val2,validator,146,,true,3,,,12.53,833.4,0xb745eb554efcfff0dc09e5440f9e4d98901127c1
 1796882086736,val3,validator,146,,true,3,,,5.86,891.2,0xb745eb554efcfff0dc09e5440f9e4d98901127c1

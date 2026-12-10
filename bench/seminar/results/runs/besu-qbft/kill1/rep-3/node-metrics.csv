@@ -160,7 +160,7 @@ ts_ms,node_id,role,height,connected_weight_pct,health_ok,peers,polls_total,accep
 1796884619170,val3,validator,158,,true,2,,,1.79,839.4,0xdabdc76e86b128fca97fcbf2fc9806a62951af5b
 1796884619170,val4,validator,,,false,,,,0.00,0,
 1796884621223,val1,validator,158,,true,2,,,8.11,852,0xdabdc76e86b128fca97fcbf2fc9806a62951af5b
-1796884621223,val2,validator,158,,true,2,,,3.09,583.1,0x7aaaa543de1f12e4d2bb6859af5f844ce78bd7be
+1796884621223,val2,validator,158,,true,2,,,3.09,583.1,0xdabdc76e86b128fca97fcbf2fc9806a62951af5b
 1796884621223,val3,validator,159,,true,2,,,1.75,843.1,0x7aaaa543de1f12e4d2bb6859af5f844ce78bd7be
 1796884621223,val4,validator,,,false,,,,0.00,0,
 1796884623265,val1,validator,161,,true,2,,,4.81,849.1,0xdabdc76e86b128fca97fcbf2fc9806a62951af5b

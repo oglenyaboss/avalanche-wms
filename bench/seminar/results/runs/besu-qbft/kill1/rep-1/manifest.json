@@ -20,7 +20,7 @@
     "observed_loss_ts_ms": 1796882020371,
     "actual_start_ts_ms": 1796882080472,
     "resync_ts_ms": 1796882087045,
-    "overlap_tx_count": null,
+    "overlap_tx_count": 241,
     "netem_rtt_before_ms": null,
     "netem_rtt_during_ms": null,
     "netem_rtt_after_ms": null

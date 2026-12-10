@@ -46,3 +46,9 @@ Raw repeat values, medians and min-max ranges are in summary.json.
 - fabric-raft/kill1/rep-2 stage=failed_measurement reasons=applied_count_mismatch;stage_reason:measurement_rows_invalid;stage_status_not_ok
 - fabric-raft/kill1/rep-3 stage=failed_measurement reasons=applied_count_mismatch;stage_reason:measurement_rows_invalid;stage_status_not_ok
 - fabric-smartbft/rtt50/rep-2 stage=failed_preflight reasons=applied_count_mismatch;missing_action_ids;missing_raw_events;missing_trace_start_ts_ms;stage_reason:fabric_runner_failed_before_trace_start_rc=1;stage_status_not_ok
+
+## Publication notes
+
+- Besu `node-metrics.csv` timestamps (`ts_ms`) are sampling-cycle starts, not the wall times each node was probed; they are not valid evidence of exact fault/height chronology. The aggregates above compare independent runner event latencies/metrics - do not conflate them with Besu CSV sample times.
+- Besu `leader_id` is the same-run indexed proposer for the exact block height (`proposers.csv` in the run's runtime dir); heights with no indexed proposer are left blank.
+- `overlap_tx_count` in the nine Besu/Fabric kill1 manifests is the finalized value from the corresponding runtime `fault-record.json`, validated against archived timed submissions in the inclusive actual stop-start interval.
