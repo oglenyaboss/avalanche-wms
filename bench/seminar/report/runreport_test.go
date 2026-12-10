@@ -566,6 +566,147 @@ func TestPollsPerBlockIgnoresObserver(t *testing.T) {
 	}
 }
 
+func TestPollsPerBlockDeterministicTie(t *testing.T) {
+	makeSeries := func(nodeID, role string, samples int, pollsDelta, acceptedDelta int64) []common.NodeMetricRow {
+		rows := make([]common.NodeMetricRow, samples)
+		for i := 0; i < samples; i++ {
+			step := int64(i)
+			steps := int64(samples - 1)
+			polls := 1000 + pollsDelta*step/steps
+			accepted := 100 + acceptedDelta*step/steps
+			height := accepted
+			rows[i] = common.NodeMetricRow{
+				TsMs:                testTraceStart + step*1000,
+				NodeID:              nodeID,
+				Role:                role,
+				Height:              &height,
+				PollsTotal:          &polls,
+				AcceptedBlocksTotal: &accepted,
+				HealthOK:            true,
+			}
+		}
+		return rows
+	}
+	interleave := func(a, b []common.NodeMetricRow) []common.NodeMetricRow {
+		rows := make([]common.NodeMetricRow, 0, len(a)+len(b))
+		for i := 0; i < len(a) || i < len(b); i++ {
+			if i < len(a) {
+				rows = append(rows, a[i])
+			}
+			if i < len(b) {
+				rows = append(rows, b[i])
+			}
+		}
+		return rows
+	}
+	reversed := func(rows []common.NodeMetricRow) []common.NodeMetricRow {
+		out := make([]common.NodeMetricRow, len(rows))
+		for i, row := range rows {
+			out[len(rows)-1-i] = row
+		}
+		return out
+	}
+
+	t.Run("tie on count and accepted delta picks lowest node key", func(t *testing.T) {
+		val1 := makeSeries("val1", "validator", 4, 90, 9)
+		val2 := makeSeries("val2", "validator", 4, 180, 9)
+		for i := 0; i < 200; i++ {
+			var rows []common.NodeMetricRow
+			switch i % 4 {
+			case 0:
+				rows = append(append([]common.NodeMetricRow{}, val1...), val2...)
+			case 1:
+				rows = append(append([]common.NodeMetricRow{}, val2...), val1...)
+			case 2:
+				rows = interleave(val1, val2)
+			case 3:
+				rows = interleave(reversed(val2), reversed(val1))
+			}
+			got := pollsPerBlock(rows, testTraceStart, testTraceStart+3000)
+			if got == nil || *got != 10 {
+				t.Fatalf("iteration %d: pollsPerBlock=%v want 10", i, got)
+			}
+		}
+	})
+
+	t.Run("sample count priority overrides lower node key", func(t *testing.T) {
+		val1 := makeSeries("val1", "validator", 3, 180, 18)
+		val2 := makeSeries("val2", "validator", 4, 180, 9)
+		for i := 0; i < 100; i++ {
+			var rows []common.NodeMetricRow
+			if i%2 == 0 {
+				rows = append(append([]common.NodeMetricRow{}, val1...), val2...)
+			} else {
+				rows = interleave(val2, val1)
+			}
+			got := pollsPerBlock(rows, testTraceStart, testTraceStart+3000)
+			if got == nil || *got != 20 {
+				t.Fatalf("iteration %d: pollsPerBlock=%v want 20", i, got)
+			}
+		}
+	})
+
+	t.Run("accepted delta priority overrides lower node key", func(t *testing.T) {
+		val1 := makeSeries("val1", "validator", 4, 90, 9)
+		val2 := makeSeries("val2", "validator", 4, 360, 18)
+		for i := 0; i < 100; i++ {
+			var rows []common.NodeMetricRow
+			if i%2 == 0 {
+				rows = append(append([]common.NodeMetricRow{}, val2...), val1...)
+			} else {
+				rows = interleave(val1, val2)
+			}
+			got := pollsPerBlock(rows, testTraceStart, testTraceStart+3000)
+			if got == nil || *got != 20 {
+				t.Fatalf("iteration %d: pollsPerBlock=%v want 20", i, got)
+			}
+		}
+	})
+
+	t.Run("exclusions unchanged", func(t *testing.T) {
+		val1 := makeSeries("val1", "validator", 3, 90, 9)
+		observer := makeSeries("aaa0", "observer", 10, 9000, 9)
+		var nilCounter []common.NodeMetricRow
+		for i := 0; i < 5; i++ {
+			accepted := int64(100 + i)
+			height := accepted
+			nilCounter = append(nilCounter, common.NodeMetricRow{
+				TsMs:                testTraceStart + int64(i)*1000,
+				NodeID:              "val0",
+				Role:                "validator",
+				Height:              &height,
+				AcceptedBlocksTotal: &accepted,
+				HealthOK:            true,
+			})
+		}
+		var outside []common.NodeMetricRow
+		for i := 0; i < 5; i++ {
+			polls := int64(1000 + i*1000)
+			accepted := int64(100 + i)
+			height := accepted
+			outside = append(outside, common.NodeMetricRow{
+				TsMs:                testTraceStart - 5000 + int64(i)*1000,
+				NodeID:              "val00",
+				Role:                "validator",
+				Height:              &height,
+				PollsTotal:          &polls,
+				AcceptedBlocksTotal: &accepted,
+				HealthOK:            true,
+			})
+		}
+		for i := 0; i < 100; i++ {
+			rows := append(append(append(append([]common.NodeMetricRow{}, observer...), nilCounter...), outside...), val1...)
+			if i%2 == 1 {
+				rows = append(append([]common.NodeMetricRow{}, val1...), rows...)
+			}
+			got := pollsPerBlock(rows, testTraceStart, testTraceStart+9000)
+			if got == nil || *got != 10 {
+				t.Fatalf("iteration %d: pollsPerBlock=%v want 10", i, got)
+			}
+		}
+	})
+}
+
 func TestPollsPerBlockFaultIntervalDeltaZero(t *testing.T) {
 	fault := common.FaultRecord{
 		FaultType:        "kill1",
