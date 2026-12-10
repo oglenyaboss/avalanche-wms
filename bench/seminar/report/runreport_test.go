@@ -653,6 +653,45 @@ func TestSingleMetricsSampleNotMeasurable(t *testing.T) {
 	}
 }
 
+func TestSingleInstantMetricsNotMeasurable(t *testing.T) {
+	fx := validFixture(t)
+	fx.metrics = growingMetrics(testTraceStart, 4, 0)
+	opts := writeFixture(t, fx)
+	summary, err := Compute(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.MaxBlockStallSec != nil {
+		t.Fatalf("stall=%v want nil for single-instant series", *summary.MaxBlockStallSec)
+	}
+	assertReason(t, summary, "missing_validator_metrics")
+	if summary.Valid {
+		t.Fatal("want invalid with single-instant metrics series")
+	}
+}
+
+func TestKill2PostBoundaryAtRestartWithoutResync(t *testing.T) {
+	stop := testTraceStart + 30000
+	start := testTraceStart + 60000
+	fault := &common.FaultRecord{
+		FaultType:       "kill2",
+		ActualStopTsMs:  int64ptr(stop),
+		ActualStartTsMs: int64ptr(start),
+	}
+	ev := common.RawEvent{SubmitTsMs: start, ObserveTsMs: start + 10}
+	if got := classifyWindow(ev, int64ptr(testTraceStart), testTraceStart+90000, fault); got != "post" {
+		t.Fatalf("kill2 at restart without resync bucket=%q want post", got)
+	}
+	kill1Fault := &common.FaultRecord{
+		FaultType:       "kill1",
+		ActualStopTsMs:  int64ptr(stop),
+		ActualStartTsMs: int64ptr(start),
+	}
+	if got := classifyWindow(ev, int64ptr(testTraceStart), testTraceStart+90000, kill1Fault); got != "fault" {
+		t.Fatalf("kill1 at restart bucket=%q want fault", got)
+	}
+}
+
 func TestRejectedExtendsDrain(t *testing.T) {
 	fx := validFixture(t)
 	windowEnd := testTraceStart + 20000
@@ -1014,23 +1053,34 @@ func TestKill2Validity(t *testing.T) {
 
 	t.Run("zero overlap evidence invalid", func(t *testing.T) {
 		fx := kill2Fixture(t)
-		fx.trace[2].ScheduledOffsetMs = 1000
-		fx.raw[2].ScheduledOffsetMs = 1000
-		fx.raw[2].SubmitTsMs = testTraceStart + 1005
-		fx.raw[2].ObserveTsMs = fx.raw[2].SubmitTsMs + 1000
-		fx.trace[3].ScheduledOffsetMs = 80000
-		fx.raw[3].ScheduledOffsetMs = 80000
-		fx.raw[3].SubmitTsMs = testTraceStart + 80005
-		fx.raw[3].ObserveTsMs = fx.raw[3].SubmitTsMs + 1000
+		fx.raw[2].SubmitTsMs = testTraceStart + 72005
+		fx.raw[2].ObserveTsMs = fx.raw[2].SubmitTsMs + 10
+		fx.raw[3].SubmitTsMs = testTraceStart + 72015
+		fx.raw[3].ObserveTsMs = fx.raw[3].SubmitTsMs + 10
 		opts := writeFixture(t, fx)
 		summary, err := Compute(opts)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if summary.Valid {
-			t.Fatal("want invalid for zero overlap evidence")
+			t.Fatal("want invalid for scheduled-only overlap with zero actual submissions in fault window")
 		}
 		assertReason(t, summary, "fault_overlap_tx_count_zero")
+	})
+
+	t.Run("rejected and invalid_mvcc inside outage invalid", func(t *testing.T) {
+		fx := kill2Fixture(t)
+		fx.raw[2].Status = "invalid_mvcc"
+		fx.raw[3].Status = "rejected"
+		opts := writeFixture(t, fx)
+		summary, err := Compute(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if summary.Valid {
+			t.Fatal("want invalid when rejected/invalid_mvcc occur inside outage window")
+		}
+		assertReason(t, summary, "kill2_outage_disallowed_outcome")
 	})
 
 	t.Run("insufficient separated survivor samples invalid", func(t *testing.T) {

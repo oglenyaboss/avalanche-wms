@@ -153,7 +153,7 @@ func maxBlockStallMsWindowed(rows []common.NodeMetricRow, windowStartMs, windowE
 	sort.SliceStable(series, func(i, j int) bool { return series[i].TsMs < series[j].TsMs })
 	firstTs := series[0].TsMs
 	lastTs := series[len(series)-1].TsMs
-	if lastTs < windowStartMs || firstTs > windowEndMs {
+	if lastTs == firstTs || lastTs < windowStartMs || firstTs > windowEndMs {
 		return 0, false
 	}
 	clip := func(startMs, endMs int64) int64 {
@@ -545,9 +545,9 @@ func classifyWindow(ev common.RawEvent, traceStartMs *int64, windowEndMs int64, 
 	if fault != nil && fault.ActualStopTsMs != nil && fault.ActualStartTsMs != nil {
 		stopMs := *fault.ActualStopTsMs
 		startMs := *fault.ActualStartTsMs
-		isKill2Window := fault.FaultType == "kill2" && fault.ResyncTsMs != nil
+		isKill2Window := fault.FaultType == "kill2"
 		postBoundaryMs := startMs
-		if isKill2Window {
+		if isKill2Window && fault.ResyncTsMs != nil {
 			postBoundaryMs = *fault.ResyncTsMs
 		}
 		switch {
@@ -892,8 +892,10 @@ func ComputeDetailed(opts Options) (Result, error) {
 					addReason("kill2_pre_outage_errors")
 				case scheduled > hi:
 					addReason("kill2_post_outage_errors")
-				default:
+				case ev.Status == "timeout" || ev.Status == "error":
 					lost++
+				default:
+					addReason("kill2_outage_disallowed_outcome")
 				}
 			}
 		}
@@ -955,20 +957,7 @@ func ComputeDetailed(opts Options) (Result, error) {
 			}
 		}
 		if isKill2 {
-			kill2Overlap := overlap
-			if fault != nil && fault.ActualStopTsMs != nil && fault.ActualStartTsMs != nil && manifest.TraceStartTsMs != nil {
-				var planned int64
-				for _, action := range timedTraceByID {
-					scheduled := *manifest.TraceStartTsMs + action.ScheduledOffsetMs
-					if scheduled >= *fault.ActualStopTsMs && scheduled <= *fault.ActualStartTsMs {
-						planned++
-					}
-				}
-				if planned > kill2Overlap {
-					kill2Overlap = planned
-				}
-			}
-			checkKill2Fault(fault, manifest, kill2Overlap, expectedOffset, expectedDuration, opts, addReason)
+			checkKill2Fault(fault, manifest, overlap, expectedOffset, expectedDuration, opts, addReason)
 		}
 		if isKill1 {
 			checkKill1Fault(fault, manifest, overlap, expectedOffset, expectedDuration, opts, addReason)
