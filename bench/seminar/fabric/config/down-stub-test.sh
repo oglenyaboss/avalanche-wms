@@ -13,12 +13,46 @@ mkdir -p "$TMP/bin" "$TMP/runtime/logs"
 export STUB_LOG="$TMP/docker-calls.log"
 export STUB_COMPOSE_DOWN_RC="${STUB_COMPOSE_DOWN_RC:-0}"
 export STUB_NETWORK_RM_RC="${STUB_NETWORK_RM_RC:-0}"
+export STUB_STATE="$TMP/stub-state"
+mkdir -p "$STUB_STATE/present" "$STUB_STATE/pull_fail"
 : > "$STUB_LOG"
 
 cat > "$TMP/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "docker $*" >> "$STUB_LOG"
+san_img() { printf '%s' "$1" | tr '/:' '__'; }
 case "$1 $2" in
+    "image inspect")
+        img="${@: -1}"
+        if [ -e "$STUB_STATE/present/$(san_img "$img")" ]; then
+            case " $* " in
+                *" -f "*) echo "sha256:stub-$(san_img "$img")" ;;
+                *) echo "[{stub inspect ok}]" ;;
+            esac
+            exit 0
+        fi
+        exit 1 ;;
+    "pull"* )
+        img="$2"
+        if [ -e "$STUB_STATE/pull_fail/$(san_img "$img")" ]; then
+            echo "failed to do request: Head https://registry-1.docker.io/v2/hyperledger/fabric-peer/manifests/3.1.5: EOF" >&2
+            exit 1
+        fi
+        mkdir -p "$STUB_STATE/present"
+        : > "$STUB_STATE/present/$(san_img "$img")"
+        echo "pulled $img"
+        exit 0 ;;
+    "build"* )
+        img=""; prev=""
+        for a in "$@"; do
+            [ "$prev" = "-t" ] && img="$a"
+            prev="$a"
+        done
+        if [ -n "$img" ]; then
+            mkdir -p "$STUB_STATE/present"
+            : > "$STUB_STATE/present/$(san_img "$img")"
+        fi
+        exit 0 ;;
     "images -q")
         echo "img123"; exit 0 ;;
     "ps -aq")
@@ -90,5 +124,88 @@ if grep -q "compose" "$STUB_LOG"; then
     fail "fabric_up must not touch docker compose on config mismatch (F20)"
 fi
 echo "PASS F20: non-fixed FABRIC_CHANNEL_ID rejected rc=3 before docker"
+
+# ---------------------------------------------------------------- pull images (R1)
+# Stub-state helpers: presence files model the local image cache; pull_fail
+# models a registry outage (e.g. EOF).
+san_img() { printf '%s' "$1" | tr '/:' '__'; }
+clear_pull_state() {
+    rm -rf "$STUB_STATE"
+    mkdir -p "$STUB_STATE/present" "$STUB_STATE/pull_fail"
+}
+mark_present() { mkdir -p "$STUB_STATE/present"; : > "$STUB_STATE/present/$(san_img "$1")"; }
+mark_absent() { rm -f "$STUB_STATE/present/$(san_img "$1")"; }
+mark_pull_fail() { mkdir -p "$STUB_STATE/pull_fail"; : > "$STUB_STATE/pull_fail/$(san_img "$1")"; }
+count_pulls() { grep -c '^docker pull ' "$STUB_LOG" || true; }
+
+PEER_IMG="hyperledger/fabric-peer:3.1.5"
+ORDERER_IMG="hyperledger/fabric-orderer:3.1.5"
+CCENV_IMG="hyperledger/fabric-ccenv:3.1.5"
+FABRIC_NETEM=0
+
+# Warm cache + registry unavailable -> zero pulls, IDs logged, rc 0.
+clear_pull_state
+mark_present "$PEER_IMG"; mark_present "$ORDERER_IMG"; mark_present "$CCENV_IMG"
+mark_pull_fail "$PEER_IMG"; mark_pull_fail "$ORDERER_IMG"; mark_pull_fail "$CCENV_IMG"
+: > "$STUB_LOG"
+_fabric_pull_images 2>"$TMP/pull-warm.log"; rc=$?
+[ "$rc" -eq 0 ] || fail "warm-cache pull must succeed without registry, got rc=$rc"
+[ "$(count_pulls)" = "0" ] || fail "warm-cache must make zero pulls, log=$(cat "$STUB_LOG")"
+grep -q "image ${PEER_IMG} id=sha256:stub-" "$TMP/pull-warm.log" || fail "warm peer image name+ID not logged: $(cat "$TMP/pull-warm.log")"
+grep -q "image ${ORDERER_IMG} id=sha256:stub-" "$TMP/pull-warm.log" || fail "warm orderer image name+ID not logged"
+grep -q "image ${CCENV_IMG} id=sha256:stub-" "$TMP/pull-warm.log" || fail "warm ccenv image name+ID not logged"
+echo "PASS R1a: warm cache + registry fail -> zero pulls, image IDs logged"
+
+# Cold: exactly the missing image is pulled once and verified by ID.
+clear_pull_state
+mark_present "$PEER_IMG"; mark_present "$CCENV_IMG"
+: > "$STUB_LOG"
+_fabric_pull_images 2>"$TMP/pull-cold.log"; rc=$?
+[ "$rc" -eq 0 ] || fail "cold missing-orderer pull must succeed, got rc=$rc"
+[ "$(count_pulls)" = "1" ] || fail "cold pull must pull exactly once, log=$(cat "$STUB_LOG")"
+grep -q "^docker pull ${ORDERER_IMG}$" "$STUB_LOG" || fail "cold pull must pull orderer only, log=$(cat "$STUB_LOG")"
+grep -q "image ${ORDERER_IMG} id=sha256:stub-" "$TMP/pull-cold.log" || fail "pulled orderer ID not verified/logged: $(cat "$TMP/pull-cold.log")"
+echo "PASS R1b: cold missing image pulled once and verified by ID"
+
+# Custom ccenv tag via FABRIC_CCENV_IMAGE is preserved (pull uses it).
+clear_pull_state
+mark_present "$PEER_IMG"; mark_present "$ORDERER_IMG"
+FABRIC_CCENV_IMAGE="example.com/custom-ccenv:9.9"
+: > "$STUB_LOG"
+_fabric_pull_images 2>"$TMP/pull-ccenv.log"; rc=$?
+FABRIC_CCENV_IMAGE="$CCENV_IMG"
+[ "$rc" -eq 0 ] || fail "custom ccenv pull must succeed, got rc=$rc"
+grep -q "^docker pull example.com/custom-ccenv:9.9$" "$STUB_LOG" || fail "custom ccenv tag not pulled, log=$(cat "$STUB_LOG")"
+grep -q "image example.com/custom-ccenv:9.9 id=sha256:stub-" "$TMP/pull-ccenv.log" || fail "custom ccenv ID not logged"
+echo "PASS R1c: FABRIC_CCENV_IMAGE tag preserved"
+
+# Cold + pull failure -> nonzero after exactly ONE pull; log names the
+# failing image + operation and retains the simulated registry EOF cause.
+clear_pull_state
+mark_pull_fail "$PEER_IMG"
+: > "$STUB_LOG"
+_fabric_pull_images 2>"$TMP/pull-fail.log"; rc=$?
+[ "$rc" -ne 0 ] || fail "cold pull failure must return nonzero"
+[ "$(count_pulls)" = "1" ] || fail "cold pull must be exactly one pull, got $(count_pulls) log=$(cat "$STUB_LOG")"
+grep -q "image pull failed image=${PEER_IMG}" "$TMP/pull-fail.log" || fail "pull failure log must name failing image + operation: $(cat "$TMP/pull-fail.log")"
+grep -q "EOF" "$TMP/pull-fail.log" || fail "pull failure log must retain registry EOF cause: $(cat "$TMP/pull-fail.log")"
+echo "PASS R1d: absent image + pull failure -> one pull, image/operation + EOF logged, rc nonzero"
+
+# Netem image build stays conditional (unchanged behavior).
+clear_pull_state
+mark_present "$PEER_IMG"; mark_present "$ORDERER_IMG"; mark_present "$CCENV_IMG"
+FABRIC_NETEM=1
+: > "$STUB_LOG"
+_fabric_pull_images 2>"$TMP/pull-netem.log"; rc=$?
+[ "$rc" -eq 0 ] || fail "netem-absent pull must succeed via build, got rc=$rc"
+grep -q '^docker build .*seminar-fabric-netem:3.1.5' "$STUB_LOG" || fail "netem absent must trigger build, log=$(cat "$STUB_LOG")"
+: > "$STUB_LOG"
+_fabric_pull_images 2>/dev/null; rc=$?
+[ "$rc" -eq 0 ] || fail "netem-present pull must succeed, got rc=$rc"
+if grep -q '^docker build ' "$STUB_LOG"; then
+    fail "netem present must not rebuild, log=$(cat "$STUB_LOG")"
+fi
+FABRIC_NETEM=0
+echo "PASS R1e: netem build only when image absent (unchanged)"
 
 echo "ALL PASS"

@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,9 +30,21 @@ func (fakeID) Credentials() []byte {
 
 type gatewayStub struct {
 	grpc.ClientConnInterface
-	mode    string
-	ids     []string
-	gstatus int
+	mu             sync.Mutex
+	mode           string
+	ids            []string
+	gstatus        int
+	endorseCalls   int
+	endorseFailAt  map[int]bool
+	endorseErrCode codes.Code
+	endorseErrMsg  string
+	endorsePayload []byte
+	submitFail     bool
+	submitErrCode  codes.Code
+	submitErrMsg   string
+	commitFail     bool
+	commitErrCode  codes.Code
+	commitErrMsg   string
 }
 
 func stubPack(m proto.Message) []byte {
@@ -45,25 +58,51 @@ func stubPack(m proto.Message) []byte {
 func (s *gatewayStub) Invoke(ctx context.Context, method string, in, out any, opts ...grpc.CallOption) error {
 	switch {
 	case hasSuffix(method, "/Endorse"):
-		if s.mode == "endorse-deadline" {
+		s.mu.Lock()
+		s.endorseCalls++
+		call := s.endorseCalls
+		failAt := s.endorseFailAt[call]
+		code, msg, payload := s.endorseErrCode, s.endorseErrMsg, s.endorsePayload
+		mode := s.mode
+		s.mu.Unlock()
+		if failAt {
+			return status.Error(code, msg)
+		}
+		if mode == "endorse-deadline" {
 			return status.Error(codes.DeadlineExceeded, "endorse expired")
 		}
-		r := stubPack(&peer.ChaincodeAction{Response: &peer.Response{Payload: []byte(`{"status":"applied"}`)}})
+		if len(payload) == 0 {
+			payload = []byte(`{"status":"applied"}`)
+		}
+		r := stubPack(&peer.ChaincodeAction{Response: &peer.Response{Payload: payload}})
 		a := stubPack(&peer.ChaincodeActionPayload{Action: &peer.ChaincodeEndorsedAction{ProposalResponsePayload: stubPack(&peer.ProposalResponsePayload{Extension: r})}})
 		d := stubPack(&peer.Transaction{Actions: []*peer.TransactionAction{{Payload: a}}})
 		out.(*gateway.EndorseResponse).PreparedTransaction = &common.Envelope{Payload: stubPack(&common.Payload{Data: d})}
 	case hasSuffix(method, "/Submit"):
+		s.mu.Lock()
 		s.ids = append(s.ids, in.(*gateway.SubmitRequest).TransactionId)
-		if s.mode == "small-budget" {
+		submitFail, scode, smsg, mode := s.submitFail, s.submitErrCode, s.submitErrMsg, s.mode
+		s.mu.Unlock()
+		if submitFail {
+			return status.Error(scode, smsg)
+		}
+		if mode == "small-budget" {
 			<-ctx.Done()
 			return status.Error(codes.DeadlineExceeded, "submit expired")
 		}
 	case hasSuffix(method, "/CommitStatus"):
+		s.mu.Lock()
 		s.gstatus++
-		if s.mode == "deny" {
+		gs := s.gstatus
+		commitFail, ccode, cmsg, mode := s.commitFail, s.commitErrCode, s.commitErrMsg, s.mode
+		s.mu.Unlock()
+		if commitFail {
+			return status.Error(ccode, cmsg)
+		}
+		if mode == "deny" {
 			return status.Error(codes.PermissionDenied, "forbidden")
 		}
-		if s.mode == "slow" && s.gstatus == 1 {
+		if mode == "slow" && gs == 1 {
 			return status.Error(codes.DeadlineExceeded, "late status")
 		}
 		out.(*gateway.CommitStatusResponse).Result = peer.TxValidationCode_VALID

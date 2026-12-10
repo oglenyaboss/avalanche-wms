@@ -114,10 +114,31 @@ _fabric_wait_probe() {
     return 1
 }
 
+_fabric_image_id() {
+    docker image inspect -f '{{.Id}}' "$1" 2>/dev/null
+}
+
+_fabric_ensure_image() {
+    local image="$1" id=""
+    id="$(_fabric_image_id "$image")" || id=""
+    if [ -z "$id" ]; then
+        if ! docker pull "$image"; then
+            _fabric_log "image pull failed image=${image}"
+            return 1
+        fi
+        id="$(_fabric_image_id "$image")" || id=""
+        if [ -z "$id" ]; then
+            _fabric_log "image inspect-after-pull failed image=${image}"
+            return 1
+        fi
+    fi
+    _fabric_log "image ${image} id=${id}"
+}
+
 _fabric_pull_images() {
-    docker pull hyperledger/fabric-peer:3.1.5 >/dev/null || return 1
-    docker pull hyperledger/fabric-orderer:3.1.5 >/dev/null || return 1
-    docker pull "$FABRIC_CCENV_IMAGE" >/dev/null || return 1
+    _fabric_ensure_image hyperledger/fabric-peer:3.1.5 || return 1
+    _fabric_ensure_image hyperledger/fabric-orderer:3.1.5 || return 1
+    _fabric_ensure_image "$FABRIC_CCENV_IMAGE" || return 1
     if [ "$FABRIC_NETEM" = 1 ]; then
         if ! docker image inspect "$FABRIC_NETEM_IMAGE" >/dev/null 2>&1; then
             docker build -f "${FABRIC_DIR}/tools/netem.Dockerfile" \
