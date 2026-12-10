@@ -1,0 +1,31 @@
+{
+  "fault_type": "kill2",
+  "target_node": "v2-avalanche-snow32-kill2-n4-rep2-9722520daa04-val3",
+  "target_role": "validator",
+  "signal_ts_ms": 1796932588970,
+  "actual_stop_ts_ms": 1796932589572,
+  "observed_loss_ts_ms": 1796932589572,
+  "actual_start_ts_ms": 1796932619743,
+  "resync_ts_ms": 1796932624808,
+  "overlap_tx_count": 121,
+  "netem_rtt_before_ms": null,
+  "netem_rtt_during_ms": null,
+  "netem_rtt_after_ms": null,
+  "target_nodes": [
+    "val3",
+    "val4"
+  ],
+  "target_containers": [
+    "v2-avalanche-snow32-kill2-n4-rep2-9722520daa04-val3",
+    "v2-avalanche-snow32-kill2-n4-rep2-9722520daa04-val4"
+  ],
+  "restarted_nodes": [
+    "val3"
+  ],
+  "kept_down_nodes": [
+    "val4"
+  ],
+  "recovery_start_ts_ms": 1796932619743,
+  "kept_down_confirmed": true,
+  "target_errors": {}
+}

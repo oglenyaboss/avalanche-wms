@@ -1,0 +1,39 @@
+{
+  "schema_version": "v1",
+  "profile": "snow43",
+  "mode": "baseline",
+  "repeat": 2,
+  "valid": true,
+  "invalid_reasons": [],
+  "expected_actions": 360,
+  "unique_submitted": 360,
+  "applied": 360,
+  "rejected": 0,
+  "invalid_mvcc": 0,
+  "timeouts": 0,
+  "errors": 0,
+  "latency_submit_to_observe_ms": {
+    "p50": 1024,
+    "p95": 2040,
+    "p99": 2044
+  },
+  "latency_schedule_to_observe_ms": {
+    "p50": 1028,
+    "p95": 2043,
+    "p99": 2046
+  },
+  "max_block_stall_sec": 2.019,
+  "drain_sec": 1.781,
+  "drain_cutoff_sec": 120,
+  "window_breakdown": {
+    "pre": {
+      "applied": 360,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 0,
+      "errors": 0
+    }
+  },
+  "polls_per_block": 20.651162790697676,
+  "schedule_skew_count": 0
+}

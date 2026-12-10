@@ -1,0 +1,7 @@
+{
+  "cell_id": "exp_c/besu-qbft/n10/kill1/rep-1",
+  "status": "skipped_guard",
+  "reason": "skipped_host_cpu_bound",
+  "interrupted_in_flight": false,
+  "updated_at_unix": 1796941397
+}

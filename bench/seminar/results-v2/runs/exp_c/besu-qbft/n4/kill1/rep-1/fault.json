@@ -1,0 +1,14 @@
+{
+  "fault_type": "kill1",
+  "target_node": "v2-besu-qbft-kill1-n4-rep1-117ed6901f10-val4",
+  "target_role": "validator",
+  "signal_ts_ms": 1796934421239,
+  "actual_stop_ts_ms": 1796934421421,
+  "observed_loss_ts_ms": 1796934421426,
+  "actual_start_ts_ms": 1796934451527,
+  "resync_ts_ms": 1796934456789,
+  "overlap_tx_count": null,
+  "netem_rtt_before_ms": null,
+  "netem_rtt_during_ms": null,
+  "netem_rtt_after_ms": null
+}

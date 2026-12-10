@@ -1,0 +1,21 @@
+{
+  "fault_type": "kill2",
+  "target_node": "v2-fabric-raft-kill2-n4-rep1-b7aef4bd8134-orderer1-1",
+  "target_role": "orderer-quorum",
+  "signal_ts_ms": 1796932135448,
+  "actual_stop_ts_ms": 1796932136225,
+  "observed_loss_ts_ms": 1796932136225,
+  "actual_start_ts_ms": 1796932166348,
+  "resync_ts_ms": 1796932178197,
+  "overlap_tx_count": null,
+  "netem_rtt_before_ms": null,
+  "netem_rtt_during_ms": null,
+  "netem_rtt_after_ms": null,
+  "target_nodes": ["orderer1","orderer3"],
+  "target_containers": ["v2-fabric-raft-kill2-n4-rep1-b7aef4bd8134-orderer1-1","v2-fabric-raft-kill2-n4-rep1-b7aef4bd8134-orderer3-1"],
+  "restarted_nodes": ["orderer1"],
+  "kept_down_nodes": ["orderer3"],
+  "recovery_start_ts_ms": 1796932166348,
+  "kept_down_confirmed": true,
+  "target_errors": {}
+}
