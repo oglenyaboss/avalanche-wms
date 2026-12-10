@@ -277,6 +277,28 @@ func (g *gatewayFabricClient) SubmitAction(ctx context.Context, actionJSON strin
 	}
 
 	backoff := commitStatusBackoffInitial
+	// firstTransient is the earliest actionable transient status. A later
+	// StatusWithContext call that itself expires with the caller context
+	// must not overwrite it with a bare deadline: the earlier status
+	// (e.g. Unavailable because the peer went down) is the evidence.
+	var firstTransient error
+	commitCtxErr := func(current error) error {
+		cerr := ctx.Err()
+		switch {
+		case firstTransient != nil && cerr != nil && current != nil && current != firstTransient:
+			return fmt.Errorf("%w; %w; %w", firstTransient, current, cerr)
+		case firstTransient != nil && cerr != nil:
+			return fmt.Errorf("%w; %w", firstTransient, cerr)
+		case firstTransient != nil:
+			return firstTransient
+		case current != nil && cerr != nil:
+			return fmt.Errorf("%w; %w", current, cerr)
+		case current != nil:
+			return current
+		default:
+			return cerr
+		}
+	}
 	for {
 		status, serr := commit.StatusWithContext(ctx)
 		if serr == nil {
@@ -287,18 +309,25 @@ func (g *gatewayFabricClient) SubmitAction(ctx context.Context, actionJSON strin
 			}
 			return res, nil
 		}
-		if ctx.Err() != nil {
-			return res, &phaseError{phase: "commit_status", err: ctx.Err()}
-		}
 		if isDefinitiveStatusErr(serr) {
 			return res, &phaseError{phase: "commit_status", err: serr}
+		}
+		// A status call expiring together with the caller context carries
+		// no new information: keep the earlier transient as evidence and
+		// attach this call's error only as context.
+		expiredWithCtx := ctx.Err() != nil && isTimeoutErr(serr)
+		if firstTransient == nil || !expiredWithCtx {
+			firstTransient = serr
+		}
+		if ctx.Err() != nil {
+			return res, &phaseError{phase: "commit_status", err: commitCtxErr(serr)}
 		}
 		// Transient (server-side deadline while the tx is still pending,
 		// Unavailable while a peer/orderer recovers, ...): re-poll the SAME
 		// txID after bounded backoff. Never rebroadcast.
 		select {
 		case <-ctx.Done():
-			return res, &phaseError{phase: "commit_status", err: ctx.Err()}
+			return res, &phaseError{phase: "commit_status", err: commitCtxErr(nil)}
 		case <-time.After(backoff):
 		}
 		backoff *= 2

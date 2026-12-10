@@ -470,3 +470,118 @@ func readRawEvents(t *testing.T, outDir string) []RawEvent {
 	}
 	return events
 }
+
+// grpcErrClient fails one phase with a full gRPC error string.
+type grpcErrClient struct {
+	fakeClient
+	failPhase string
+	err       error
+}
+
+func (c *grpcErrClient) SubmitAction(ctx context.Context, input string, onBroadcast func(txID string, broadcastTsMs int64)) (TxResult, error) {
+	var a TraceAction
+	_ = json.Unmarshal([]byte(input), &a)
+	if a.Phase == c.failPhase {
+		return TxResult{}, c.err
+	}
+	return c.fakeClient.SubmitAction(ctx, input, onBroadcast)
+}
+
+func TestWarmupGRPCErrorPreservedNoRawEvents(t *testing.T) {
+	dir := t.TempDir()
+	traceDir := filepath.Join(dir, "trace")
+	outDir := filepath.Join(dir, "out")
+	writeTestTrace(t, traceDir)
+	grpcErr := &phaseError{phase: "endorse", err: fmt.Errorf("rpc error: code = Unavailable desc = peer down")}
+	fake := &grpcErrClient{fakeClient: fakeClient{outDir: outDir}, failPhase: "warmup", err: grpcErr}
+	cfg := Config{TraceDir: traceDir, OutDir: outDir, SubmitTimeout: 5 * time.Second, DrainTimeout: 5 * time.Second}
+	err := Run(context.Background(), cfg, fake)
+	if err == nil || !strings.Contains(err.Error(), "peer down") {
+		t.Fatalf("warmup error must preserve full gRPC text, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "endorse_error") {
+		t.Fatalf("warmup error must keep stable error_code endorse_error, got %v", err)
+	}
+	outcome := mapTxResult(TxResult{}, grpcErr)
+	if outcome.ErrorCode != "endorse_error" || !strings.Contains(outcome.ErrorMessage, "peer down") {
+		t.Fatalf("outcome=%+v want endorse_error with peer down message", outcome)
+	}
+	if _, serr := os.Stat(filepath.Join(outDir, "raw-events.jsonl")); !os.IsNotExist(serr) {
+		t.Fatalf("warmup failure must not create raw-events.jsonl (stat err=%v)", serr)
+	}
+}
+
+func TestTimedGRPCErrorInRawEvents(t *testing.T) {
+	dir := t.TempDir()
+	traceDir := filepath.Join(dir, "trace")
+	outDir := filepath.Join(dir, "out")
+	writeTestTrace(t, traceDir)
+	grpcErr := &phaseError{phase: "endorse", err: fmt.Errorf("rpc error: code = Unavailable desc = peer down")}
+	fake := &grpcErrClient{fakeClient: fakeClient{outDir: outDir}, failPhase: "timed", err: grpcErr}
+	cfg := Config{TraceDir: traceDir, OutDir: outDir, SubmitTimeout: 5 * time.Second, DrainTimeout: 5 * time.Second}
+	if err := Run(context.Background(), cfg, fake); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	byID := map[string]RawEvent{}
+	for _, ev := range readRawEvents(t, outDir) {
+		byID[ev.ActionID] = ev
+	}
+	t1, ok := byID["t1"]
+	if !ok {
+		t.Fatalf("missing t1 in %v", byID)
+	}
+	if t1.ErrorCode != "endorse_error" || !strings.Contains(t1.ErrorMessage, "peer down") {
+		t.Fatalf("t1=%+v want endorse_error + peer down error_message", t1)
+	}
+}
+
+// drainTransientClient broadcasts, waits for the drain context to
+// expire (giving the sweep time to finalize), then reports its actual
+// transient gRPC error. The sweep's generic ctx message must not win.
+type drainTransientClient struct {
+	fakeClient
+}
+
+func (d *drainTransientClient) SubmitAction(ctx context.Context, input string, onBroadcast func(txID string, broadcastTsMs int64)) (TxResult, error) {
+	var a TraceAction
+	_ = json.Unmarshal([]byte(input), &a)
+	if a.Phase != "timed" {
+		return d.fakeClient.SubmitAction(ctx, input, onBroadcast)
+	}
+	if onBroadcast != nil {
+		onBroadcast("already-sent-"+a.ActionID, time.Now().UnixMilli())
+	}
+	<-ctx.Done()
+	time.Sleep(50 * time.Millisecond)
+	return TxResult{TxID: "already-sent-" + a.ActionID, Broadcast: true, BroadcastTsMs: time.Now().UnixMilli()},
+		&phaseError{phase: "commit_status", err: fmt.Errorf("%w; %w", status.Error(codes.Unavailable, "peer down transient"), ctx.Err())}
+}
+
+func TestDrainSweepPreservesWorkerTransientMessage(t *testing.T) {
+	dir := t.TempDir()
+	traceDir := filepath.Join(dir, "trace")
+	outDir := filepath.Join(dir, "out")
+	writeTestTrace(t, traceDir)
+	fake := &drainTransientClient{fakeClient{outDir: outDir}}
+	cfg := Config{TraceDir: traceDir, OutDir: outDir, DrainTimeout: 30 * time.Millisecond}
+	if err := Run(context.Background(), cfg, fake); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	byID := map[string]RawEvent{}
+	for _, ev := range readRawEvents(t, outDir) {
+		byID[ev.ActionID] = ev
+	}
+	t1, ok := byID["t1"]
+	if !ok {
+		t.Fatalf("missing t1 in %v", byID)
+	}
+	if t1.ErrorCode != "commit_status_timeout" {
+		t.Fatalf("t1 outcome=%+v want commit_status_timeout", t1)
+	}
+	if !strings.Contains(t1.ErrorMessage, "peer down transient") {
+		t.Fatalf("t1 error_message=%q lost worker transient (sweep generic won)", t1.ErrorMessage)
+	}
+	if t1.SubmitTsMs <= 0 || t1.TxHash != "already-sent-t1" {
+		t.Fatalf("t1 broadcast evidence lost: %+v", t1)
+	}
+}

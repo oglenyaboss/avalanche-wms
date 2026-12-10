@@ -41,6 +41,8 @@ FABRIC_CHAINCODE_LABEL="${FABRIC_CHAINCODE_LABEL:-seminar_1.0}"
 FABRIC_ENDORSEMENT_POLICY="${FABRIC_ENDORSEMENT_POLICY:-OutOf(3, 'Org1MSP.peer', 'Org2MSP.peer', 'Org3MSP.peer', 'Org4MSP.peer')}"
 FABRIC_WAIT_TIMEOUT="${FABRIC_WAIT_TIMEOUT:-300}"
 FABRIC_NETEM="${FABRIC_NETEM:-0}"
+FABRIC_ORDERERS="${FABRIC_ORDERERS:-4}"
+FABRIC_BATCH_TIMEOUT="${FABRIC_BATCH_TIMEOUT:-2s}"
 FABRIC_ORDERER_ENDPOINT="orderer1.org1.example.com:7050"
 
 # The benchmark contract fixes these values; runtime metadata must never
@@ -51,6 +53,11 @@ _fabric_validate_fixed() {
         || [ "$FABRIC_ENDORSEMENT_POLICY" != "OutOf(3, 'Org1MSP.peer', 'Org2MSP.peer', 'Org3MSP.peer', 'Org4MSP.peer')" ]; then
         echo "CONFIG_MISMATCH channel=${FABRIC_CHANNEL_ID} chaincode=${FABRIC_CHAINCODE_NAME} version=${FABRIC_CHAINCODE_VERSION} label=${FABRIC_CHAINCODE_LABEL} policy=${FABRIC_ENDORSEMENT_POLICY}" >&2
         return 1
+    fi
+    case "$FABRIC_ORDERERS" in 4|7) ;; *)
+        echo "CONFIG_MISMATCH orderers=${FABRIC_ORDERERS} want 4|7" >&2; return 1 ;; esac
+    if ! printf '%s' "$FABRIC_BATCH_TIMEOUT" | grep -Eq '^[1-9][0-9]*(ms|s)$'; then
+        echo "CONFIG_MISMATCH batch_timeout=${FABRIC_BATCH_TIMEOUT}" >&2; return 1
     fi
     return 0
 }
@@ -70,10 +77,195 @@ _fabric_abs() {
     (cd "$1" && pwd)
 }
 
+# Render RUNTIME copies of crypto-config.yaml / configtx.yaml /
+# compose.generated.yaml for 1..$FABRIC_ORDERERS orderers
+# (Org1OrdererOrg..OrgNOrdererOrg, ordererN.orgN.example.com, BFT IDs
+# 1..N, BatchTimeout=$FABRIC_BATCH_TIMEOUT under &OrdererDefaults;
+# SmartBFT RequestBatchMaxInterval stays 200ms). Peers Org1..Org4 and
+# OutOf(3) endorsement are unchanged. Tracked configs are never edited.
+_fabric_render_runtime_configs() {
+    local runtime="$1"
+    python3 - "$FABRIC_DIR" "$runtime" "$FABRIC_ORDERERS" "$FABRIC_BATCH_TIMEOUT" <<'PYEOF' || { echo "CONFIG_GENESIS_FAILED render runtime configs" >&2; return 3; }
+import re, sys
+fabric_dir, runtime, n_orderers, batch_timeout = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+assert n_orderers in (4, 7), n_orderers
+assert re.fullmatch(r"[1-9][0-9]*(ms|s)", batch_timeout), batch_timeout
+extra = list(range(5, n_orderers + 1))
+
+def read(p):
+    return open(p).read()
+def write(p, text):
+    open(p, "w").write(text)
+
+# --- crypto-config.yaml: append Org5..OrgN OrdererOrgs ---
+crypto = read(f"{fabric_dir}/config/crypto-config.yaml")
+for n in extra:
+    crypto += (
+        f"  - Name: Org{n}Orderer\n"
+        f"    EnableNodeOUs: true\n"
+        f"    Domain: org{n}.example.com\n"
+        f"    Specs:\n"
+        f"      - Hostname: orderer{n}\n"
+        f"    Users:\n"
+        f"      Count: 1\n"
+    )
+write(f"{runtime}/crypto-config.yaml", crypto)
+
+# --- configtx.yaml ---
+lines = read(f"{fabric_dir}/config/configtx.yaml").splitlines()
+for i, l in enumerate(lines):
+    if re.match(r"^  BatchTimeout: ", l):
+        lines[i] = f"  BatchTimeout: {batch_timeout}"
+        break
+else:
+    raise SystemExit("configtx render: BatchTimeout line not found")
+
+if extra:
+    # Orderer org definitions, inserted before the first peer org (&Org1).
+    idx = next(i for i, l in enumerate(lines) if l.startswith("  - &Org1"))
+    defs = []
+    for n in extra:
+        defs += [
+            f"  - &Org{n}OrdererOrg",
+            f"    Name: Org{n}Orderer",
+            f"    ID: Org{n}OrdererMSP",
+            f"    MSPDir: crypto-config/ordererOrganizations/org{n}.example.com/msp",
+            f"    Policies: &Org{n}OrdererOrgPolicies",
+            "      Readers:",
+            "        Type: Signature",
+            f"        Rule: \"OR('Org{n}OrdererMSP.member')\"",
+            "      Writers:",
+            "        Type: Signature",
+            f"        Rule: \"OR('Org{n}OrdererMSP.member')\"",
+            "      Admins:",
+            "        Type: Signature",
+            f"        Rule: \"OR('Org{n}OrdererMSP.admin')\"",
+            "      Endorsement:",
+            "        Type: Signature",
+            f"        Rule: \"OR('Org{n}OrdererMSP.member')\"",
+            "    OrdererEndpoints:",
+            f"      - \"orderer{n}.org{n}.example.com:7050\"",
+            "",
+        ]
+    lines[idx:idx] = defs
+
+    # Peer org OrdererEndpoints: extend each peer org's list to all N.
+    out, in_peer, inserted = [], False, False
+    for l in lines:
+        out.append(l)
+        if l.startswith("  - &Org"):
+            in_peer = "OrdererOrg" not in l
+            inserted = False
+        elif l.startswith("Capabilities:"):
+            in_peer = False
+        if in_peer and not inserted and l.strip() == '- "orderer4.org4.example.com:7050"':
+            for n in extra:
+                out.append(f'      - "orderer{n}.org{n}.example.com:7050"')
+            inserted = True
+    lines = out
+
+    # EtcdRaft Consenters: append entries 5..N after the orderer4 entry.
+    out, in_raft, pending = [], False, False
+    for l in lines:
+        out.append(l)
+        if l.strip() == "EtcdRaft:":
+            in_raft = True
+        elif l.startswith("    Options:"):
+            in_raft = False
+        if in_raft and l.strip().startswith("- Host: orderer4.org4.example.com"):
+            pending = True
+        elif pending and "ServerTLSCert:" in l:
+            for n in extra:
+                cert = f"crypto-config/ordererOrganizations/org{n}.example.com/orderers/orderer{n}.org{n}.example.com/tls/server.crt"
+                out += [
+                    f"      - Host: orderer{n}.org{n}.example.com",
+                    "        Port: 7050",
+                    f"        ClientTLSCert: {cert}",
+                    f"        ServerTLSCert: {cert}",
+                ]
+            pending = False
+    lines = out
+
+    # SmartBFT ConsenterMapping: append IDs 5..N after the ID 4 entry.
+    out, in_map, pending = [], False, False
+    for l in lines:
+        out.append(l)
+        if l.strip() == "ConsenterMapping:":
+            in_map = True
+        elif l.strip() == "SmartBFT:":
+            in_map = False
+        if in_map and l.strip() == "- ID: 4":
+            pending = True
+        elif pending and "ServerTLSCert:" in l:
+            for n in extra:
+                base = f"crypto-config/ordererOrganizations/org{n}.example.com/orderers/orderer{n}.org{n}.example.com"
+                out += [
+                    f"        - ID: {n}",
+                    f"          Host: orderer{n}.org{n}.example.com",
+                    "          Port: 7050",
+                    f"          MSPID: Org{n}OrdererMSP",
+                    f"          Identity: {base}/msp/signcerts/orderer{n}.org{n}.example.com-cert.pem",
+                    f"          ClientTLSCert: {base}/tls/server.crt",
+                    f"          ServerTLSCert: {base}/tls/server.crt",
+                ]
+            pending = False
+    lines = out
+
+    # Profiles: extend each Orderer Organizations list to all N.
+    out = []
+    for l in lines:
+        out.append(l)
+        if l.strip() == "- *Org4OrdererOrg":
+            indent = l[:len(l) - len(l.lstrip())]
+            for n in extra:
+                out.append(f"{indent}- *Org{n}OrdererOrg")
+    lines = out
+
+write(f"{runtime}/configtx.yaml", "\n".join(lines) + "\n")
+
+# --- compose.generated.yaml ---
+compose = read(f"{fabric_dir}/compose.yaml")
+if extra:
+    start = compose.index("\n  orderer4:\n") + 1
+    end = compose.index("\n  # Netem sidecar for orderer1:")
+    block4 = compose[start:end]
+    blocks = ""
+    for n in extra:
+        b = block4.replace("orderer4", f"orderer{n}").replace("org4", f"org{n}").replace("Org4OrdererMSP", f"Org{n}OrdererMSP")
+        blocks += b.rstrip("\n") + "\n\n"
+    compose = compose[:end] + "\n" + blocks.rstrip("\n") + compose[end:]
+    sidecars = ""
+    for n in extra:
+        sidecars += (
+            f"  # Netem sidecar for orderer{n}: shares orderer{n}'s network namespace so\n"
+            f"  # tc delay applies to ordering traffic. Profile \"netem\" only.\n"
+            f"  orderer{n}-netem:\n"
+            f"    image: ${{FABRIC_NETEM_IMAGE:-seminar-fabric-netem:3.1.5}}\n"
+            f"    container_name: ${{SEMINAR_PROJECT:-seminar-fabric}}-orderer{n}-netem\n"
+            "    profiles: [netem]\n"
+            f"    network_mode: service:orderer{n}\n"
+            "    cap_add: [NET_ADMIN]\n"
+            "    labels: *common-labels\n"
+            f"    depends_on: [orderer{n}]\n"
+            "    command: [\"sleep\", \"infinity\"]\n\n"
+        )
+    anchor = "\n\nnetworks:"
+    assert anchor in compose
+    compose = compose.replace(anchor, "\n" + sidecars.rstrip("\n") + anchor, 1)
+    vol_anchor = "  orderer4-data:\n    labels: *common-labels\n"
+    assert vol_anchor in compose
+    vols = "".join(f"  orderer{n}-data:\n    labels: *common-labels\n" for n in extra)
+    compose = compose.replace(vol_anchor, vol_anchor + vols, 1)
+write(f"{runtime}/compose.generated.yaml", compose)
+PYEOF
+}
+
 _fabric_compose() {
     local project="$1" runtime="$2"; shift 2
+    local compose_file="$FABRIC_COMPOSE"
+    [ -f "${runtime}/compose.generated.yaml" ] && compose_file="${runtime}/compose.generated.yaml"
     SEMINAR_PROJECT="$project" SEMINAR_RUNTIME_DIR="$runtime" FABRIC_NETEM_IMAGE="$FABRIC_NETEM_IMAGE" \
-        docker compose -p "$project" -f "$FABRIC_COMPOSE" "$@"
+        docker compose -p "$project" -f "$compose_file" "$@"
 }
 
 _fabric_tools() {
@@ -152,9 +344,9 @@ _fabric_pull_images() {
 # key files are ever copied (asserted in the generator).
 _fabric_build_public_roots() {
     local runtime="$1"
-    python3 - "$runtime" <<'PYEOF' || return 1
+    python3 - "$runtime" "$FABRIC_ORDERERS" <<'PYEOF' || return 1
 import glob, os, shutil, sys
-runtime = sys.argv[1]
+runtime, n_orderers = sys.argv[1], int(sys.argv[2])
 os.makedirs(os.path.join(runtime, "public-roots"), exist_ok=True)
 def one(src_glob, dest):
     files = sorted(glob.glob(src_glob))
@@ -168,6 +360,7 @@ for n in (1, 2, 3, 4):
     peer = os.path.join(runtime, "crypto-config/peerOrganizations", f"org{n}.example.com/msp")
     one(os.path.join(peer, "cacerts/*-cert.pem"), os.path.join(runtime, "public-roots", f"peer-org{n}", "ca.crt"))
     one(os.path.join(peer, "tlscacerts/*-cert.pem"), os.path.join(runtime, "public-roots", f"peer-org{n}", "tls-ca.crt"))
+for n in range(1, n_orderers + 1):
     orderer = os.path.join(runtime, "crypto-config/ordererOrganizations", f"org{n}.example.com/msp")
     one(os.path.join(orderer, "cacerts/*-cert.pem"), os.path.join(runtime, "public-roots", f"orderer-org{n}", "ca.crt"))
     one(os.path.join(orderer, "tlscacerts/*-cert.pem"), os.path.join(runtime, "public-roots", f"orderer-org{n}", "tls-ca.crt"))
@@ -207,8 +400,8 @@ fabric_up() {
     mkdir -p "${runtime}/channel-artifacts" "${runtime}/logs"
 
     echo "FABRIC_PHASE=genesis profile=${profile}" >&2
-    cp "${FABRIC_DIR}/config/configtx.yaml" "${FABRIC_DIR}/config/crypto-config.yaml" \
-       "${FABRIC_DIR}/config/core.yaml" "${FABRIC_DIR}/config/orderer.yaml" "${runtime}/" \
+    _fabric_render_runtime_configs "$runtime" || return 3
+    cp "${FABRIC_DIR}/config/core.yaml" "${FABRIC_DIR}/config/orderer.yaml" "${runtime}/" \
        || { echo "CONFIG_GENESIS_FAILED cp config" >&2; return 3; }
     printf '%s\n' "$profile" > "${runtime}/profile.txt" || { echo "CONFIG_GENESIS_FAILED profile.txt" >&2; return 3; }
     if [ ! -d "${runtime}/crypto-config" ]; then
@@ -233,10 +426,11 @@ fabric_up() {
     if [ "$FABRIC_NETEM" = 1 ]; then
         up_args+=(--profile netem)
     fi
-    local up_services=(peer0-org1 peer0-org2 peer0-org3 peer0-org4
-        orderer1 orderer2 orderer3 orderer4)
+    local up_services=(peer0-org1 peer0-org2 peer0-org3 peer0-org4)
+    local n
+    for n in $(seq 1 "$FABRIC_ORDERERS"); do up_services+=("orderer${n}"); done
     if [ "$FABRIC_NETEM" = 1 ]; then
-        up_services+=(orderer1-netem orderer2-netem orderer3-netem orderer4-netem)
+        for n in $(seq 1 "$FABRIC_ORDERERS"); do up_services+=("orderer${n}-netem"); done
     fi
     _fabric_compose "$project" "$runtime" "${up_args[@]}" up -d "${up_services[@]}" \
         >"${runtime}/logs/compose-up.log" 2>&1 || { _fabric_log "compose up failed"; return 1; }
@@ -256,10 +450,13 @@ fabric_up() {
     done
 
     # Record dynamic host ports (transaction + operations) for the runner.
-    python3 - "$project" "$profile" "$runtime" "$FABRIC_COMPOSE" "$FABRIC_CHANNEL_ID" "$FABRIC_CHAINCODE_NAME" "$FABRIC_ENDORSEMENT_POLICY" <<'PYEOF' || { _fabric_log "ports.json generation failed"; return 1; }
+    local ports_compose="${runtime}/compose.generated.yaml"
+    [ -f "$ports_compose" ] || ports_compose="$FABRIC_COMPOSE"
+    python3 - "$project" "$profile" "$runtime" "$ports_compose" "$FABRIC_CHANNEL_ID" "$FABRIC_CHAINCODE_NAME" "$FABRIC_ENDORSEMENT_POLICY" "$FABRIC_ORDERERS" <<'PYEOF' || { _fabric_log "ports.json generation failed"; return 1; }
 import json, os, subprocess, sys
 
 project, profile, runtime, compose, channel, chaincode, policy = sys.argv[1:8]
+n_orderers = int(sys.argv[8])
 def host_port(service, container_port):
     out = subprocess.run(
         ["docker", "compose", "-p", project, "-f", compose, "port", service, str(container_port)],
@@ -284,7 +481,7 @@ data = {
                                  "address": f"orderer{n}.org{n}.example.com:7050", "msp_id": f"Org{n}OrdererMSP",
                                  "operations_host": "127.0.0.1", "operations_port": host_port(f"orderer{n}", 8443),
                                  "tls_ca": f"public-roots/orderer-org{n}/tls-ca.crt"}
-                 for n in (1, 2, 3, 4)},
+                 for n in range(1, n_orderers + 1)},
 }
 tmp = os.path.join(runtime, "ports.json.tmp")
 open(tmp, "w").write(json.dumps(data, indent=2) + "\n")
@@ -402,10 +599,23 @@ fabric_check() {
     probe_out_dir="$(_fabric_abs "$probe_out_dir")"
     local orderer_tls_ca="${runtime}/public-roots/orderer-org1/tls-ca.crt"
 
+    # --- deployed runtime genesis verification (exact N, BatchTimeout) ---
+    echo "FABRIC_PHASE=genesis_verify profile=${profile}" >&2
+    [ -f "${runtime}/channel-artifacts/genesis.block" ] || { echo "GENESIS_VERIFY_FAILED missing runtime genesis.block" >&2; return 3; }
+    local genesis_rc=0
+    docker run --rm --label seminar.bench=true --label "seminar.project=${project}" \
+        -v "${FABRIC_DIR}/config:/config:ro" -v "${runtime}:/work" -w /work \
+        "$FABRIC_TOOLS_IMAGE" bash /config/verify-config.sh --genesis /work/channel-artifacts/genesis.block \
+        --orderers "$FABRIC_ORDERERS" --batch-timeout "$FABRIC_BATCH_TIMEOUT" --profile "$profile" \
+        >"${runtime}/logs/genesis-verify.log" 2>&1 || genesis_rc=$?
+    cat "${runtime}/logs/genesis-verify.log" >&2 2>/dev/null || true
+    cp "${runtime}/logs/genesis-verify.log" "${probe_out_dir}/genesis-verify-${profile}.log" 2>/dev/null || true
+    [ "$genesis_rc" = "0" ] || { echo "GENESIS_VERIFY_FAILED deployed genesis does not match orderers=${FABRIC_ORDERERS} batch_timeout=${FABRIC_BATCH_TIMEOUT} profile=${profile} (see ${runtime}/logs/genesis-verify.log)" >&2; return 3; }
+
     # --- orderers join via osnadmin (idempotent) ---
     echo "FABRIC_PHASE=orderer_join profile=${profile}" >&2
     : > "${runtime}/logs/orderer-join.log"
-    for n in 1 2 3 4; do
+    for n in $(seq 1 "$FABRIC_ORDERERS"); do
         # shellcheck disable=SC2046
         if _fabric_osnadmin "$project" "$runtime" "$n" channel list $(_fabric_osnadmin_args "$n") 2>>"${runtime}/logs/orderer-join.log" | grep -q "${FABRIC_CHANNEL_ID}"; then
             continue

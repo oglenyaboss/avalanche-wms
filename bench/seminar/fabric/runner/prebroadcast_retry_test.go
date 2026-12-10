@@ -434,8 +434,8 @@ func TestWarmupPermanentEndorseErrorSurfacedWithPhaseCode(t *testing.T) {
 	if !strings.Contains(msg, `error_code="endorse_error"`) {
 		t.Fatalf("warmup error %q must carry stable phase error_code", msg)
 	}
-	if strings.Contains(msg, sentinel) {
-		t.Fatalf("warmup error %q leaks raw RPC text; only the safe machine code may surface", msg)
+	if !strings.Contains(msg, sentinel) {
+		t.Fatalf("warmup error %q must preserve the full gRPC text (diagnostic contract: stderr/fabric-runner.log carries it)", msg)
 	}
 	assertNoMarker(t, outDir)
 }

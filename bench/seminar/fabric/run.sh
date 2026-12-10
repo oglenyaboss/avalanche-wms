@@ -2,9 +2,10 @@
 # Single signed-trace run on an isolated 4-peer + 4-orderer Fabric 3.1.5
 # cluster (Raft or SmartBFT), 1 action = 1 Fabric transaction via the Go
 # Gateway runner (bench/seminar/fabric/runner).
-# usage: run.sh <raft|smartbft> <baseline|rtt50|slow200|kill1>
+# usage: run.sh <raft|smartbft> <baseline|rtt50|slow200|kill1|kill2>
 #              <trace_dir> <out_dir>
-#              [--preset full|smoke] [--fault-offset-sec N]
+#              [--preset full|smoke|mech90] [--orderers 4|7]
+#              [--batch-timeout <dur>] [--fault-offset-sec N]
 #              [--fault-duration-sec N] [--repeat N]
 # env: SEMINAR_PROJECT (default seminar-fabric-<profile>-<mode>)
 #
@@ -47,24 +48,29 @@ PYEOF
 # --- argument parsing -----------------------------------------------------------
 PROFILE=""; MODE=""; TRACE_DIR_ARG=""; OUT_DIR_ARG=""
 PRESET="full"; FAULT_OFFSET=""; FAULT_DURATION=""; REPEAT=""; REPEAT_SET=0
+ORDERERS=4; BATCH_TIMEOUT="2s"
 POSITIONAL=()
-usage_err() { echo "run.sh: $*" >&2; echo "usage: run.sh <raft|smartbft> <baseline|rtt50|slow200|kill1> <trace_dir> <out_dir> [--preset full|smoke] [--fault-offset-sec N] [--fault-duration-sec N] [--repeat N]" >&2; exit 2; }
+usage_err() { echo "run.sh: $*" >&2; echo "usage: run.sh <raft|smartbft> <baseline|rtt50|slow200|kill1|kill2> <trace_dir> <out_dir> [--preset full|smoke|mech90] [--orderers 4|7] [--batch-timeout <dur>] [--fault-offset-sec N] [--fault-duration-sec N] [--repeat N]" >&2; exit 2; }
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --preset|--fault-offset-sec|--fault-duration-sec|--repeat)
+        --preset|--fault-offset-sec|--fault-duration-sec|--repeat|--orderers|--batch-timeout)
             [ "$#" -ge 2 ] || usage_err "flag $1 requires a value"
             case "$1" in
                 --preset) PRESET="$2" ;;
                 --fault-offset-sec) FAULT_OFFSET="$2" ;;
                 --fault-duration-sec) FAULT_DURATION="$2" ;;
                 --repeat) REPEAT="$2"; REPEAT_SET=1 ;;
+                --orderers) ORDERERS="$2" ;;
+                --batch-timeout) BATCH_TIMEOUT="$2" ;;
             esac
             shift 2 ;;
         --preset=*) PRESET="${1#--preset=}"; shift ;;
         --fault-offset-sec=*) FAULT_OFFSET="${1#--fault-offset-sec=}"; shift ;;
         --fault-duration-sec=*) FAULT_DURATION="${1#--fault-duration-sec=}"; shift ;;
         --repeat=*) REPEAT="${1#--repeat=}"; REPEAT_SET=1; shift ;;
-        -h|--help) echo "usage: run.sh <raft|smartbft> <baseline|rtt50|slow200|kill1> <trace_dir> <out_dir> [--preset full|smoke] [--fault-offset-sec N] [--fault-duration-sec N] [--repeat N]" >&2; exit 2 ;;
+        --orderers=*) ORDERERS="${1#--orderers=}"; shift ;;
+        --batch-timeout=*) BATCH_TIMEOUT="${1#--batch-timeout=}"; shift ;;
+        -h|--help) echo "usage: run.sh <raft|smartbft> <baseline|rtt50|slow200|kill1|kill2> <trace_dir> <out_dir> [--preset full|smoke|mech90] [--orderers 4|7] [--batch-timeout <dur>] [--fault-offset-sec N] [--fault-duration-sec N] [--repeat N]" >&2; exit 2 ;;
         --*) echo "run.sh: unknown flag $1" >&2; exit 2 ;;
         *) POSITIONAL+=("$1"); shift ;;
     esac
@@ -74,8 +80,15 @@ if [ "${#POSITIONAL[@]}" -ne 4 ]; then
 fi
 PROFILE="${POSITIONAL[0]}"; MODE="${POSITIONAL[1]}"; TRACE_DIR_ARG="${POSITIONAL[2]}"; OUT_DIR_ARG="${POSITIONAL[3]}"
 case "$PROFILE" in raft|smartbft) ;; *) echo "run.sh: unknown profile $PROFILE" >&2; exit 2 ;; esac
-case "$MODE" in baseline|rtt50|slow200|kill1) ;; *) echo "run.sh: unknown mode $MODE" >&2; exit 2 ;; esac
-case "$PRESET" in full|smoke) ;; *) usage_err "unknown preset $PRESET" ;; esac
+case "$MODE" in baseline|rtt50|slow200|kill1|kill2) ;; *) echo "run.sh: unknown mode $MODE" >&2; exit 2 ;; esac
+case "$PRESET" in full|smoke|mech90) ;; *) usage_err "unknown preset $PRESET" ;; esac
+case "$ORDERERS" in 4|7) ;; *) usage_err "unknown orderers $ORDERERS (want 4|7)" ;; esac
+if ! printf '%s' "$BATCH_TIMEOUT" | grep -Eq '^[1-9][0-9]*(ms|s)$'; then
+    usage_err "invalid --batch-timeout $BATCH_TIMEOUT (want ^[1-9][0-9]*(ms|s)$)"
+fi
+if [ "$MODE" = "kill2" ] && [ "$ORDERERS" != "4" ]; then
+    usage_err "kill2 requires --orderers 4 (got $ORDERERS)"
+fi
 for _v in "$FAULT_OFFSET" "$FAULT_DURATION"; do
     [ -z "$_v" ] || case "$_v" in *[!0-9]*) usage_err "fault offset/duration must be non-negative integers" ;; esac
 done
@@ -93,9 +106,9 @@ if [ "$REPEAT_SET" = "1" ] && [ -n "$REP_FROM_DIR" ] && [ "$REPEAT" != "$REP_FRO
 fi
 if [ -n "$REP_FROM_DIR" ]; then REPEAT="$REP_FROM_DIR"; REPEAT_SET=1; fi
 [ "$REPEAT_SET" = "1" ] || REPEAT=1
-if [ "$MODE" = "kill1" ]; then
-    if [ -z "$FAULT_OFFSET" ]; then if [ "$PRESET" = "smoke" ]; then FAULT_OFFSET=6; else FAULT_OFFSET=60; fi; fi
-    if [ -z "$FAULT_DURATION" ]; then if [ "$PRESET" = "smoke" ]; then FAULT_DURATION=6; else FAULT_DURATION=60; fi; fi
+if [ "$MODE" = "kill1" ] || [ "$MODE" = "kill2" ]; then
+    if [ -z "$FAULT_OFFSET" ]; then if [ "$PRESET" = "smoke" ]; then FAULT_OFFSET=6; elif [ "$PRESET" = "mech90" ]; then FAULT_OFFSET=30; else FAULT_OFFSET=60; fi; fi
+    if [ -z "$FAULT_DURATION" ]; then if [ "$PRESET" = "smoke" ]; then FAULT_DURATION=6; elif [ "$PRESET" = "mech90" ]; then FAULT_DURATION=30; else FAULT_DURATION=60; fi; fi
 fi
 
 # --- docker lease (once, outermost) ----------------------------------------------
@@ -136,7 +149,7 @@ if [ "${SEMINAR_DOCKER_LEASE_HELD:-0}" != "1" ] && ! ancestor_is_lease; then
     exec "$LEASE_SH" run "$PROJECT" -- \
         env SEMINAR_DOCKER_LEASE_HELD=1 SEMINAR_PROJECT="$PROJECT" \
         bash "$SCRIPT_DIR/run.sh" "$PROFILE" "$MODE" "$TRACE_DIR" "$OUT_DIR" \
-        --preset "$PRESET" --repeat "$REPEAT" "${REEXEC_EXTRA[@]+"${REEXEC_EXTRA[@]}"}"
+        --preset "$PRESET" --orderers "$ORDERERS" --batch-timeout "$BATCH_TIMEOUT" --repeat "$REPEAT" "${REEXEC_EXTRA[@]+"${REEXEC_EXTRA[@]}"}"
 fi
 export SEMINAR_DOCKER_LEASE_HELD=1
 
@@ -144,6 +157,7 @@ export SEMINAR_DOCKER_LEASE_HELD=1
 # this script holds the single lease and never nests another one.
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/lib.sh"
+export FABRIC_ORDERERS="$ORDERERS" FABRIC_BATCH_TIMEOUT="$BATCH_TIMEOUT"
 
 log() { echo "run.sh[$PROFILE/$MODE]: $*"; }
 mkdir -p "$OUT_DIR" "$RUNTIME_DIR"
@@ -167,6 +181,7 @@ archive_stale_evidence() {
         node-metrics.csv fault.json fault-record.json \
         platform_meta.json netem.json input-validation.json \
         fabric-runner.log kill1.log kill1-gate.log kill1-target.log kill1-target.txt \
+        kill2.log kill2-gate.log kill2-targets.txt logs \
         collect-metrics.log teardown.log runreport.log runreport-build.log build.log \
         fabric-up.log fabric-check.log input-validation.log tools-build.log \
         netem-apply.log netem-clear.log netem-restore-check.log kill1-survivor-gate.log \
@@ -206,7 +221,7 @@ fi
 # --- state -------------------------------------------------------------------------
 STAGE_STATUS="ok"; STAGE_REASON=""
 PREFLIGHT_OK=0; MEASURE_OK=1; TEARDOWN_OK=0
-CLUSTER_UP=0; COLLECTOR_PID=""; KILL1_PID=""
+CLUSTER_UP=0; COLLECTOR_PID=""; KILL1_PID=""; KILL2_PID=""
 NETEM_APPLIED=0; NETEM_JSON="$OUT_DIR/netem.json"
 FOREGROUND_PID=""
 PLATFORM_META_SRC="$OUT_DIR/platform_meta.json"
@@ -299,6 +314,7 @@ teardown() {
     remove_netem_sidecars
     local ok=1
     : >"$OUT_DIR/teardown.log"
+    declare -F save_orderer_logs >/dev/null 2>&1 && save_orderer_logs || true
     if [ "$CLUSTER_UP" = "1" ] || [ -f "$RUNTIME_DIR/ports.json" ]; then
         if ! run_timed_fn 300 "$OUT_DIR/teardown.log" fabric_down "$PROJECT" "$RUNTIME_DIR"; then
             ok=0; log "fabric_down failed (see teardown.log)"
@@ -314,7 +330,7 @@ teardown() {
 
 finalize_manifest() {
     TRACE_SHA=""; WARMUP_SHA=""
-    if [ "$PRESET" = "smoke" ]; then EXPECTED_TIMED=80; else EXPECTED_TIMED=720; fi
+    case "$PRESET" in smoke) EXPECTED_TIMED=80 ;; mech90) EXPECTED_TIMED=360 ;; *) EXPECTED_TIMED=720 ;; esac
     if [ -f "$OUT_DIR/input-validation.json" ]; then
         TRACE_SHA="$(jq -r '.trace_sha256 // empty' "$OUT_DIR/input-validation.json" 2>/dev/null || true)"
         WARMUP_SHA="$(jq -r '.warmup_sha256 // empty' "$OUT_DIR/input-validation.json" 2>/dev/null || true)"
@@ -343,7 +359,37 @@ meta["teardown_ok"] = "true" if str(teardown_ok) == "1" else "false"
 meta["project"] = project
 meta["consensus"] = consensus
 fault = None
-if mode == "kill1" and fault_path and os.path.isfile(fault_path):
+if mode == "kill2" and fault_path and os.path.isfile(fault_path):
+    try:
+        raw = json.load(open(fault_path))
+        # Diagnostic no-stop faults from the shared helper are not an
+        # injection: never publish them in the manifest.
+        fault = {
+            "fault_type": "kill2",
+            "target_node": raw.get("target_node") or "",
+            "target_role": raw.get("target_role") or "orderer-quorum",
+            "signal_ts_ms": raw.get("signal_ts_ms") or 0,
+            "actual_stop_ts_ms": raw.get("actual_stop_ts_ms"),
+            "observed_loss_ts_ms": raw.get("observed_loss_ts_ms"),
+            "actual_start_ts_ms": raw.get("actual_start_ts_ms"),
+            "resync_ts_ms": raw.get("resync_ts_ms"),
+            "overlap_tx_count": raw.get("overlap_tx_count"),
+            "target_nodes": raw.get("target_nodes") or [],
+            "target_containers": raw.get("target_containers") or [],
+            "restarted_nodes": raw.get("restarted_nodes") or [],
+            "kept_down_nodes": raw.get("kept_down_nodes") or [],
+            "recovery_start_ts_ms": raw.get("recovery_start_ts_ms"),
+            "kept_down_confirmed": raw.get("kept_down_confirmed", False),
+            "target_errors": raw.get("target_errors") or {},
+            "netem_rtt_before_ms": None,
+            "netem_rtt_during_ms": None,
+            "netem_rtt_after_ms": None,
+        }
+        if raw.get("actual_stop_ts_ms") is None:
+            fault = None
+    except Exception:
+        fault = None
+elif mode == "kill1" and fault_path and os.path.isfile(fault_path):
     try:
         raw = json.load(open(fault_path))
         fault = {
@@ -440,7 +486,7 @@ emit_runreport() {
     local -a report_args=(--trace "$TRACE_DIR/trace.jsonl" --raw "$OUT_DIR/raw-events.jsonl"
         --manifest "$OUT_DIR/manifest.json" --metrics "$OUT_DIR/node-metrics.csv"
         --out "$OUT_DIR/run-summary.json")
-    if [ "$MODE" = "kill1" ]; then
+    if [ "$MODE" = "kill1" ] || [ "$MODE" = "kill2" ]; then
         report_args+=(--fault "$OUT_DIR/fault.json" --fault-out "$OUT_DIR/fault-record.json"
             --expected-fault-offset-sec "$FAULT_OFFSET"
             --expected-fault-duration-sec "$FAULT_DURATION")
@@ -515,7 +561,8 @@ on_signal() {
         stop_pid_bounded "$FOREGROUND_PID" 15
         FOREGROUND_PID=""
     fi
-    stop_pid_bounded "$KILL1_PID" 10; KILL1_PID=""
+    stop_pid_bounded "${KILL1_PID:-}" 10; KILL1_PID=""
+    stop_pid_bounded "${KILL2_PID:-}" 10; KILL2_PID=""
     if [ -f "$OUT_DIR/trace-start.json" ]; then
         fail_stage "failed_measurement" "interrupted_by_signal"
     else
@@ -534,13 +581,14 @@ trap on_signal TERM INT
 FAULT_SEMANTICS=""
 case "$MODE" in
     baseline) FAULT_SEMANTICS="none" ;;
-    rtt50) FAULT_SEMANTICS="egress_delay_ms=25 targets=orderer1,orderer2,orderer3,orderer4 expected_rtt_added_ms=50" ;;
+    rtt50) _rtt_targets=""; for _n in $(seq 1 "${ORDERERS:-4}"); do _rtt_targets="${_rtt_targets:+$_rtt_targets,}orderer${_n}"; done; FAULT_SEMANTICS="egress_delay_ms=25 targets=$_rtt_targets expected_rtt_added_ms=50" ;;
     slow200) FAULT_SEMANTICS="egress_delay_ms=200 targets=verified-follower-at-setup expected_rtt_added_ms=200" ;;
     kill1) FAULT_SEMANTICS="kill1-leader: SIGKILL current orderer leader resolved at injection time, target_role=orderer-leader" ;;
+    kill2) FAULT_SEMANTICS="kill2-quorum: SIGKILL orderer leader + first follower, restart follower only, leader kept down, target_role=orderer-quorum" ;;
 esac
-python3 - "$PLATFORM_META_SRC" "$PROFILE" "$MODE" "$FAULT_SEMANTICS" "$FABRIC_ENDORSEMENT_POLICY" <<'PY'
+python3 - "$PLATFORM_META_SRC" "$PROFILE" "$MODE" "$FAULT_SEMANTICS" "$FABRIC_ENDORSEMENT_POLICY" "$ORDERERS" "$BATCH_TIMEOUT" <<'PY'
 import json, sys
-out, profile, mode, semantics, policy = sys.argv[1:6]
+out, profile, mode, semantics, policy, orderers, batch_timeout = sys.argv[1:8]
 meta = {
     "fabric_version": "3.1.5",
     "consensus": "BFT" if profile == "smartbft" else "etcdraft",
@@ -551,6 +599,10 @@ meta = {
     "runner": "fabric-gateway-go",
     "actions_per_tx": "1",
     "fault_semantics": semantics,
+    "orderer_count": str(orderers),
+    "peer_count": "4",
+    "node_count": str(int(orderers) + 4),
+    "batch_timeout": batch_timeout,
 }
 json.dump(meta, open(out, "w"), indent=2)
 PY
@@ -685,7 +737,7 @@ metric_val() { # metric_val <text> <name>: target-channel sample only (${FABRIC_
 # time by slow200 follower selection; never cached across sleeps.
 current_leader() {
     local n text v
-    for n in 1 2 3 4; do
+    for n in $(seq 1 "${ORDERERS:-4}"); do
         text="$(fetch_orderer_metrics "orderer${n}")" || continue
         [ -n "$text" ] || continue
         if [ "$PROFILE" = "raft" ]; then
@@ -695,7 +747,8 @@ current_leader() {
             v="$(metric_val "$text" consensus_BFT_is_leader)"
             if [ "$v" = "1" ]; then printf 'orderer%s' "$n"; return 0; fi
             v="$(metric_val "$text" consensus_BFT_leader_id)"
-            case "$v" in 1|2|3|4) printf 'orderer%s' "$v"; return 0 ;; esac
+            case "$v" in ''|*[!0-9]*) ;;
+                *) if [ "$v" -ge 1 ] && [ "$v" -le "$ORDERERS" ]; then printf 'orderer%s' "$v"; return 0; fi ;; esac
         fi
     done
     return 1
@@ -713,7 +766,7 @@ select_slow200_target() {
     if [ "$leader" != "orderer4" ]; then
         printf 'orderer4 %s' "$leader"; return 0
     fi
-    for n in 1 2 3 4; do
+    for n in $(seq 1 "${ORDERERS:-4}"); do
         if [ "orderer${n}" != "$leader" ]; then
             printf 'orderer%s %s' "$n" "$leader"; return 0
         fi
@@ -766,6 +819,25 @@ tc_clear_delay() { # tc_clear_delay <sidecar>: remove shaping + verify absent
     timeout 30 docker exec "$sidecar" tc qdisc del dev "$iface" root >/dev/null 2>&1 || return 1
     ! timeout 15 docker exec "$sidecar" tc qdisc show dev "$iface" 2>/dev/null | grep -q netem
 }
+rtt50_sidecars() { # all orderer netem sidecars 1..$ORDERERS, one per line
+    local n
+    for n in $(seq 1 "${ORDERERS:-4}"); do printf '%s\n' "${PROJECT}-orderer${n}-netem"; done
+}
+apply_rtt50_all() { # apply_rtt50_all <delay_ms> <sidecars...>: fail-closed, rollback all on any failure
+    local delay="$1"; shift
+    local sc ok=1
+    for sc in "$@"; do tc_apply_delay "$sc" "$delay" || ok=0; done
+    if [ "$ok" != "1" ]; then
+        for sc in "$@"; do tc_clear_delay "$sc" || true; done
+        return 1
+    fi
+    return 0
+}
+clear_rtt50_all() { # clear_rtt50_all <sidecars...>: clear every sidecar, rc=1 if any fails
+    local sc rc=0
+    for sc in "$@"; do tc_clear_delay "$sc" || rc=1; done
+    return "$rc"
+}
 emit_netem_json() { # emit_netem_json <mode> <delay_ms> <expected_rtt_ms> <before> <during> <after> <error> <sidecars...>
     python3 - "$NETEM_JSON" "$@" <<'PYEOF'
 import json, sys
@@ -809,38 +881,34 @@ ping_avg_remote() { # ping_avg_remote <src-container> <dst-name> -> avg ms or rc
 if [ "$PREFLIGHT_OK" = "1" ]; then
     case "$MODE" in
         rtt50)
-            # +25ms egress on ALL FOUR orderers => +50ms RTT between any pair.
+            # +25ms egress on ALL orderers (1..$ORDERERS) => +50ms RTT between any pair.
             # Measurement pings use node aliases (ordererN.orgN.example.com
             # from ports.json), never sidecar container names (#121 contract).
             CREATE_OK=1
-            for n in 1 2 3 4; do wait_netem_sidecar "$n" || CREATE_OK=0; done
-            NETEM_SIDECARS+=("${PROJECT}-orderer1-netem" "${PROJECT}-orderer2-netem" "${PROJECT}-orderer3-netem" "${PROJECT}-orderer4-netem")
+            for n in $(seq 1 "${ORDERERS:-4}"); do wait_netem_sidecar "$n" || CREATE_OK=0; done
+            while IFS= read -r _sc; do NETEM_SIDECARS+=("$_sc"); done <<EOF_RTT
+$(rtt50_sidecars)
+EOF_RTT
             if [ "$CREATE_OK" = "1" ]; then
                 ALIAS2="$(node_alias orderer2)"
-                SC1="${PROJECT}-orderer1-netem"; SC2="${PROJECT}-orderer2-netem"
-                SC3="${PROJECT}-orderer3-netem"; SC4="${PROJECT}-orderer4-netem"
+                SC1="${PROJECT}-orderer1-netem"
                 RTT_BEFORE="$(ping_avg_remote "$SC1" "$ALIAS2" || true)"
                 if [ -z "$RTT_BEFORE" ]; then
-                    emit_netem_json rtt50 25 50 "" "" "" ping_before_failed "$SC1" "$SC2" "$SC3" "$SC4"
+                    emit_netem_json rtt50 25 50 "" "" "" ping_before_failed "${NETEM_SIDECARS[@]}"
+                    MEASURE_OK=0; fail_stage "failed_preflight" "netem_rtt50_failed"
+                elif ! apply_rtt50_all 25 "${NETEM_SIDECARS[@]}"; then
+                    emit_netem_json rtt50 25 50 "$RTT_BEFORE" "" "" tc_apply_failed "${NETEM_SIDECARS[@]}"
                     MEASURE_OK=0; fail_stage "failed_preflight" "netem_rtt50_failed"
                 else
-                    APPLY_OK=1
-                    for sc in "$SC1" "$SC2" "$SC3" "$SC4"; do tc_apply_delay "$sc" 25 || APPLY_OK=0; done
-                    if [ "$APPLY_OK" != "1" ]; then
-                        for sc in "$SC1" "$SC2" "$SC3" "$SC4"; do tc_clear_delay "$sc" || true; done
-                        emit_netem_json rtt50 25 50 "$RTT_BEFORE" "" "" tc_apply_failed "$SC1" "$SC2" "$SC3" "$SC4"
+                    RTT_DURING="$(ping_avg_remote "$SC1" "$ALIAS2" || true)"
+                    if [ -z "$RTT_DURING" ]; then
+                        clear_rtt50_all "${NETEM_SIDECARS[@]}" || true
+                        emit_netem_json rtt50 25 50 "$RTT_BEFORE" "" "" ping_during_failed "${NETEM_SIDECARS[@]}"
                         MEASURE_OK=0; fail_stage "failed_preflight" "netem_rtt50_failed"
                     else
-                        RTT_DURING="$(ping_avg_remote "$SC1" "$ALIAS2" || true)"
-                        if [ -z "$RTT_DURING" ]; then
-                            for sc in "$SC1" "$SC2" "$SC3" "$SC4"; do tc_clear_delay "$sc" || true; done
-                            emit_netem_json rtt50 25 50 "$RTT_BEFORE" "" "" ping_during_failed "$SC1" "$SC2" "$SC3" "$SC4"
-                            MEASURE_OK=0; fail_stage "failed_preflight" "netem_rtt50_failed"
-                        else
-                            emit_netem_json rtt50 25 50 "$RTT_BEFORE" "$RTT_DURING" "" "" "$SC1" "$SC2" "$SC3" "$SC4"
-                            if validate_netem_delta; then NETEM_APPLIED=1; log "netem rtt50 applied+verified"
-                            else MEASURE_OK=0; fail_stage "failed_preflight" "netem_rtt50_delta_out_of_band"; fi
-                        fi
+                        emit_netem_json rtt50 25 50 "$RTT_BEFORE" "$RTT_DURING" "" "" "${NETEM_SIDECARS[@]}"
+                        if validate_netem_delta; then NETEM_APPLIED=1; log "netem rtt50 applied+verified on ${#NETEM_SIDECARS[@]} sidecars"
+                        else MEASURE_OK=0; fail_stage "failed_preflight" "netem_rtt50_delta_out_of_band"; fi
                     fi
                 fi
             else
@@ -1038,7 +1106,7 @@ kill1_leader_cycle() {
         local th; th="$(orderer_height "$leader" || true)"
         if [ -n "$th" ]; then
             local head_survivor="" n sh
-            for n in 1 2 3 4; do
+            for n in $(seq 1 "${ORDERERS:-4}"); do
                 [ "orderer${n}" = "$leader" ] && continue
                 sh="$(orderer_height "orderer${n}" || true)"
                 [ -n "$sh" ] || continue
@@ -1059,6 +1127,140 @@ kill1_leader_cycle() {
     [ -z "$err" ] || { echo "kill1-leader: $err (height_before=${height_before:-})" >&2; return 1; }
     echo "kill1-leader: killed $leader signal=$signal_ms stop=$stop_ms loss=$loss_ms start=$start_ms resync=$resync_ms"
     return 0
+}
+
+# --- kill2 quorum-loss helper (delegates to the shared Wave-0 cycle) -------------
+# kill2_quorum_cycle resolves the current leader via current_leader(),
+# picks the first follower (!= leader) and a surviving peer orderer,
+# verifies seminar.bench=true + seminar.project=$PROJECT labels on all
+# three containers, then delegates to scripts/netem.sh kill2-cycle
+# (target1=follower restarted, target2=leader kept down) with the
+# two-phase KILL2_RESYNC_PROBE_CMD (runner/kill2-probe.sh). The shared
+# helper re-verifies bound container IDs, refuses to kill without a
+# numeric before_stop height, SIGKILLs both targets, restarts ONLY the
+# follower after the fault duration and confirms resync by height.
+kill2_check_labels() { # kill2_check_labels <containers...>: bench=true AND project=$PROJECT on every container
+    local cont bench proj
+    for cont in "$@"; do
+        bench="$(timeout 10 docker inspect -f '{{index .Config.Labels "seminar.bench"}}' "$cont" 2>/dev/null || true)"
+        proj="$(timeout 10 docker inspect -f '{{index .Config.Labels "seminar.project"}}' "$cont" 2>/dev/null || true)"
+        if [ "$bench" != "true" ] || [ "$proj" != "$PROJECT" ]; then
+            echo "kill2: label check failed for $cont bench='${bench:-}' project='${proj:-}' want project=$PROJECT" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+kill2_quorum_cycle() {
+    local trace_start_file="$OUT_DIR/trace-start.json"
+    local wait_timeout="$((${KILL2_TRACE_START_TIMEOUT_SEC:-$((RUNNER_TIMEOUT_SEC + 120))}))"
+    local polls=0 max_polls=$((wait_timeout * 5))
+    while [ ! -f "$trace_start_file" ]; do
+        if [ "$polls" -ge "$max_polls" ]; then
+            echo "kill2: trace-start.json did not appear within ${wait_timeout}s; no fault.json written (no stop occurred)" >&2
+            return 1
+        fi
+        sleep 0.2; polls=$((polls + 1))
+    done
+    local trace_start_ms
+    trace_start_ms="$(sed -n 's/.*"trace_start_ts_ms"[[:space:]]*:\([0-9][0-9]*\).*/\1/p' "$trace_start_file" | head -n 1)"
+    if [ -z "$trace_start_ms" ]; then
+        echo "kill2: cannot parse trace_start_ts_ms from $trace_start_file; no fault.json written (no stop occurred)" >&2
+        return 1
+    fi
+    local signal_ms=$((trace_start_ms + FAULT_OFFSET * 1000))
+
+    sleep_until_ms "$signal_ms"
+
+    # Resolve the CURRENT leader only now, at injection time, and pin
+    # follower/survivor roles from it. A leader cached before the wait
+    # is not evidence at stop time.
+    local leader="" tries=0
+    while [ -z "$leader" ] && [ "$tries" -lt 30 ]; do
+        leader="$(current_leader || true)"
+        [ -n "$leader" ] || { sleep 0.5; tries=$((tries + 1)); }
+    done
+    if [ -z "$leader" ]; then
+        echo "kill2: no consensus leader reported at injection time; no fault.json written (no stop occurred)" >&2
+        return 1
+    fi
+    local follower="" survivor="" n cand
+    for n in $(seq 1 "${ORDERERS:-4}"); do
+        cand="orderer${n}"
+        [ "$cand" != "$leader" ] && { follower="$cand"; break; }
+    done
+    for n in $(seq 1 "${ORDERERS:-4}"); do
+        cand="orderer${n}"
+        if [ "$cand" != "$leader" ] && [ "$cand" != "$follower" ]; then survivor="$cand"; break; fi
+    done
+    if [ -z "$follower" ] || [ -z "$survivor" ]; then
+        echo "kill2: could not select follower+survivor for leader $leader; no fault.json written (no stop occurred)" >&2
+        return 1
+    fi
+    printf 'leader=%s\nfollower=%s\nsurvivor=%s\n' "$leader" "$follower" "$survivor" >"$OUT_DIR/kill2-targets.txt"
+    local follower_container leader_container survivor_container
+    follower_container="$(container_name_for "$follower")"
+    leader_container="$(container_name_for "$leader")"
+    survivor_container="$(container_name_for "$survivor")"
+    if ! kill2_check_labels "$follower_container" "$leader_container" "$survivor_container"; then
+        echo "kill2: pre-state label check failed leader=$leader follower=$follower survivor=$survivor; no fault.json written and no container was killed" >&2
+        return 1
+    fi
+    # Shared Wave-0 cycle: bound-ID label recheck, before_stop height
+    # probe (refuses to kill without it), SIGKILL both, restart only the
+    # follower (target1), leader kept down and confirmed, resync probe.
+    # The shared helper writes fault.json itself (including its
+    # diagnostic no-stop shape, which finalize_manifest does not publish
+    # as an injection because actual_stop_ts_ms is null there).
+    local probe_cmd
+    printf -v probe_cmd 'bash %q' "$SCRIPT_DIR/runner/kill2-probe.sh"
+    KILL1_TARGET_ROLE="orderer-quorum" \
+    KILL2_RESYNC_PROBE_CMD="$probe_cmd" \
+    KILL2_PROBE_TIMEOUT_SEC="${KILL2_PROBE_TIMEOUT_SEC:-15}" \
+        bash "$SEMINAR_DIR/scripts/netem.sh" kill2-cycle \
+            "$follower_container" "$leader_container" "$survivor_container" \
+            "$trace_start_file" "$FAULT_OFFSET" "$FAULT_DURATION" "$OUT_DIR/fault.json" \
+            --target1-id "$follower" --target2-id "$leader" --project "$PROJECT"
+    local rc=$?
+    if [ "$rc" != "0" ]; then
+        echo "kill2: shared kill2-cycle failed rc=$rc leader=$leader follower=$follower survivor=$survivor" >&2
+        return "$rc"
+    fi
+    echo "kill2: quorum lost leader=$leader follower=$follower survivor=$survivor restarted=$follower kept_down=$leader"
+    return 0
+}
+
+# wait_kill2_helper: bounded wait for the kill2 worker (marker cancel
+# mirrors wait_kill1_helper: without trace-start the fault never starts).
+wait_kill2_helper() {
+    [ -n "$KILL2_PID" ] || return 0
+    if [ ! -f "$OUT_DIR/trace-start.json" ]; then
+        stop_pid_bounded "$KILL2_PID" 10
+        KILL2_PID=""
+        log "kill2 marker waiter cancelled (no trace-start.json; runner failed pre-marker)"
+        return 0
+    fi
+    local waited=0
+    while kill -0 "$KILL2_PID" 2>/dev/null && [ "$waited" -lt 480 ]; do sleep 1; waited=$((waited + 1)); done
+    if kill -0 "$KILL2_PID" 2>/dev/null; then
+        MEASURE_OK=0; fail_stage "failed_measurement" "kill2_cycle_timeout"
+        stop_pid_bounded "$KILL2_PID" 10
+        KILL2_PID=""
+        return 0
+    fi
+    wait "$KILL2_PID" 2>/dev/null || { MEASURE_OK=0; fail_stage "failed_measurement" "kill2_cycle_failed"; }
+    KILL2_PID=""
+    return 0
+}
+
+save_orderer_logs() { # save_orderer_logs: docker logs --tail=250 for every orderer into $OUT_DIR/logs/
+    mkdir -p "$OUT_DIR/logs"
+    local n
+    for n in $(seq 1 "${ORDERERS:-4}"); do
+        timeout 15 docker logs --tail=250 "$(container_name_for "orderer${n}")" >"$OUT_DIR/logs/orderer${n}.log" 2>&1 || true
+        [ -f "$OUT_DIR/logs/orderer${n}.log" ] || : >"$OUT_DIR/logs/orderer${n}.log"
+    done
 }
 
 # wait_kill1_helper: bounded wait for the kill1 worker; a pre-marker
@@ -1123,14 +1325,18 @@ PYEOF
 classify_measurement_rows() {
     local expected=80
     [ "$PRESET" = "full" ] && expected=720
-    if ! python3 - "$OUT_DIR/raw-events.jsonl" "$expected" >"$OUT_DIR/measurement-classify.log" 2>&1 <<'PYEOF'
+    [ "$PRESET" = "mech90" ] && expected=360
+    if ! python3 - "$OUT_DIR/raw-events.jsonl" "$expected" "$MODE" >"$OUT_DIR/measurement-classify.log" 2>&1 <<'PYEOF'
 import json, sys, os
-raw_path, expected = sys.argv[1], int(sys.argv[2])
+raw_path, expected, mode = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 assert os.path.isfile(raw_path), "raw-events.jsonl missing after successful runner exit"
 rows = [json.loads(l) for l in open(raw_path) if l.strip()]
 applied = sum(1 for r in rows if r.get("status") == "applied")
 assert len(rows) == expected, "raw rows %d != expected timed %d" % (len(rows), expected)
-assert applied == expected, "applied %d != expected %d (invalid/mvcc/timeout/error rows present)" % (applied, expected)
+if mode == "kill2":
+    assert applied > 0, "kill2: no applied rows at all"
+else:
+    assert applied == expected, "applied %d != expected %d (invalid/mvcc/timeout/error rows present)" % (applied, expected)
 print("applied %d/%d" % (applied, expected))
 PYEOF
     then
@@ -1143,7 +1349,7 @@ PYEOF
 
 # --- measurement: collector + (kill1 arming) + fabric runner -------------------------
 if [ "$PREFLIGHT_OK" = "1" ] && [ "$MEASURE_OK" = "1" ]; then
-    COLLECT_INTERVAL_SEC="${COLLECT_INTERVAL_SEC:-2}" \
+    FABRIC_ORDERERS="$ORDERERS" COLLECT_INTERVAL_SEC="${COLLECT_INTERVAL_SEC:-2}" \
         bash "$SCRIPT_DIR/collect-metrics.sh" "$OUT_DIR/node-metrics.csv" "$PROJECT" "$RUNTIME_DIR" \
             >"$OUT_DIR/collect-metrics.log" 2>&1 &
     COLLECTOR_PID=$!
@@ -1153,6 +1359,11 @@ if [ "$PREFLIGHT_OK" = "1" ] && [ "$MEASURE_OK" = "1" ]; then
         kill1_leader_cycle >"$OUT_DIR/kill1.log" 2>&1 &
         KILL1_PID=$!
         log "kill1-leader armed pid=$KILL1_PID offset=${FAULT_OFFSET}s duration=${FAULT_DURATION}s"
+    fi
+    if [ "$MODE" = "kill2" ]; then
+        kill2_quorum_cycle >"$OUT_DIR/kill2.log" 2>&1 &
+        KILL2_PID=$!
+        log "kill2-quorum armed pid=$KILL2_PID offset=${FAULT_OFFSET}s duration=${FAULT_DURATION}s"
     fi
 
     PEER_PORT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["peers"]["Org1"]["port"])' "$RUNTIME_DIR/ports.json" 2>/dev/null || true)"
@@ -1193,14 +1404,18 @@ if [ "$PREFLIGHT_OK" = "1" ] && [ "$MEASURE_OK" = "1" ]; then
         fi
         [ -f "$OUT_DIR/kill1.log" ] && cat "$OUT_DIR/kill1.log" || true
     fi
+    if [ "$MODE" = "kill2" ]; then
+        wait_kill2_helper
+        [ -f "$OUT_DIR/kill2.log" ] && cat "$OUT_DIR/kill2.log" || true
+    fi
     stop_collector
     if [ "$COLLECTOR_EARLY_EXIT" = "1" ] && [ "$COLLECTOR_RC" != "0" ]; then
         MEASURE_OK=0; fail_stage "failed_measurement" "collector_exited_early_rc=$COLLECTOR_RC"
     fi
     # Series completeness: all 8 nodes healthy and spanning the window.
     TS_START_MS="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("trace_start_ts_ms",0))' "$OUT_DIR/trace-start.json" 2>/dev/null || echo 0)"
-    WINDOW_MS=20000; [ "$PRESET" = "full" ] && WINDOW_MS=180000
-    if ! python3 "$SCRIPT_DIR/runner/verify-metrics.py" "$OUT_DIR/node-metrics.csv" "$TS_START_MS" "$WINDOW_MS" >"$OUT_DIR/metrics-series.log" 2>&1; then
+    WINDOW_MS=20000; [ "$PRESET" = "full" ] && WINDOW_MS=180000; [ "$PRESET" = "mech90" ] && WINDOW_MS=90000
+    if ! python3 "$SCRIPT_DIR/runner/verify-metrics.py" "$OUT_DIR/node-metrics.csv" "$TS_START_MS" "$WINDOW_MS" "$ORDERERS" >"$OUT_DIR/metrics-series.log" 2>&1; then
         cat "$OUT_DIR/metrics-series.log"
         MEASURE_OK=0; fail_stage "failed_measurement" "collector_series_incomplete"
     else
@@ -1221,12 +1436,21 @@ if [ "$PREFLIGHT_OK" = "1" ] && [ "$MEASURE_OK" = "1" ]; then
         fi
     fi
 
+    if [ "$MODE" = "kill2" ] && [ -f "$OUT_DIR/fault.json" ]; then
+        if ! python3 "$SCRIPT_DIR/runner/kill2-gate.py" "$OUT_DIR/fault.json" "$OUT_DIR/raw-events.jsonl" "$OUT_DIR/node-metrics.csv" "$FAULT_DURATION" >"$OUT_DIR/kill2-gate.log" 2>&1; then
+            cat "$OUT_DIR/kill2-gate.log"
+            MEASURE_OK=0; fail_stage "failed_measurement" "kill2_fault_gate_failed"
+        else
+            cat "$OUT_DIR/kill2-gate.log"
+        fi
+    fi
+
     if [ "$NETEM_APPLIED" = "1" ]; then
         RESTORE_OK=1
         : >"$OUT_DIR/netem-clear.log"
         case "$MODE" in
             rtt50)
-                for sc in "${PROJECT}-orderer1-netem" "${PROJECT}-orderer2-netem" "${PROJECT}-orderer3-netem" "${PROJECT}-orderer4-netem"; do
+                for sc in "${NETEM_SIDECARS[@]}"; do
                     tc_clear_delay "$sc" >>"$OUT_DIR/netem-clear.log" 2>&1 || RESTORE_OK=0
                 done
                 ;;
