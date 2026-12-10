@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="596" viewBox="0 0 960 596" role="img">
+<rect x="0" y="0" width="100%" height="100%" fill="#ffffff"/>
+<text x="70" y="28" font-family="sans-serif" font-size="17" font-weight="bold" fill="#111827">Batch control: fabric-raft vs fabric-smartbft latency (p95, ms)</text>
+<rect x="80" y="80" width="800" height="330" fill="none" stroke="#374151" stroke-width="1"/>
+<line x1="80" y1="410" x2="880" y2="410" stroke="#e5e7eb" stroke-width="1"/>
+<text x="72" y="414" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">0</text>
+<line x1="80" y1="327.5" x2="880" y2="327.5" stroke="#e5e7eb" stroke-width="1"/>
+<text x="72" y="331.5" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">608.7</text>
+<line x1="80" y1="245" x2="880" y2="245" stroke="#e5e7eb" stroke-width="1"/>
+<text x="72" y="249" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">1217</text>
+<line x1="80" y1="162.5" x2="880" y2="162.5" stroke="#e5e7eb" stroke-width="1"/>
+<text x="72" y="166.5" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">1826</text>
+<line x1="80" y1="80" x2="880" y2="80" stroke="#e5e7eb" stroke-width="1"/>
+<text x="72" y="84" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">2435</text>
+<text x="480" y="448" font-family="sans-serif" font-size="12" fill="#111827" text-anchor="middle">profile / mode</text>
+<text x="18" y="245" font-family="sans-serif" font-size="12" fill="#111827" text-anchor="middle" transform="rotate(-90 18 245)">p95 latency submit-to-observe, ms (median of valid repeats)</text>
+<rect x="116.4" y="137.30969053535128" width="41.6" height="272.69030946464875" fill="#2563eb"/>
+<text x="137.2" y="132.30969053535128" font-family="sans-serif" font-size="10" fill="#111827" text-anchor="middle">2012</text>
+<rect x="162" y="381.1994578721482" width="41.6" height="28.800542127851827" fill="#d97706"/>
+<text x="182.8" y="376.1994578721482" font-family="sans-serif" font-size="10" fill="#111827" text-anchor="middle">212.5</text>
+<text x="160" y="428" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="middle">fabric-raft / baseline</text>
+<text x="297.2" y="404" font-family="sans-serif" font-size="10" fill="#9ca3af" text-anchor="middle">x</text>
+<text x="342.8" y="404" font-family="sans-serif" font-size="10" fill="#9ca3af" text-anchor="middle">x</text>
+<text x="320" y="428" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="middle">fabric-raft / kill1</text>
+<rect x="436.4" y="110.00000000000004" width="41.6" height="299.99999999999994" fill="#2563eb"/>
+<text x="457.2" y="105.00000000000004" font-family="sans-serif" font-size="10" fill="#111827" text-anchor="middle">2213.5</text>
+<rect x="482" y="364.3257284843009" width="41.6" height="45.674271515699104" fill="#d97706"/>
+<text x="502.8" y="359.3257284843009" font-family="sans-serif" font-size="10" fill="#111827" text-anchor="middle">337</text>
+<text x="480" y="428" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="middle">fabric-raft / rtt50</text>
+<rect x="596.4" y="382.89360740908063" width="41.6" height="27.10639259091937" fill="#2563eb"/>
+<text x="617.2" y="377.89360740908063" font-family="sans-serif" font-size="10" fill="#111827" text-anchor="middle">200</text>
+<text x="662.8" y="404" font-family="sans-serif" font-size="10" fill="#9ca3af" text-anchor="middle">x</text>
+<text x="640" y="428" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="middle">fabric-smartbft / baseline</text>
+<rect x="756.4" y="382.21594759430764" width="41.6" height="27.784052405692364" fill="#2563eb"/>
+<text x="777.2" y="377.21594759430764" font-family="sans-serif" font-size="10" fill="#111827" text-anchor="middle">205</text>
+<text x="822.8" y="404" font-family="sans-serif" font-size="10" fill="#9ca3af" text-anchor="middle">x</text>
+<text x="800" y="428" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="middle">fabric-smartbft / kill1</text>
+<rect x="82" y="449" width="14" height="10" fill="#2563eb"/>
+<text x="102" y="458" font-family="sans-serif" font-size="11" fill="#111827">v1 median (valid repeats only; x = none/invalid)</text>
+<rect x="82" y="465" width="14" height="10" fill="#d97706"/>
+<text x="102" y="474" font-family="sans-serif" font-size="11" fill="#111827">v2 exp_a median (valid repeats only; x = none/invalid)</text>
+<text x="82" y="490" font-family="sans-serif" font-size="11" fill="#374151">Raft: v1 BatchTimeout=2s (default) vs v2 BatchTimeout=200ms (exp_a bt=200ms).</text>
+<text x="82" y="506" font-family="sans-serif" font-size="11" fill="#374151">SmartBFT: genesis BatchTimeout default 2s (verified stand value in pair notes); effective RequestBatchMaxInterval=200ms for this stand is a separate knob, not Raft BatchTimeout.</text>
+<text x="82" y="522" font-family="sans-serif" font-size="10" fill="#6b7280">fabric-raft / baseline: v1 complete/3 valid; v2 bt=200ms complete 2/2</text>
+<text x="82" y="536" font-family="sans-serif" font-size="10" fill="#6b7280">fabric-raft / kill1: v1: no valid repeats (failed_0of3); v2 bt=200ms failed 0/2</text>
+<text x="82" y="550" font-family="sans-serif" font-size="10" fill="#6b7280">fabric-raft / rtt50: v1 partial_2of3/2 valid; v2 bt=200ms complete 2/2</text>
+<text x="82" y="564" font-family="sans-serif" font-size="10" fill="#6b7280">fabric-smartbft / baseline: v1 complete/3 valid; v2 n/a</text>
+<text x="82" y="578" font-family="sans-serif" font-size="10" fill="#6b7280">fabric-smartbft / kill1: v1 complete/3 valid; v2 n/a</text>
+</svg>

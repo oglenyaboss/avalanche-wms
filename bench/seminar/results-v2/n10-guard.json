@@ -1,0 +1,14 @@
+{
+  "schema_version": 2,
+  "plan_sha256": "03e961e5996eb842e846058769958c6bf9ab39b3a2434599813f651750074482",
+  "decision": "skipped_host_cpu_bound",
+  "n7_expected_cells": 24,
+  "n7_cells_with_samples": 24,
+  "n7_preflight_failures": 0,
+  "peak_host_cpu_pct": 98.75,
+  "swap_baseline_kb": 0,
+  "swap_peak_kb": 0,
+  "swap_delta_mib": 0.0,
+  "cpu_threshold_pct": 85.0,
+  "swap_threshold_mib": 512.0
+}

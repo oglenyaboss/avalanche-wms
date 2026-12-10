@@ -1,0 +1,62 @@
+{
+  "schema_version": "v1",
+  "profile": "besu",
+  "mode": "kill2",
+  "repeat": 2,
+  "preset": "mech90",
+  "trace_sha256": "4bf169b75ba00fc380be09358678b306da9546379a1e4515d8d3abc2cc46e322",
+  "warmup_sha256": "a768722ad789db4385d789d9301028a3eefacc472e1f9faf38682ff9928c1bb2",
+  "expected_timed_actions": 360,
+  "actions_per_tx": 1,
+  "trace_start_ts_ms": 1796932837115,
+  "stage_status": "ok",
+  "stage_reason": "",
+  "fault": {
+    "fault_type": "kill2",
+    "target_node": "v2-besu-qbft-kill2-n4-rep2-fe0b77c96e32-val3",
+    "target_role": "validator",
+    "signal_ts_ms": 1796932867115,
+    "actual_stop_ts_ms": 1796932867747,
+    "observed_loss_ts_ms": 1796932867747,
+    "actual_start_ts_ms": 1796932897923,
+    "resync_ts_ms": 1796933027579,
+    "overlap_tx_count": null,
+    "netem_rtt_before_ms": null,
+    "netem_rtt_during_ms": null,
+    "netem_rtt_after_ms": null,
+    "target_nodes": [
+      "val3",
+      "val4"
+    ],
+    "target_containers": [
+      "v2-besu-qbft-kill2-n4-rep2-fe0b77c96e32-val3",
+      "v2-besu-qbft-kill2-n4-rep2-fe0b77c96e32-val4"
+    ],
+    "restarted_nodes": [
+      "val3"
+    ],
+    "kept_down_nodes": [
+      "val4"
+    ],
+    "recovery_start_ts_ms": 1796932897923,
+    "kept_down_confirmed": true
+  },
+  "platform_meta": {
+    "chain_id": "31337",
+    "registry_address": "0xf0C80e590330Ea72Cbf67A37B0371b9249CB457C",
+    "wms_address": "0x859FB20beE7Ee5e99237cC094b265415ced8B04A",
+    "validators": "0x53e6e212a23d6f43f069a780f9dc532eee803f5c,0x7b6c6e3d4171a9acf6848c7edd2fc0664e854f38,0xcc1dd19abb9c61ab25cd5406c97cdcd1b107864d,0xf240e36508d9a9f96e3750c07c4f29f32f6eea9f",
+    "validator_count": "4",
+    "node_count": "4",
+    "p256_native_1item_gas": "108785",
+    "p256_raw_valid_result": "0x0000000000000000000000000000000000000000000000000000000000000001",
+    "p256_raw_invalid_result": "0x",
+    "besu_image": "hyperledger/besu:26.11.3",
+    "jvm_opts": "-Xms256m -Xmx768m",
+    "jvm_max_heap_mb": "768",
+    "qbft_outage_stall_observed": "true",
+    "teardown_ok": "true",
+    "project": "v2-besu-qbft-kill2-n4-rep2-fe0b77c96e32",
+    "rpc_url": "http://127.0.0.1:33251"
+  }
+}

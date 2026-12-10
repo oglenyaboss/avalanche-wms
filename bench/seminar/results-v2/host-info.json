@@ -1,0 +1,15 @@
+{
+  "schema_version": 2,
+  "run_id": "v2-20261210T192146-16a7d777",
+  "base_sha": "16a7d777849b17c96ed3b6c6eabb013040a9d22c",
+  "started_at_rfc3339": "2026-12-11T00:21:46+05:00",
+  "timezone": "+05",
+  "cpu_model": "Apple M1 Max",
+  "cpu_count": 10,
+  "ram_total_kb": 65690144,
+  "docker_version": "Docker version 29.10.1, build c48360f51c",
+  "kernel": "Linux 7.3.0-7-1-ARCH",
+  "hostname": "lenya",
+  "archive_dir": "/home/lenya/Projects/personal/avalanche-seminar-v2-143/bench/seminar/.archive/v2-v2-20261210T192146-16a7d777",
+  "plan_sha256": "03e961e5996eb842e846058769958c6bf9ab39b3a2434599813f651750074482"
+}

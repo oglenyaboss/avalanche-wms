@@ -1,0 +1,58 @@
+{
+  "schema_version": "v1",
+  "profile": "fabric-smartbft",
+  "mode": "kill2",
+  "repeat": 1,
+  "valid": true,
+  "invalid_reasons": [],
+  "expected_actions": 360,
+  "unique_submitted": 360,
+  "applied": 225,
+  "rejected": 0,
+  "invalid_mvcc": 0,
+  "timeouts": 0,
+  "errors": 135,
+  "latency_submit_to_observe_ms": {
+    "p50": 195,
+    "p95": 27551,
+    "p99": 29803
+  },
+  "latency_schedule_to_observe_ms": {
+    "p50": 202,
+    "p95": 27560,
+    "p99": 29811
+  },
+  "max_block_stall_sec": 58.936,
+  "drain_sec": 4.561,
+  "drain_cutoff_sec": 120,
+  "window_breakdown": {
+    "fault": {
+      "applied": 0,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 0,
+      "errors": 121
+    },
+    "post": {
+      "applied": 102,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 0,
+      "errors": 14
+    },
+    "pre": {
+      "applied": 123,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 0,
+      "errors": 0
+    }
+  },
+  "polls_per_block": null,
+  "post_recovery_applied": 102,
+  "outage_height_delta": 0,
+  "outage_stall_observed": true,
+  "observed_in_outage_count": 121,
+  "outage_lost_count": 135,
+  "schedule_skew_count": 0
+}

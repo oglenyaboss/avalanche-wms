@@ -1,0 +1,16 @@
+{
+  "fault_type": "kill1",
+  "target_node": "orderer3",
+  "target_role": "orderer-leader",
+  "signal_ts_ms": 1796930838061,
+  "actual_stop_ts_ms": 1796930838323,
+  "observed_loss_ts_ms": 1796930838367,
+  "actual_start_ts_ms": 1796930868427,
+  "resync_ts_ms": 1796930870981,
+  "overlap_tx_count": null,
+  "netem_rtt_before_ms": null,
+  "netem_rtt_during_ms": null,
+  "netem_rtt_after_ms": null,
+  "leader_change_during_outage": true,
+  "leader_change_observed": true
+}

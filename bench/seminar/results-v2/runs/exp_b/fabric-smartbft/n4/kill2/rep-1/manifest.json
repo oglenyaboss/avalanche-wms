@@ -1,0 +1,62 @@
+{
+  "schema_version": "v1",
+  "profile": "fabric-smartbft",
+  "mode": "kill2",
+  "repeat": 1,
+  "preset": "mech90",
+  "trace_sha256": "4bf169b75ba00fc380be09358678b306da9546379a1e4515d8d3abc2cc46e322",
+  "warmup_sha256": "a768722ad789db4385d789d9301028a3eefacc472e1f9faf38682ff9928c1bb2",
+  "expected_timed_actions": 360,
+  "actions_per_tx": 1,
+  "trace_start_ts_ms": 1796932421523,
+  "stage_status": "ok",
+  "stage_reason": "",
+  "fault": {
+    "fault_type": "kill2",
+    "target_node": "v2-fabric-smartbft-kill2-n4-rep1-1da0261d80f2-orderer2-1",
+    "target_role": "orderer-quorum",
+    "signal_ts_ms": 1796932451523,
+    "actual_stop_ts_ms": 1796932452248,
+    "observed_loss_ts_ms": 1796932452248,
+    "actual_start_ts_ms": 1796932482351,
+    "resync_ts_ms": 1796932482468,
+    "overlap_tx_count": null,
+    "target_nodes": [
+      "orderer2",
+      "orderer1"
+    ],
+    "target_containers": [
+      "v2-fabric-smartbft-kill2-n4-rep1-1da0261d80f2-orderer2-1",
+      "v2-fabric-smartbft-kill2-n4-rep1-1da0261d80f2-orderer1-1"
+    ],
+    "restarted_nodes": [
+      "orderer2"
+    ],
+    "kept_down_nodes": [
+      "orderer1"
+    ],
+    "recovery_start_ts_ms": 1796932482351,
+    "kept_down_confirmed": true,
+    "target_errors": {},
+    "netem_rtt_before_ms": null,
+    "netem_rtt_during_ms": null,
+    "netem_rtt_after_ms": null
+  },
+  "platform_meta": {
+    "fabric_version": "3.1.5",
+    "consensus": "BFT",
+    "channel_id": "warehouse",
+    "chaincode": "seminar",
+    "endorsement_policy": "OutOf(3, 'Org1MSP.peer', 'Org2MSP.peer', 'Org3MSP.peer', 'Org4MSP.peer')",
+    "gateway": "github.com/hyperledger/fabric-gateway v1.10.1",
+    "runner": "fabric-gateway-go",
+    "actions_per_tx": "1",
+    "fault_semantics": "kill2-quorum: SIGKILL orderer leader + first follower, restart follower only, leader kept down, target_role=orderer-quorum",
+    "orderer_count": "4",
+    "peer_count": "4",
+    "node_count": "8",
+    "batch_timeout": "2s",
+    "teardown_ok": "true",
+    "project": "v2-fabric-smartbft-kill2-n4-rep1-1da0261d80f2"
+  }
+}

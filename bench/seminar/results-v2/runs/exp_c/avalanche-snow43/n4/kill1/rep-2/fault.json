@@ -1,0 +1,14 @@
+{
+  "fault_type": "kill1",
+  "target_node": "v2-avalanche-snow43-kill1-n4-rep2-b5c08270899d-val4",
+  "target_role": "validator",
+  "signal_ts_ms": 1796934901772,
+  "actual_stop_ts_ms": 1796934901964,
+  "observed_loss_ts_ms": 1796934901970,
+  "actual_start_ts_ms": 1796934932157,
+  "resync_ts_ms": 1796934932788,
+  "overlap_tx_count": 121,
+  "netem_rtt_before_ms": null,
+  "netem_rtt_during_ms": null,
+  "netem_rtt_after_ms": null
+}

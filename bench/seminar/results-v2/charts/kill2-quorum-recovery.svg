@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540" role="img">
+<rect x="0" y="0" width="100%" height="100%" fill="#ffffff"/>
+<text x="70" y="28" font-family="sans-serif" font-size="17" font-weight="bold" fill="#111827">Exp B kill2 quorum loss: outage height delta by profile</text>
+<rect x="80" y="80" width="790" height="320" fill="none" stroke="#374151" stroke-width="1"/>
+<line x1="80" y1="400" x2="870" y2="400" stroke="#e5e7eb" stroke-width="1"/>
+<text x="72" y="404" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">0</text>
+<line x1="80" y1="320" x2="870" y2="320" stroke="#e5e7eb" stroke-width="1"/>
+<text x="72" y="324" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">2.5</text>
+<line x1="80" y1="240" x2="870" y2="240" stroke="#e5e7eb" stroke-width="1"/>
+<text x="72" y="244" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">5</text>
+<line x1="80" y1="160" x2="870" y2="160" stroke="#e5e7eb" stroke-width="1"/>
+<text x="72" y="164" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">7.5</text>
+<line x1="80" y1="80" x2="870" y2="80" stroke="#e5e7eb" stroke-width="1"/>
+<text x="72" y="84" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">10</text>
+<text x="475" y="438" font-family="sans-serif" font-size="12" fill="#111827" text-anchor="middle">profile (exp_b)</text>
+<text x="18" y="240" font-family="sans-serif" font-size="12" fill="#111827" text-anchor="middle" transform="rotate(-90 18 240)">outage_height_delta, blocks (median of valid repeats)</text>
+<rect x="119.5" y="400" width="79" height="0" fill="#2563eb"/>
+<text x="159" y="394" font-family="sans-serif" font-size="11" fill="#111827" text-anchor="middle">0</text>
+<circle cx="149" cy="400" r="3.5" fill="#111827"/>
+<text x="159" y="418" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="middle">snow32 / kill2</text>
+<rect x="277.5" y="400" width="79" height="0" fill="#dc2626"/>
+<text x="317" y="394" font-family="sans-serif" font-size="11" fill="#111827" text-anchor="middle">0</text>
+<circle cx="307" cy="400" r="3.5" fill="#111827"/>
+<text x="317" y="418" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="middle">snow43 / kill2</text>
+<text x="475" y="392" font-family="sans-serif" font-size="11" fill="#9ca3af" text-anchor="middle">no valid data</text>
+<text x="475" y="418" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="middle">besu-qbft / kill2</text>
+<rect x="593.5" y="400" width="79" height="0" fill="#d97706"/>
+<text x="633" y="394" font-family="sans-serif" font-size="11" fill="#111827" text-anchor="middle">0</text>
+<circle cx="623" cy="400" r="3.5" fill="#111827"/>
+<circle cx="633" cy="400" r="3.5" fill="#111827"/>
+<text x="633" y="418" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="middle">fabric-raft / kill2</text>
+<rect x="751.5" y="400" width="79" height="0" fill="#7c3aed"/>
+<text x="791" y="394" font-family="sans-serif" font-size="11" fill="#111827" text-anchor="middle">0</text>
+<circle cx="781" cy="400" r="3.5" fill="#111827"/>
+<circle cx="791" cy="400" r="3.5" fill="#111827"/>
+<text x="791" y="418" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="middle">fabric-smartbft / kill2</text>
+<text x="82" y="448" font-family="sans-serif" font-size="11" fill="#111827">Bars/dots: outage_height_delta (neutral — 0 = stalled in outage, &gt;0 = chain progressed during outage; both drawn as measured).</text>
+<text x="82" y="464" font-family="sans-serif" font-size="11" fill="#374151">snow32: pre_applied_med=123 outage_applied_med=158 post_applied_med=79 outage_lost_med=0 stall_observed=true coverage=partial valid=1/2</text>
+<text x="82" y="480" font-family="sans-serif" font-size="11" fill="#374151">snow43: pre_applied_med=123 outage_applied_med=141 post_applied_med=96 outage_lost_med=0 stall_observed=true coverage=partial valid=1/2</text>
+<text x="82" y="496" font-family="sans-serif" font-size="11" fill="#374151">besu-qbft: pre_applied_med=null outage_applied_med=null post_applied_med=null outage_lost_med=n/a stall_observed=n/a coverage=failed valid=0/2</text>
+<text x="82" y="512" font-family="sans-serif" font-size="11" fill="#374151">fabric-raft: pre_applied_med=122 outage_applied_med=2 post_applied_med=68.5 outage_lost_med=167.5 stall_observed=true coverage=complete valid=2/2</text>
+<text x="82" y="528" font-family="sans-serif" font-size="11" fill="#374151">fabric-smartbft: pre_applied_med=123 outage_applied_med=0 post_applied_med=104.5 outage_lost_med=132.5 stall_observed=true coverage=complete valid=2/2</text>
+</svg>

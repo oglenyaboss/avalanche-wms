@@ -1,0 +1,53 @@
+{
+  "schema_version": "v1",
+  "profile": "besu",
+  "mode": "kill2",
+  "repeat": 1,
+  "valid": false,
+  "invalid_reasons": [
+    "kill2_post_applied_zero"
+  ],
+  "expected_actions": 360,
+  "unique_submitted": 332,
+  "applied": 320,
+  "rejected": 0,
+  "invalid_mvcc": 0,
+  "timeouts": 0,
+  "errors": 40,
+  "latency_submit_to_observe_ms": {
+    "p50": 56060,
+    "p95": 91632,
+    "p99": 94903
+  },
+  "latency_schedule_to_observe_ms": {
+    "p50": 56063,
+    "p95": 91637,
+    "p99": 94906
+  },
+  "max_block_stall_sec": 59.379,
+  "drain_sec": 36.09,
+  "drain_cutoff_sec": 120,
+  "window_breakdown": {
+    "fault": {
+      "applied": 197,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 0,
+      "errors": 40
+    },
+    "pre": {
+      "applied": 123,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 0,
+      "errors": 0
+    }
+  },
+  "polls_per_block": null,
+  "post_recovery_applied": 0,
+  "outage_height_delta": 0,
+  "outage_stall_observed": true,
+  "observed_in_outage_count": 0,
+  "outage_lost_count": 40,
+  "schedule_skew_count": 0
+}

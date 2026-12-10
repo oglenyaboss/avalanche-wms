@@ -1,0 +1,60 @@
+{
+  "schema_version": "v1",
+  "profile": "snow32",
+  "mode": "kill2",
+  "repeat": 2,
+  "valid": false,
+  "invalid_reasons": [
+    "kill2_post_outage_errors"
+  ],
+  "expected_actions": 360,
+  "unique_submitted": 352,
+  "applied": 352,
+  "rejected": 0,
+  "invalid_mvcc": 0,
+  "timeouts": 0,
+  "errors": 8,
+  "latency_submit_to_observe_ms": {
+    "p50": 17744,
+    "p95": 35990,
+    "p99": 38149
+  },
+  "latency_schedule_to_observe_ms": {
+    "p50": 17747,
+    "p95": 35994,
+    "p99": 38154
+  },
+  "max_block_stall_sec": 36.125,
+  "drain_sec": 4.775,
+  "drain_cutoff_sec": 120,
+  "window_breakdown": {
+    "fault": {
+      "applied": 141,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 0,
+      "errors": 0
+    },
+    "post": {
+      "applied": 88,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 0,
+      "errors": 8
+    },
+    "pre": {
+      "applied": 123,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 0,
+      "errors": 0
+    }
+  },
+  "polls_per_block": null,
+  "post_recovery_applied": 88,
+  "outage_height_delta": 0,
+  "outage_stall_observed": true,
+  "observed_in_outage_count": 0,
+  "outage_lost_count": 0,
+  "schedule_skew_count": 0
+}

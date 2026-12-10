@@ -1,0 +1,10 @@
+{
+  "schema_version": 2,
+  "plan_sha256": "03e961e5996eb842e846058769958c6bf9ab39b3a2434599813f651750074482",
+  "cutoff_reached": false,
+  "deadline_local_rfc3339": "2026-12-11T07:00:00+05:00",
+  "deadline_unix": 1796954400,
+  "triggered_at_unix": null,
+  "interrupted_cell_id": null,
+  "skipped_cell_ids": []
+}
