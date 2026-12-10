@@ -263,15 +263,19 @@ func TestDuplicateActionIDInvalid(t *testing.T) {
 }
 
 func TestMaxBlockStallFlatVsGrowing(t *testing.T) {
+	flatRows := flatMetrics(testTraceStart, 46, 1000)
+	if whole := MaxBlockStallSec(flatRows); whole == nil || *whole < 45 {
+		t.Fatalf("whole-series flat stall=%v want >=45", whole)
+	}
 	fx := validFixture(t)
-	fx.metrics = flatMetrics(testTraceStart, 46, 1000)
+	fx.metrics = flatRows
 	opts := writeFixture(t, fx)
 	summary, err := Compute(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if summary.MaxBlockStallSec == nil || *summary.MaxBlockStallSec < 45 {
-		t.Fatalf("flat stall=%v want >=45", summary.MaxBlockStallSec)
+	if summary.MaxBlockStallSec == nil || *summary.MaxBlockStallSec != 20.0 {
+		t.Fatalf("windowed flat stall=%v want 20 (45s series clipped to smoke 20s window)", summary.MaxBlockStallSec)
 	}
 
 	fx2 := validFixture(t)
@@ -649,6 +653,45 @@ func TestSingleMetricsSampleNotMeasurable(t *testing.T) {
 	}
 }
 
+func TestSingleInstantMetricsNotMeasurable(t *testing.T) {
+	fx := validFixture(t)
+	fx.metrics = growingMetrics(testTraceStart, 4, 0)
+	opts := writeFixture(t, fx)
+	summary, err := Compute(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.MaxBlockStallSec != nil {
+		t.Fatalf("stall=%v want nil for single-instant series", *summary.MaxBlockStallSec)
+	}
+	assertReason(t, summary, "missing_validator_metrics")
+	if summary.Valid {
+		t.Fatal("want invalid with single-instant metrics series")
+	}
+}
+
+func TestKill2PostBoundaryAtRestartWithoutResync(t *testing.T) {
+	stop := testTraceStart + 30000
+	start := testTraceStart + 60000
+	fault := &common.FaultRecord{
+		FaultType:       "kill2",
+		ActualStopTsMs:  int64ptr(stop),
+		ActualStartTsMs: int64ptr(start),
+	}
+	ev := common.RawEvent{SubmitTsMs: start, ObserveTsMs: start + 10}
+	if got := classifyWindow(ev, int64ptr(testTraceStart), testTraceStart+90000, fault); got != "post" {
+		t.Fatalf("kill2 at restart without resync bucket=%q want post", got)
+	}
+	kill1Fault := &common.FaultRecord{
+		FaultType:       "kill1",
+		ActualStopTsMs:  int64ptr(stop),
+		ActualStartTsMs: int64ptr(start),
+	}
+	if got := classifyWindow(ev, int64ptr(testTraceStart), testTraceStart+90000, kill1Fault); got != "fault" {
+		t.Fatalf("kill1 at restart bucket=%q want fault", got)
+	}
+}
+
 func TestRejectedExtendsDrain(t *testing.T) {
 	fx := validFixture(t)
 	windowEnd := testTraceStart + 20000
@@ -750,5 +793,440 @@ func TestWindowClassification(t *testing.T) {
 	}
 	if _, bad := summary.WindowBreakdown["timed"]; bad {
 		t.Fatalf("timed must not be a window bucket: %v", summary.WindowBreakdown)
+	}
+}
+
+func kill2Fixture(t *testing.T) fixture {
+	t.Helper()
+	stop := testTraceStart + 30000
+	start := testTraceStart + 60000
+	fault := common.FaultRecord{
+		FaultType:         "kill2",
+		TargetNode:        "val3",
+		SignalTsMs:        stop,
+		ActualStopTsMs:    int64ptr(stop),
+		ObservedLossTsMs:  int64ptr(stop + 500),
+		ActualStartTsMs:   int64ptr(start),
+		ResyncTsMs:        int64ptr(start + 5000),
+		TargetNodes:       []string{"val3", "val4"},
+		TargetContainers:  []string{"proj-val3", "proj-val4"},
+		RestartedNodes:    []string{"val3"},
+		KeptDownNodes:     []string{"val4"},
+		RecoveryStartTsMs: int64ptr(start),
+	}
+	kept := true
+	fault.KeptDownConfirmed = &kept
+	offsets := []int64{1000, 5000, 31000, 35000, 70000, 80000}
+	statuses := []string{"applied", "applied", "timeout", "error", "applied", "applied"}
+	var trace []common.TraceAction
+	var raw []common.RawEvent
+	for i, offset := range offsets {
+		id := fmt.Sprintf("00000000-0000-0000-0000-%012d", i+1)
+		submit := testTraceStart + offset + 5
+		observe := submit + 10
+		if statuses[i] != "applied" {
+			observe = submit + 1000
+		}
+		trace = append(trace, common.TraceAction{
+			SchemaVersion: common.SchemaVersion, Phase: common.PhaseTimed, Seq: int64(i),
+			ActionID: id, ActionType: common.ActionReceive, ScheduledOffsetMs: offset,
+			OrgID: "22222222-2222-2222-2222-222222222222",
+		})
+		raw = append(raw, common.RawEvent{
+			SchemaVersion: common.SchemaVersion, ActionID: id, ActionType: common.ActionReceive,
+			Phase: common.PhaseTimed, ScheduledOffsetMs: offset, SubmitTsMs: submit, ObserveTsMs: observe,
+			ConfirmLatencyMs: observe - submit, E2EFromScheduleMs: observe - (testTraceStart + offset),
+			TxHash: "0xabc", BlockNumber: int64(i + 1), Status: statuses[i], Window: "timed",
+		})
+	}
+	var metrics []common.NodeMetricRow
+	addRow := func(node string, offsetMs, height int64) {
+		polls := offsetMs / 100
+		metrics = append(metrics, common.NodeMetricRow{
+			TsMs: testTraceStart + offsetMs, NodeID: node, Role: "validator",
+			Height: &height, PollsTotal: &polls, AcceptedBlocksTotal: &height, HealthOK: true,
+		})
+	}
+	for _, node := range []string{"val1", "val2", "val3", "val4"} {
+		for _, offset := range []int64{0, 10000, 20000} {
+			addRow(node, offset, 90+offset/10000)
+		}
+		for _, offset := range []int64{70000, 80000, 90000} {
+			addRow(node, offset, 110+(offset-70000)/10000)
+		}
+	}
+	for _, offset := range []int64{30000, 40000, 50000, 60000} {
+		addRow("val1", offset, 100)
+		addRow("val2", offset, 103)
+	}
+	return fixture{
+		dir: t.TempDir(), trace: trace, raw: raw, fault: &fault, metrics: metrics,
+		manifest: common.RunManifest{
+			SchemaVersion: common.SchemaVersion, Profile: "test", Mode: "kill2", Repeat: 1,
+			Preset: "mech90", ExpectedTimedActions: 6, TraceStartTsMs: int64ptr(testTraceStart),
+			StageStatus: common.StageOK,
+		},
+	}
+}
+
+func kill2OutageRow(node string, offsetMs, height int64) common.NodeMetricRow {
+	polls := offsetMs / 100
+	return common.NodeMetricRow{
+		TsMs: testTraceStart + offsetMs, NodeID: node, Role: "validator",
+		Height: &height, PollsTotal: &polls, AcceptedBlocksTotal: &height, HealthOK: true,
+	}
+}
+
+func replaceKill2OutageSamples(fx *fixture, node string, samples []common.NodeMetricRow) {
+	stop := testTraceStart + 30000
+	start := testTraceStart + 60000
+	var kept []common.NodeMetricRow
+	for _, row := range fx.metrics {
+		if row.NodeID == node && row.TsMs >= stop && row.TsMs <= start {
+			continue
+		}
+		kept = append(kept, row)
+	}
+	fx.metrics = append(kept, samples...)
+}
+
+func TestKill2Validity(t *testing.T) {
+	t.Run("valid kill2 with outage loss and post recovery", func(t *testing.T) {
+		fx := kill2Fixture(t)
+		opts := writeFixture(t, fx)
+		summary, err := Compute(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !summary.Valid {
+			t.Fatalf("want valid kill2, reasons=%v", summary.InvalidReasons)
+		}
+		post := summary.WindowBreakdown["post"].Applied
+		if summary.PostRecoveryApplied == nil || *summary.PostRecoveryApplied != int64(post) || *summary.PostRecoveryApplied <= 0 {
+			t.Fatalf("post_recovery_applied=%v want breakdown post=%d >0", summary.PostRecoveryApplied, post)
+		}
+		if summary.OutageHeightDelta == nil || *summary.OutageHeightDelta != 0 {
+			t.Fatalf("outage_height_delta=%v want 0 (per-survivor, not pooled 3)", summary.OutageHeightDelta)
+		}
+		if summary.OutageStallObserved == nil || !*summary.OutageStallObserved {
+			t.Fatalf("outage_stall_observed=%v want true", summary.OutageStallObserved)
+		}
+		if summary.ObservedInOutageCount == nil || *summary.ObservedInOutageCount != 2 {
+			t.Fatalf("observed_in_outage=%v want 2", summary.ObservedInOutageCount)
+		}
+		if summary.OutageLostCount == nil || *summary.OutageLostCount != 2 {
+			t.Fatalf("outage_lost=%v want 2", summary.OutageLostCount)
+		}
+	})
+
+	t.Run("frozen survivors at different heights give delta zero", func(t *testing.T) {
+		fx := kill2Fixture(t)
+		opts := writeFixture(t, fx)
+		summary, err := Compute(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if summary.OutageHeightDelta == nil || *summary.OutageHeightDelta != 0 {
+			t.Fatalf("outage_height_delta=%v want 0, pooled max-min would be 3", summary.OutageHeightDelta)
+		}
+	})
+
+	t.Run("same timestamp samples are insufficient", func(t *testing.T) {
+		fx := kill2Fixture(t)
+		replaceKill2OutageSamples(&fx, "val1", []common.NodeMetricRow{
+			kill2OutageRow("val1", 40000, 100), kill2OutageRow("val1", 40000, 100),
+		})
+		replaceKill2OutageSamples(&fx, "val2", []common.NodeMetricRow{
+			kill2OutageRow("val2", 40000, 103), kill2OutageRow("val2", 40000, 103),
+		})
+		opts := writeFixture(t, fx)
+		summary, err := Compute(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if summary.Valid {
+			t.Fatal("want invalid for same-timestamp outage samples")
+		}
+		assertReason(t, summary, "insufficient_outage_samples")
+	})
+
+	t.Run("duplicate target nodes invalid", func(t *testing.T) {
+		fx := kill2Fixture(t)
+		fx.fault.TargetNodes = []string{"val3", "val3"}
+		opts := writeFixture(t, fx)
+		summary, err := Compute(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if summary.Valid {
+			t.Fatal("want invalid for duplicate target_nodes")
+		}
+	})
+
+	t.Run("restarted non-target invalid", func(t *testing.T) {
+		fx := kill2Fixture(t)
+		fx.fault.RestartedNodes = []string{"val1"}
+		opts := writeFixture(t, fx)
+		summary, err := Compute(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if summary.Valid {
+			t.Fatal("want invalid when restarted node is not a target")
+		}
+	})
+
+	t.Run("missing loss resync or unconfirmed kept-down invalid", func(t *testing.T) {
+		mutations := []func(f *common.FaultRecord){
+			func(f *common.FaultRecord) { f.ObservedLossTsMs = nil },
+			func(f *common.FaultRecord) { f.ResyncTsMs = nil },
+			func(f *common.FaultRecord) { v := false; f.KeptDownConfirmed = &v },
+		}
+		for _, mutate := range mutations {
+			fx := kill2Fixture(t)
+			mutate(fx.fault)
+			opts := writeFixture(t, fx)
+			summary, err := Compute(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if summary.Valid {
+				t.Fatalf("want invalid, reasons=%v", summary.InvalidReasons)
+			}
+		}
+	})
+
+	t.Run("kill2 fault on baseline manifest invalid", func(t *testing.T) {
+		fx := kill2Fixture(t)
+		fx.manifest.Mode = "baseline"
+		opts := writeFixture(t, fx)
+		summary, err := Compute(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if summary.Valid {
+			t.Fatal("want invalid for kill2 fault on baseline manifest")
+		}
+		assertReason(t, summary, "kill2_mode_fault_mismatch")
+	})
+
+	t.Run("unrelated pre and post errors invalid", func(t *testing.T) {
+		fx := kill2Fixture(t)
+		fx.raw[1].Status = "error"
+		opts := writeFixture(t, fx)
+		summary, err := Compute(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if summary.Valid {
+			t.Fatal("want invalid for unrelated pre error")
+		}
+		assertReason(t, summary, "kill2_pre_outage_errors")
+
+		fx2 := kill2Fixture(t)
+		fx2.raw[5].Status = "timeout"
+		opts2 := writeFixture(t, fx2)
+		summary2, err := Compute(opts2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if summary2.Valid {
+			t.Fatal("want invalid for unrelated post error")
+		}
+		assertReason(t, summary2, "kill2_post_outage_errors")
+	})
+
+	t.Run("zero post applied invalid", func(t *testing.T) {
+		fx := kill2Fixture(t)
+		fx.raw[4].Status = "timeout"
+		fx.raw[5].Status = "timeout"
+		opts := writeFixture(t, fx)
+		summary, err := Compute(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if summary.Valid {
+			t.Fatal("want invalid for zero post applied")
+		}
+		assertReason(t, summary, "kill2_post_applied_zero")
+	})
+
+	t.Run("zero overlap evidence invalid", func(t *testing.T) {
+		fx := kill2Fixture(t)
+		fx.raw[2].SubmitTsMs = testTraceStart + 72005
+		fx.raw[2].ObserveTsMs = fx.raw[2].SubmitTsMs + 10
+		fx.raw[3].SubmitTsMs = testTraceStart + 72015
+		fx.raw[3].ObserveTsMs = fx.raw[3].SubmitTsMs + 10
+		opts := writeFixture(t, fx)
+		summary, err := Compute(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if summary.Valid {
+			t.Fatal("want invalid for scheduled-only overlap with zero actual submissions in fault window")
+		}
+		assertReason(t, summary, "fault_overlap_tx_count_zero")
+	})
+
+	t.Run("rejected and invalid_mvcc inside outage invalid", func(t *testing.T) {
+		fx := kill2Fixture(t)
+		fx.raw[2].Status = "invalid_mvcc"
+		fx.raw[3].Status = "rejected"
+		opts := writeFixture(t, fx)
+		summary, err := Compute(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if summary.Valid {
+			t.Fatal("want invalid when rejected/invalid_mvcc occur inside outage window")
+		}
+		assertReason(t, summary, "kill2_outage_disallowed_outcome")
+	})
+
+	t.Run("insufficient separated survivor samples invalid", func(t *testing.T) {
+		fx := kill2Fixture(t)
+		replaceKill2OutageSamples(&fx, "val1", []common.NodeMetricRow{kill2OutageRow("val1", 40000, 100)})
+		replaceKill2OutageSamples(&fx, "val2", []common.NodeMetricRow{kill2OutageRow("val2", 45000, 103)})
+		opts := writeFixture(t, fx)
+		summary, err := Compute(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if summary.Valid {
+			t.Fatal("want invalid for <2 separated outage samples per survivor")
+		}
+		assertReason(t, summary, "insufficient_outage_samples")
+	})
+}
+
+func TestMaxBlockStallWindowed(t *testing.T) {
+	mk := func(offsetMs, height int64) common.NodeMetricRow {
+		return common.NodeMetricRow{
+			TsMs: testTraceStart + offsetMs, NodeID: "v1", Role: "validator",
+			Height: &height, HealthOK: true,
+		}
+	}
+	rows := []common.NodeMetricRow{mk(0, 0), mk(89000, 1), mk(210000, 2)}
+	if whole := MaxBlockStallSec(rows); whole == nil || *whole <= 90 {
+		t.Fatalf("whole-series stall=%v want >90 (121) to show the drain-tail bug", whole)
+	}
+	stall := MaxBlockStallSecWindowed(rows, testTraceStart, testTraceStart+90000)
+	if stall == nil || *stall > 90 || *stall != 89 {
+		t.Fatalf("windowed stall=%v want 89 (<=90, not 121)", stall)
+	}
+
+	manifestData, err := os.ReadFile(filepath.Join("..", "results", "runs", "fabric-raft", "kill1", "rep-1", "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		TraceStartTsMs *int64 `json:"trace_start_ts_ms"`
+	}
+	if err := json.Unmarshal(manifestData, &manifest); err != nil || manifest.TraceStartTsMs == nil {
+		t.Fatalf("fabric manifest trace start: %v %v", manifest.TraceStartTsMs, err)
+	}
+	fabricRows, err := readNodeMetrics(filepath.Join("..", "results", "runs", "fabric-raft", "kill1", "rep-1", "node-metrics.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fabricStall := MaxBlockStallSecWindowed(fabricRows, *manifest.TraceStartTsMs, *manifest.TraceStartTsMs+180000)
+	if fabricStall == nil || *fabricStall < 10 || *fabricStall > 14 {
+		t.Fatalf("fabric windowed stall=%v want in [10,14] (~12.074)", fabricStall)
+	}
+}
+
+func TestPlatformMetaProducerFormAndCSVCompat12And14(t *testing.T) {
+	fx := validFixture(t)
+	opts := writeFixture(t, fx)
+	rawManifest := fmt.Sprintf(`{"schema_version":"v1","profile":"test","mode":"none","repeat":1,"preset":"smoke","expected_timed_actions":5,"trace_start_ts_ms":%d,"stage_status":"ok","platform_meta":{"node_count":"7"}}`, testTraceStart)
+	if err := os.WriteFile(filepath.Join(fx.dir, "manifest.json"), []byte(rawManifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := Compute(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !summary.Valid {
+		t.Fatalf("producer string platform_meta must decode without invalid_manifest, reasons=%v", summary.InvalidReasons)
+	}
+
+	var b12 strings.Builder
+	b12.WriteString("ts_ms,node_id,role,height,connected_weight_pct,health_ok,peers,polls_total,accepted_blocks_total,cpu_pct,mem_mb,leader_id\n")
+	for _, row := range growingMetrics(testTraceStart-1000, 10, 1000) {
+		b12.WriteString(strings.Join(strings.Split(row.CSVLine(), ",")[:12], ",") + "\n")
+	}
+	path12 := filepath.Join(fx.dir, "metrics12.csv")
+	if err := os.WriteFile(path12, []byte(b12.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rows12, err := readNodeMetrics(path12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows12 {
+		if row.NetRxBytes != nil || row.NetTxBytes != nil {
+			t.Fatalf("12-column v1 row must have nil NetIO, got %+v", row)
+		}
+	}
+	opts.MetricsPath = path12
+	summary12, err := Compute(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !summary12.Valid {
+		t.Fatalf("12-column v1 CSV must compute valid, reasons=%v", summary12.InvalidReasons)
+	}
+
+	rx := uint64(4242)
+	tx := uint64(777)
+	rows14 := growingMetrics(testTraceStart-1000, 10, 1000)
+	for i := range rows14 {
+		rows14[i].NetRxBytes = &rx
+		rows14[i].NetTxBytes = &tx
+	}
+	path14 := filepath.Join(fx.dir, "metrics14.csv")
+	writeMetrics(t, path14, rows14)
+	rowsRead14, err := readNodeMetrics(path14)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rowsRead14) == 0 || rowsRead14[0].NetRxBytes == nil || *rowsRead14[0].NetRxBytes != 4242 || rowsRead14[0].NetTxBytes == nil || *rowsRead14[0].NetTxBytes != 777 {
+		t.Fatalf("14-column NetIO=%v/%v want 4242/777", rowsRead14[0].NetRxBytes, rowsRead14[0].NetTxBytes)
+	}
+	opts.MetricsPath = path14
+	summary14, err := Compute(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !summary14.Valid {
+		t.Fatalf("14-column v2 CSV must compute valid, reasons=%v", summary14.InvalidReasons)
+	}
+}
+
+func TestScheduleSamplesMatchedSet(t *testing.T) {
+	fx := validFixture(t)
+	fx.trace = fx.trace[:1]
+	fx.raw = fx.raw[:1]
+	fx.manifest.ExpectedTimedActions = 1
+	fx.raw[0].SubmitTsMs = testTraceStart - 500
+	fx.raw[0].ObserveTsMs = testTraceStart - 250
+	fx.raw[0].ConfirmLatencyMs = 250
+	fx.raw[0].E2EFromScheduleMs = -250
+	opts := writeFixture(t, fx)
+	summary, err := Compute(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !summary.Valid {
+		t.Fatalf("want valid skewed fixture, reasons=%v", summary.InvalidReasons)
+	}
+	if summary.ScheduleSkewCount != 1 {
+		t.Fatalf("schedule_skew_count=%d want 1", summary.ScheduleSkewCount)
+	}
+	if summary.LatencySubmitToObserveMs == nil || summary.LatencySubmitToObserveMs.P50 == nil || *summary.LatencySubmitToObserveMs.P50 != 250 {
+		t.Fatalf("submit latency=%+v want p50 250", summary.LatencySubmitToObserveMs)
+	}
+	if summary.LatencyScheduleToObserveMs == nil || summary.LatencyScheduleToObserveMs.P50 == nil || *summary.LatencyScheduleToObserveMs.P50 != -250 {
+		t.Fatalf("schedule latency=%+v want p50 -250 (same matched set as submit samples)", summary.LatencyScheduleToObserveMs)
 	}
 }

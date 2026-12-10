@@ -136,8 +136,88 @@ func maxBlockStallMs(rows []common.NodeMetricRow) (int64, bool) {
 	return best, true
 }
 
+func maxBlockStallMsWindowed(rows []common.NodeMetricRow, windowStartMs, windowEndMs int64) (int64, bool) {
+	var series []common.NodeMetricRow
+	for _, row := range rows {
+		if row.Role != "validator" && row.Role != "orderer" {
+			continue
+		}
+		if row.Height == nil {
+			continue
+		}
+		series = append(series, row)
+	}
+	if len(series) < 2 {
+		return 0, false
+	}
+	sort.SliceStable(series, func(i, j int) bool { return series[i].TsMs < series[j].TsMs })
+	firstTs := series[0].TsMs
+	lastTs := series[len(series)-1].TsMs
+	if lastTs == firstTs || lastTs < windowStartMs || firstTs > windowEndMs {
+		return 0, false
+	}
+	clip := func(startMs, endMs int64) int64 {
+		s := startMs
+		if s < windowStartMs {
+			s = windowStartMs
+		}
+		e := endMs
+		if e > windowEndMs {
+			e = windowEndMs
+		}
+		if e > s {
+			return e - s
+		}
+		return 0
+	}
+	var best int64
+	var curMax int64
+	var lastGrowthTs int64
+	started := false
+	grewInWindow := false
+	for _, row := range series {
+		h := *row.Height
+		if !started {
+			curMax = h
+			lastGrowthTs = row.TsMs
+			started = true
+			continue
+		}
+		if h > curMax {
+			if cand := clip(lastGrowthTs, row.TsMs); cand > best {
+				best = cand
+			}
+			if row.TsMs >= windowStartMs && row.TsMs <= windowEndMs {
+				grewInWindow = true
+			}
+			curMax = h
+			lastGrowthTs = row.TsMs
+		}
+	}
+	if cand := clip(lastGrowthTs, lastTs); cand > best {
+		best = cand
+	}
+	if !grewInWindow {
+		return clip(firstTs, lastTs), true
+	}
+	return best, true
+}
+
+func MaxBlockStallSecWindowed(rows []common.NodeMetricRow, windowStartMs, windowEndMs int64) *float64 {
+	stallMs, ok := maxBlockStallMsWindowed(rows, windowStartMs, windowEndMs)
+	if !ok {
+		return nil
+	}
+	v := float64(stallMs) / 1000
+	return &v
+}
+
 func validatorSeriesMeasurable(rows []common.NodeMetricRow, traceStartMs *int64, windowEndMs int64) bool {
-	if MaxBlockStallSec(rows) == nil {
+	if traceStartMs != nil && windowEndMs > 0 {
+		if MaxBlockStallSecWindowed(rows, *traceStartMs, windowEndMs) == nil {
+			return false
+		}
+	} else if MaxBlockStallSec(rows) == nil {
 		return false
 	}
 	if traceStartMs == nil {
@@ -230,6 +310,18 @@ func parseIntPtr(s string) (*int64, error) {
 	return &v, nil
 }
 
+func parseUintPtr(s string) (*uint64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, nil
+	}
+	v, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
 func parseFloatPtr(s string) (*float64, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -316,6 +408,14 @@ func readNodeMetrics(path string) ([]common.NodeMetricRow, error) {
 		if err != nil {
 			return nil, fmt.Errorf("parse %s mem_mb: %w", path, err)
 		}
+		netRx, err := parseUintPtr(field(rec, "net_rx_bytes"))
+		if err != nil {
+			return nil, fmt.Errorf("parse %s net_rx_bytes: %w", path, err)
+		}
+		netTx, err := parseUintPtr(field(rec, "net_tx_bytes"))
+		if err != nil {
+			return nil, fmt.Errorf("parse %s net_tx_bytes: %w", path, err)
+		}
 		healthOK, _ := strconv.ParseBool(strings.TrimSpace(field(rec, "health_ok")))
 		rows = append(rows, common.NodeMetricRow{
 			TsMs:                tsMs,
@@ -330,6 +430,8 @@ func readNodeMetrics(path string) ([]common.NodeMetricRow, error) {
 			CPUPct:              cpu,
 			MemMB:               mem,
 			LeaderID:            field(rec, "leader_id"),
+			NetRxBytes:          netRx,
+			NetTxBytes:          netTx,
 		})
 	}
 	return rows, nil
@@ -354,6 +456,8 @@ func presetDurationMs(preset string) (int64, bool) {
 	switch preset {
 	case "full":
 		return 180000, true
+	case "mech90":
+		return 90000, true
 	case "smoke":
 		return 20000, true
 	default:
@@ -365,6 +469,8 @@ func presetDrainCutoffSec(preset string) float64 {
 	switch preset {
 	case "full":
 		return 180
+	case "mech90":
+		return 120
 	case "smoke":
 		return 30
 	default:
@@ -439,10 +545,17 @@ func classifyWindow(ev common.RawEvent, traceStartMs *int64, windowEndMs int64, 
 	if fault != nil && fault.ActualStopTsMs != nil && fault.ActualStartTsMs != nil {
 		stopMs := *fault.ActualStopTsMs
 		startMs := *fault.ActualStartTsMs
+		isKill2Window := fault.FaultType == "kill2"
+		postBoundaryMs := startMs
+		if isKill2Window && fault.ResyncTsMs != nil {
+			postBoundaryMs = *fault.ResyncTsMs
+		}
 		switch {
 		case anchor < stopMs:
 			return "pre"
-		case anchor <= startMs:
+		case isKill2Window && anchor < postBoundaryMs:
+			return "fault"
+		case !isKill2Window && anchor <= postBoundaryMs:
 			return "fault"
 		case windowEndMs > 0 && anchor >= windowEndMs:
 			return "drain"
@@ -454,6 +567,33 @@ func classifyWindow(ev common.RawEvent, traceStartMs *int64, windowEndMs int64, 
 		return "drain"
 	}
 	return "pre"
+}
+
+func kill2OutageWindow(fault *common.FaultRecord) (int64, int64, bool) {
+	if fault == nil || fault.ActualStopTsMs == nil || fault.ActualStartTsMs == nil {
+		return 0, 0, false
+	}
+	lo := *fault.ActualStopTsMs - 2000
+	hi := *fault.ActualStartTsMs + 5000
+	if fault.ResyncTsMs != nil {
+		hi = *fault.ResyncTsMs + 5000
+	}
+	return lo, hi, true
+}
+
+func kill2TimelineExempt(ev common.RawEvent, action common.TraceAction, traceStartMs *int64, fault *common.FaultRecord, isKill2 bool) bool {
+	if !isKill2 || traceStartMs == nil {
+		return false
+	}
+	if ev.Status != "timeout" && ev.Status != "error" {
+		return false
+	}
+	lo, hi, ok := kill2OutageWindow(fault)
+	if !ok {
+		return false
+	}
+	scheduled := *traceStartMs + action.ScheduledOffsetMs
+	return scheduled >= lo && scheduled <= hi
 }
 
 func Compute(opts Options) (common.RunSummary, error) {
@@ -531,6 +671,18 @@ func ComputeDetailed(opts Options) (Result, error) {
 	if fault == nil {
 		fault = manifest.Fault
 	}
+
+	faultTypeEarly := ""
+	if fault != nil {
+		faultTypeEarly = fault.FaultType
+	}
+	modeKill2 := manifest.Mode == "kill2"
+	faultKill2 := faultTypeEarly == "kill2"
+	isKill2 := modeKill2 && faultKill2
+	if modeKill2 != faultKill2 {
+		addReason("kill2_mode_fault_mismatch")
+	}
+	isKill1 := !isKill2 && (manifest.Mode == "kill1" || faultTypeEarly == "kill1" || opts.ExpectedFaultOffsetSec > 0 || opts.ExpectedFaultDurationSec > 0)
 
 	preset := manifest.Preset
 	if preset == "" {
@@ -649,7 +801,7 @@ func ComputeDetailed(opts Options) (Result, error) {
 			addReason("non_timed_raw_events")
 		case ev.Phase != "" && ev.Phase != common.PhaseTimed:
 			addReason("non_timed_raw_events")
-		case !eventTimelineValid(ev, action, manifest.TraceStartTsMs):
+		case !eventTimelineValid(ev, action, manifest.TraceStartTsMs) && !kill2TimelineExempt(ev, action, manifest.TraceStartTsMs, fault, isKill2):
 			addReason("invalid_event_timeline")
 		default:
 			counted = true
@@ -667,8 +819,9 @@ func ComputeDetailed(opts Options) (Result, error) {
 				submitSamples = append(submitSamples, float64(ev.ObserveTsMs-ev.SubmitTsMs))
 				if manifest.TraceStartTsMs != nil {
 					scheduled := *manifest.TraceStartTsMs + action.ScheduledOffsetMs
-					if ev.ObserveTsMs >= scheduled {
-						scheduleSamples = append(scheduleSamples, float64(ev.ObserveTsMs-scheduled))
+					scheduleSamples = append(scheduleSamples, float64(ev.ObserveTsMs-scheduled))
+					if ev.SubmitTsMs < scheduled {
+						summary.ScheduleSkewCount++
 					}
 				}
 			case "rejected":
@@ -696,11 +849,68 @@ func ComputeDetailed(opts Options) (Result, error) {
 		summary.WindowBreakdown[window] = entry
 	}
 	summary.UniqueSubmitted = len(submittedIDs)
-	if summary.Applied != summary.ExpectedActions {
+	if !isKill2 && summary.Applied != summary.ExpectedActions {
 		addReason("applied_count_mismatch")
 	}
 	summary.LatencySubmitToObserveMs = percentilesOf(submitSamples)
 	summary.LatencyScheduleToObserveMs = percentilesOf(scheduleSamples)
+
+	if isKill1 || isKill2 {
+		postApplied := int64(summary.WindowBreakdown["post"].Applied)
+		summary.PostRecoveryApplied = &postApplied
+	}
+	if isKill2 {
+		totalTimedRaw := 0
+		for _, count := range rawTimedCountByID {
+			totalTimedRaw += count
+		}
+		if summary.ExpectedActions > 0 && totalTimedRaw != summary.ExpectedActions {
+			addReason("kill2_total_events_mismatch")
+		}
+		if summary.WindowBreakdown["pre"].Applied == 0 {
+			addReason("kill2_pre_applied_zero")
+		}
+		if summary.WindowBreakdown["post"].Applied == 0 {
+			addReason("kill2_post_applied_zero")
+		}
+		var lost int64
+		if lo, hi, ok := kill2OutageWindow(fault); ok && manifest.TraceStartTsMs != nil {
+			for _, ev := range raw {
+				action, inTimed := timedTraceByID[ev.ActionID]
+				if !inTimed {
+					continue
+				}
+				if ev.Phase != "" && ev.Phase != common.PhaseTimed {
+					continue
+				}
+				if ev.Status == "applied" {
+					continue
+				}
+				scheduled := *manifest.TraceStartTsMs + action.ScheduledOffsetMs
+				switch {
+				case scheduled < lo:
+					addReason("kill2_pre_outage_errors")
+				case scheduled > hi:
+					addReason("kill2_post_outage_errors")
+				case ev.Status == "timeout" || ev.Status == "error":
+					lost++
+				default:
+					addReason("kill2_outage_disallowed_outcome")
+				}
+			}
+		}
+		summary.OutageLostCount = &lost
+		delta, stall, observed, qualified := kill2OutageMetrics(metricRows, raw, fault)
+		if observed != nil {
+			summary.ObservedInOutageCount = observed
+		}
+		if qualified {
+			summary.OutageHeightDelta = delta
+			summary.OutageStallObserved = stall
+		} else if fault != nil && fault.ActualStopTsMs != nil && fault.ActualStartTsMs != nil {
+			addReason("insufficient_outage_samples")
+		}
+	}
 
 	if manifest.TraceStartTsMs == nil {
 		addReason("missing_trace_start_ts_ms")
@@ -719,7 +929,11 @@ func ComputeDetailed(opts Options) (Result, error) {
 	if metricsMissing || len(metricRows) == 0 {
 		addReason("missing_validator_metrics")
 	} else {
-		summary.MaxBlockStallSec = MaxBlockStallSec(metricRows)
+		if manifest.TraceStartTsMs != nil && windowEndMs > 0 {
+			summary.MaxBlockStallSec = MaxBlockStallSecWindowed(metricRows, *manifest.TraceStartTsMs, windowEndMs)
+		} else {
+			summary.MaxBlockStallSec = MaxBlockStallSec(metricRows)
+		}
 		if !validatorSeriesMeasurable(metricRows, manifest.TraceStartTsMs, windowEndMs) {
 			summary.MaxBlockStallSec = nil
 			addReason("missing_validator_metrics")
@@ -730,22 +944,24 @@ func ComputeDetailed(opts Options) (Result, error) {
 
 	expectedOffset := opts.ExpectedFaultOffsetSec
 	expectedDuration := opts.ExpectedFaultDurationSec
-	faultType := ""
-	if fault != nil {
-		faultType = fault.FaultType
-	}
-	isKill1 := manifest.Mode == "kill1" || faultType == "kill1" || expectedOffset > 0 || expectedDuration > 0
 	overlap := ComputeFaultOverlap(fault, raw)
-	if isKill1 {
+	if isKill1 || isKill2 {
 		if expectedOffset <= 0 && expectedDuration <= 0 {
 			switch preset {
 			case "full":
 				expectedOffset, expectedDuration = 60, 60
+			case "mech90":
+				expectedOffset, expectedDuration = 30, 30
 			case "smoke":
 				expectedOffset, expectedDuration = 6, 6
 			}
 		}
-		checkKill1Fault(fault, manifest, overlap, expectedOffset, expectedDuration, opts, addReason)
+		if isKill2 {
+			checkKill2Fault(fault, manifest, overlap, expectedOffset, expectedDuration, opts, addReason)
+		}
+		if isKill1 {
+			checkKill1Fault(fault, manifest, overlap, expectedOffset, expectedDuration, opts, addReason)
+		}
 	}
 
 	summary.InvalidReasons = reasons
@@ -834,6 +1050,162 @@ func pollsPerBlock(rows []common.NodeMetricRow, intervalStartMs, intervalEndMs i
 		return nil
 	}
 	return &v
+}
+
+func kill2OutageMetrics(rows []common.NodeMetricRow, raw []common.RawEvent, fault *common.FaultRecord) (*int64, *bool, *int64, bool) {
+	if fault == nil || fault.ActualStopTsMs == nil || fault.ActualStartTsMs == nil {
+		return nil, nil, nil, false
+	}
+	stopMs := *fault.ActualStopTsMs
+	startMs := *fault.ActualStartTsMs
+	var observed int64
+	for _, ev := range raw {
+		if ev.Phase != "" && ev.Phase != common.PhaseTimed {
+			continue
+		}
+		if ev.ObserveTsMs >= stopMs && ev.ObserveTsMs <= startMs {
+			observed++
+		}
+	}
+	observedPtr := observed
+	targets := map[string]bool{}
+	for _, node := range fault.TargetNodes {
+		targets[node] = true
+	}
+	byNode := map[string][]common.NodeMetricRow{}
+	for _, row := range rows {
+		if row.Role != "validator" && row.Role != "orderer" {
+			continue
+		}
+		if targets[row.NodeID] {
+			continue
+		}
+		if !row.HealthOK || row.Height == nil {
+			continue
+		}
+		if row.TsMs < stopMs || row.TsMs > startMs {
+			continue
+		}
+		byNode[row.NodeID] = append(byNode[row.NodeID], row)
+	}
+	var bestDelta int64
+	qualified := false
+	for _, series := range byNode {
+		if len(series) < 2 {
+			continue
+		}
+		sort.SliceStable(series, func(i, j int) bool { return series[i].TsMs < series[j].TsMs })
+		first := series[0]
+		last := series[len(series)-1]
+		if last.TsMs <= first.TsMs {
+			continue
+		}
+		delta := *last.Height - *first.Height
+		if !qualified || delta > bestDelta {
+			bestDelta = delta
+		}
+		qualified = true
+	}
+	if !qualified {
+		return nil, nil, &observedPtr, false
+	}
+	stall := bestDelta <= 1
+	return &bestDelta, &stall, &observedPtr, true
+}
+
+func checkKill2Fault(fault *common.FaultRecord, manifest common.RunManifest, overlap int64, expectedOffsetSec, expectedDurationSec float64, opts Options, addReason func(string)) {
+	if fault == nil {
+		addReason("fault_record_missing")
+		return
+	}
+	if len(fault.TargetNodes) != 2 {
+		addReason("kill2_target_nodes_invalid")
+	} else if fault.TargetNodes[0] == fault.TargetNodes[1] {
+		addReason("kill2_target_nodes_duplicate")
+	}
+	if len(fault.RestartedNodes) != 1 {
+		addReason("kill2_restarted_nodes_invalid")
+	}
+	if len(fault.KeptDownNodes) != 1 {
+		addReason("kill2_kept_down_nodes_invalid")
+	}
+	if len(fault.TargetNodes) == 2 && len(fault.RestartedNodes) == 1 && len(fault.KeptDownNodes) == 1 {
+		restarted := fault.RestartedNodes[0]
+		keptDown := fault.KeptDownNodes[0]
+		inTargets := func(node string) bool {
+			return node == fault.TargetNodes[0] || node == fault.TargetNodes[1]
+		}
+		if restarted == keptDown || !inTargets(restarted) || !inTargets(keptDown) {
+			addReason("kill2_target_partition_mismatch")
+		}
+	}
+	if fault.KeptDownConfirmed == nil || !*fault.KeptDownConfirmed {
+		addReason("kill2_kept_down_unconfirmed")
+	}
+	if len(fault.TargetErrors) > 0 {
+		addReason("kill2_target_errors")
+	}
+	if fault.ObservedLossTsMs == nil {
+		addReason("fault_observed_loss_missing")
+	}
+	if fault.ResyncTsMs == nil {
+		addReason("fault_resync_missing")
+	}
+	if fault.ActualStopTsMs == nil {
+		addReason("fault_stop_missing")
+	}
+	if fault.ActualStartTsMs == nil {
+		addReason("fault_start_missing")
+	}
+	if fault.ActualStopTsMs != nil && fault.ActualStartTsMs != nil && fault.ObservedLossTsMs != nil && fault.ResyncTsMs != nil {
+		stopMs := *fault.ActualStopTsMs
+		lossMs := *fault.ObservedLossTsMs
+		startMs := *fault.ActualStartTsMs
+		resyncMs := *fault.ResyncTsMs
+		if !(stopMs <= lossMs && lossMs <= startMs && startMs <= resyncMs) {
+			addReason("fault_timestamps_out_of_order")
+		}
+		if startMs <= stopMs {
+			addReason("fault_overlap_zero")
+		}
+		if overlap == 0 {
+			addReason("fault_overlap_tx_count_zero")
+		}
+	}
+	if fault.ActualStopTsMs == nil || fault.ActualStartTsMs == nil {
+		return
+	}
+	stopMs := *fault.ActualStopTsMs
+	startMs := *fault.ActualStartTsMs
+	if expectedOffsetSec > 0 || expectedDurationSec > 0 {
+		offsetTol := opts.FaultOffsetTolSec
+		durationMin := opts.FaultDurationMinSec
+		durationMax := opts.FaultDurationMaxSec
+		if offsetTol == nil || durationMin == nil || durationMax == nil {
+			tol, dmin, dmax := TolerancesFor(expectedOffsetSec, expectedDurationSec)
+			if offsetTol == nil {
+				offsetTol = &tol
+			}
+			if durationMin == nil {
+				durationMin = &dmin
+			}
+			if durationMax == nil {
+				durationMax = &dmax
+			}
+		}
+		if manifest.TraceStartTsMs != nil && expectedOffsetSec > 0 {
+			actualOffsetSec := float64(stopMs-*manifest.TraceStartTsMs) / 1000
+			if math.Abs(actualOffsetSec-expectedOffsetSec) > *offsetTol {
+				addReason("fault_offset_mismatch")
+			}
+		}
+		if expectedDurationSec > 0 {
+			actualDurationSec := float64(startMs-stopMs) / 1000
+			if actualDurationSec < *durationMin || actualDurationSec > *durationMax {
+				addReason("fault_duration_mismatch")
+			}
+		}
+	}
 }
 
 func checkKill1Fault(fault *common.FaultRecord, manifest common.RunManifest, overlap int64, expectedOffsetSec, expectedDurationSec float64, opts Options, addReason func(string)) {
