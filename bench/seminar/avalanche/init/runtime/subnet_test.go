@@ -1,6 +1,9 @@
 package runtime
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 func seqRand(vals ...int) func(int) int {
 	i := 0
@@ -61,5 +64,24 @@ func TestNodeIPsForPrefix(t *testing.T) {
 	ips := NodeIPsForPrefix("172.27.44")
 	if ips["val1"] != "172.27.44.11" || ips["obs1"] != "172.27.44.15" {
 		t.Fatalf("ips=%v", ips)
+	}
+	for _, n := range []int{7, 10} {
+		ips := NodeIPsForPrefixN("172.27.44", n)
+		if len(ips) != n+1 {
+			t.Fatalf("N=%d ips len=%d want %d: %v", n, len(ips), n+1, ips)
+		}
+		if ips["obs1"] != "172.27.44.30" {
+			t.Fatalf("N=%d obs1=%s want .30", n, ips["obs1"])
+		}
+		seen := map[string]bool{}
+		for name, ip := range ips {
+			if seen[ip] {
+				t.Fatalf("N=%d duplicate IP %s (%s)", n, ip, name)
+			}
+			seen[ip] = true
+		}
+		if ips["val1"] != "172.27.44.11" || ips[fmt.Sprintf("val%d", n)] != fmt.Sprintf("172.27.44.%d", 10+n) {
+			t.Fatalf("N=%d boundary ips=%v", n, ips)
+		}
 	}
 }

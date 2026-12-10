@@ -3,7 +3,7 @@
 # Env contract (set by run.sh):
 #   PROFILE=snow32|snow43 RUNTIME_DIR TRACE_DIR OUT_DIR PLATFORM_META_OUT
 #   P_RPC_URL (val1 /ext/bc/P) RPC_URL (val1 chain RPC)
-#   VAL1_URL VAL2_URL VAL3_URL VAL4_URL OBS_URL (http bases, host loopback)
+#   VAL1_URL..VAL10_URL OBS_URL (http bases, host loopback; unused VAL<i> may be empty)
 #   SUBNET_ID BLOCKCHAIN_ID
 #   EVMRUNNER_BIN SEMINAR_INIT_BIN OWNER_SEED (default 20261209)
 #   SEMINAR_PROJECT COMPOSE_FILE DEPLOYER_BIN (host deployer, key in-memory only)
@@ -29,6 +29,13 @@ SEMINAR_INIT_BIN="${SEMINAR_INIT_BIN:?SEMINAR_INIT_BIN required}"
 DEPLOYER_BIN="${DEPLOYER_BIN:?DEPLOYER_BIN required}"
 PROJECT="${SEMINAR_PROJECT:?SEMINAR_PROJECT required}"
 COMPOSE_FILE="${COMPOSE_FILE:-$SCRIPT_DIR/compose.yaml}"
+NODE_COUNT="${NODES:-${SEMINAR_NODE_COUNT:-}}"
+if [ -z "$NODE_COUNT" ]; then
+    NODE_COUNT="$(jq -r '[.nodes[] | select(.role=="validator")] | length' "$RUNTIME_DIR/nodes.json" 2>/dev/null || echo 4)"
+fi
+case "$NODE_COUNT" in 4|7|10) ;; *) echo "preflight: NODES=$NODE_COUNT want 4|7|10" >&2; exit 2 ;; esac
+VAL_NAMES=()
+for _i in $(seq 1 "$NODE_COUNT"); do VAL_NAMES+=("val$_i"); done
 
 case "$PROFILE" in
     snow32) K=3; ALPHA=2 ;;
@@ -48,20 +55,20 @@ rpc_result() {
     curl_bounded -X POST -H 'Content-Type: application/json' --data "$2" "$1" | jq -r '.result // empty'
 }
 
-compose_cmd() { docker compose -p "$PROJECT" -f "$COMPOSE_FILE" "$@"; }
+compose_cmd() { docker compose --project-directory "$SCRIPT_DIR" -p "$PROJECT" -f "$COMPOSE_FILE" "$@"; }
 
 read_shared() {
     timeout -k 5s 30s docker run --rm --entrypoint cat -v "${PROJECT}_shared_state:/shared:ro" seminar119/foundry-contract-deploy:stable-0.8.28-solc "/shared/$1" 2>/dev/null || true
 }
 
-# (a) exactly 4 subnet validators, weight 100 each, matching runtime NodeIDs.
+# (a) exactly $NODE_COUNT subnet validators, weight 100 each, matching runtime NodeIDs.
 echo "==> preflight: subnet validators (platform.getCurrentValidators)"
 VALS_JSON=$(curl_bounded -X POST -H 'Content-Type: application/json' \
     --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"platform.getCurrentValidators\",\"params\":{\"subnetID\":\"${SUBNET_ID}\"}}" \
     "$P_RPC_URL") || fail "getCurrentValidators RPC failed"
 [ -n "$VALS_JSON" ] || fail "getCurrentValidators empty response"
 COUNT=$(printf '%s' "$VALS_JSON" | jq -r '.result.validators | length')
-[ "$COUNT" = "4" ] || fail "subnet validator count=$COUNT want 4: $(printf '%s' "$VALS_JSON" | head -c 400)"
+[ "$COUNT" = "$NODE_COUNT" ] || fail "subnet validator count=$COUNT want $NODE_COUNT: $(printf '%s' "$VALS_JSON" | head -c 400)"
 BAD_WEIGHTS=$(printf '%s' "$VALS_JSON" | jq -r '[.result.validators[] | select(.weight != "100")] | length')
 [ "$BAD_WEIGHTS" = "0" ] || fail "validators with weight != 100: $BAD_WEIGHTS"
 MISMATCH=$(printf '%s' "$VALS_JSON" | jq -r --slurpfile nodes "$RUNTIME_DIR/nodes.json" '
@@ -72,7 +79,7 @@ MISMATCH=$(printf '%s' "$VALS_JSON" | jq -r --slurpfile nodes "$RUNTIME_DIR/node
 
 # Effective snow params come from the rendered node config (avalanchego has
 # no RPC for them); the file is the config the nodes actually booted with.
-for node in val1 val2 val3 val4 obs1; do
+for node in "${VAL_NAMES[@]}" obs1; do
     cfg="$RUNTIME_DIR/$node/node-config.json"
     [ -f "$cfg" ] || fail "missing rendered config $cfg"
     sk=$(jq -r '.["snow-sample-size"]' "$cfg")
@@ -83,12 +90,18 @@ for node in val1 val2 val3 val4 obs1; do
         || fail "$node snow params k=$sk alpha=$sa beta=$sb want $K/$ALPHA/$BETA"
     [ "$ss" = "true" ] || fail "$node sybil-protection-enabled=$ss want true"
 done
-echo "==> preflight: validators OK (4 x weight 100, k=$K alpha=$ALPHA beta=$BETA, minPercentConnected=${MIN_PCT}%)"
+echo "==> preflight: validators OK ($NODE_COUNT x weight 100, k=$K alpha=$ALPHA beta=$BETA, minPercentConnected=${MIN_PCT}%)"
 
 # (b) all nodes healthy at 100% connected weight before measurement.
 echo "==> preflight: node health (connected=100%, healthy=true)"
-for pair in "val1:${VAL1_URL:?}" "val2:${VAL2_URL:?}" "val3:${VAL3_URL:?}" "val4:${VAL4_URL:?}" "obs1:${OBS_URL:?}"; do
-    name="${pair%%:*}"; url="${pair#*:}"
+for _node_name in "${VAL_NAMES[@]}" obs1; do
+    if [ "$_node_name" = "obs1" ]; then
+        url="${OBS_URL:?}"
+    else
+        _var="${_node_name/val/VAL}_URL"
+        url="${!_var:?}"
+    fi
+    name="$_node_name"
     ok=""
     for _ in $(seq 1 30); do
         h=$(curl_bounded "${url}/ext/health" || true)
@@ -127,7 +140,7 @@ if [ "$needs_deploy" = "0" ]; then
 fi
 if [ "$needs_deploy" = "1" ]; then
     echo "==> preflight: compiling contracts via Foundry service (keyless)"
-    timeout -k 5s 600s docker compose -p "$PROJECT" -f "$COMPOSE_FILE" run --rm contract-deploy > "$OUT_DIR/contract-deploy.log" 2>&1 \
+    timeout -k 5s 600s docker compose --project-directory "$SCRIPT_DIR" -p "$PROJECT" -f "$COMPOSE_FILE" run --rm contract-deploy > "$OUT_DIR/contract-deploy.log" 2>&1 \
         || { cat "$OUT_DIR/contract-deploy.log" >&2; fail "contract compile failed"; }
     mkdir -p "$OUT_DIR/artifacts"
     for name in ConsortiumRegistry SignedMappingWMS; do
@@ -202,6 +215,7 @@ mkdir -p "$(dirname "$PLATFORM_META_OUT")"
 VAL_IDS=$(jq -r '[.nodes[] | select(.role=="validator") | .node_id] | join(",")' "$RUNTIME_DIR/nodes.json")
 OBS_ID=$(jq -r '.nodes[] | select(.role=="observer") | .node_id' "$RUNTIME_DIR/nodes.json")
 VAL1_ID=$(jq -r '.nodes[] | select(.name=="val1") | .node_id' "$RUNTIME_DIR/nodes.json")
+WEIGHTS_STR="$(printf '100,%.0s' $(seq 1 "$NODE_COUNT") | sed 's/,$//')"
 jq -n \
     --arg chain_id "$BLOCKCHAIN_ID" \
     --arg subnet_id "$SUBNET_ID" \
@@ -209,6 +223,8 @@ jq -n \
     --arg k "$K" --arg alpha "$ALPHA" --arg beta "$BETA" \
     --arg min_percent_connected "$MIN_PCT" \
     --arg p256_native_1item_gas "$GAS" \
+    --arg validator_weights "$WEIGHTS_STR" \
+    --arg node_count "$NODE_COUNT" \
     --arg validator_node_ids "$VAL_IDS" \
     --arg observer_node_id "$OBS_ID" \
     --arg val1_node_id "$VAL1_ID" \
@@ -220,7 +236,8 @@ jq -n \
         alpha: $alpha,
         beta: $beta,
         min_percent_connected: $min_percent_connected,
-        validator_weights: "100,100,100,100",
+        validator_weights: $validator_weights,
+        node_count: $node_count,
         sybil_protection_enabled: "true",
         network_id: "1337",
         evm_chain_id: "99999",

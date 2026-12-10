@@ -37,35 +37,83 @@ const (
 
 var ValidatorNames = []string{"val1", "val2", "val3", "val4"}
 
+// SupportedNodeCounts are the validator counts the bench supports.
+var SupportedNodeCounts = []int{4, 7, 10}
+
+func ValidNodeCount(n int) bool {
+	for _, c := range SupportedNodeCounts {
+		if n == c {
+			return true
+		}
+	}
+	return false
+}
+
+func ValidateNodeCount(n int) error {
+	if !ValidNodeCount(n) {
+		return fmt.Errorf("--nodes %d unsupported (want 4|7|10)", n)
+	}
+	return nil
+}
+
+// ValidatorNamesFor returns val1..valN for a supported count.
+func ValidatorNamesFor(n int) ([]string, error) {
+	if err := ValidateNodeCount(n); err != nil {
+		return nil, err
+	}
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("val%d", i+1)
+	}
+	return out, nil
+}
+
 const ObserverName = "obs1"
 
 type NodeInfo struct {
-	Name                string `json:"name"`
-	Role                string `json:"role"`
-	NodeID              string `json:"node_id"`
-	SignerPublicKey     string `json:"signer_public_key,omitempty"`
-	ProofOfPossession   string `json:"proof_of_possession,omitempty"`
+	Name              string `json:"name"`
+	Role              string `json:"role"`
+	NodeID            string `json:"node_id"`
+	SignerPublicKey   string `json:"signer_public_key,omitempty"`
+	ProofOfPossession string `json:"proof_of_possession,omitempty"`
 }
 
 type RuntimeMeta struct {
-	NetworkID           int        `json:"network_id"`
-	StartTime           uint64     `json:"start_time"`
-	Locktime            uint64     `json:"locktime"`
-	OwnerAddress        string     `json:"owner_address"`
-	InitialStakeDuration int64     `json:"initial_stake_duration"`
-	SubnetValidatorEnd  uint64     `json:"subnet_validator_end_expected"`
-	ValidatorWeight     int        `json:"validator_weight"`
-	ValidatorWeights    []int      `json:"validator_weights"`
-	Nodes               []NodeInfo `json:"nodes"`
+	NetworkID            int        `json:"network_id"`
+	NodeCount            int        `json:"node_count"`
+	StartTime            uint64     `json:"start_time"`
+	Locktime             uint64     `json:"locktime"`
+	OwnerAddress         string     `json:"owner_address"`
+	InitialStakeDuration int64      `json:"initial_stake_duration"`
+	SubnetValidatorEnd   uint64     `json:"subnet_validator_end_expected"`
+	ValidatorWeight      int        `json:"validator_weight"`
+	ValidatorWeights     []int      `json:"validator_weights"`
+	Nodes                []NodeInfo `json:"nodes"`
 }
 
-// ValidatorWeights returns the absolute subnet weights in validator order.
-func ValidatorWeights() []int {
-	out := make([]int, len(ValidatorNames))
+// ValidatorWeightsFor returns N absolute weights of 100 in validator order.
+func ValidatorWeightsFor(n int) []int {
+	out := make([]int, n)
 	for i := range out {
 		out[i] = ValidatorWeight
 	}
 	return out
+}
+
+// ValidatorWeights returns the default (4-validator) weights.
+func ValidatorWeights() []int {
+	return ValidatorWeightsFor(len(ValidatorNames))
+}
+
+// ValidatorCount returns the number of validator nodes in the meta.
+func (m *RuntimeMeta) ValidatorCount() int {
+	c := 0
+	for _, n := range m.Nodes {
+		if n.Role == "validator" {
+			c++
+		}
+	}
+	return c
 }
 
 // SubnetValidatorEnd derives the subnet-validator end from a primary-validator end.
@@ -76,13 +124,17 @@ func SubnetValidatorEnd(primaryEnd uint64) uint64 {
 	return primaryEnd - SubnetValidatorEndBufferSec
 }
 
+func ExpectedPrimaryEndFor(startTime uint64, validatorCount int) uint64 {
+	staggered := uint64(validatorCount-1) * uint64(InitialStakeDurationOffset)
+	return startTime + uint64(InitialStakeDuration) - staggered
+}
+
 // ExpectedPrimaryEnd is the earliest primary-validator end in the generated
 // genesis. AvalancheGo staggers initial stakers: staker i ends at
 // startTime+initialStakeDuration-i*initialStakeDurationOffset, so the
 // earliest end is the last staker's (genesis.go buildValidators).
 func ExpectedPrimaryEnd(startTime uint64) uint64 {
-	staggered := uint64(len(ValidatorNames)-1) * uint64(InitialStakeDurationOffset)
-	return startTime + uint64(InitialStakeDuration) - staggered
+	return ExpectedPrimaryEndFor(startTime, len(ValidatorNames))
 }
 
 type bootstrapFixture struct {
@@ -170,6 +222,18 @@ func popHex(pop *platformsigner.ProofOfPossession) (pub, sig string) {
 // under runtimeDir. Keys are never committed: runtimeDir lives in the
 // gitignored bench/seminar/.runtime/<project>/ tree.
 func Generate(runtimeDir, traceDir string, nowUnix int64) (*RuntimeMeta, error) {
+	return GenerateN(runtimeDir, traceDir, nowUnix, len(ValidatorNames))
+}
+
+// GenerateN creates runtime staking/BLS keys, network genesis and chain
+// genesis under runtimeDir for n validators (4|7|10) plus obs1. Keys are
+// never committed: runtimeDir lives in the gitignored
+// bench/seminar/.runtime/<project>/ tree.
+func GenerateN(runtimeDir, traceDir string, nowUnix int64, nodeCount int) (*RuntimeMeta, error) {
+	validatorNames, err := ValidatorNamesFor(nodeCount)
+	if err != nil {
+		return nil, err
+	}
 	owner, err := readOwnerAddress(traceDir)
 	if err != nil {
 		return nil, err
@@ -181,7 +245,7 @@ func Generate(runtimeDir, traceDir string, nowUnix int64) (*RuntimeMeta, error) 
 	startTime := uint64(nowUnix - 3600)
 	locktime := startTime + LocktimeOffsetSec
 
-	names := append(append([]string{}, ValidatorNames...), ObserverName)
+	names := append(append([]string{}, validatorNames...), ObserverName)
 	nodes := make([]NodeInfo, 0, len(names))
 	seen := map[string]bool{}
 	var stakers []map[string]any
@@ -204,16 +268,16 @@ func Generate(runtimeDir, traceDir string, nowUnix int64) (*RuntimeMeta, error) 
 			info.SignerPublicKey = pub
 			info.ProofOfPossession = sig
 			stakers = append(stakers, map[string]any{
-				"nodeID":         nodeID.String(),
-				"rewardAddress":  RewardXEarly,
-				"delegationFee":  10000,
-				"signer":         map[string]string{"publicKey": pub, "proofOfPossession": sig},
+				"nodeID":        nodeID.String(),
+				"rewardAddress": RewardXEarly,
+				"delegationFee": 10000,
+				"signer":        map[string]string{"publicKey": pub, "proofOfPossession": sig},
 			})
 		}
 		nodes = append(nodes, info)
 	}
 
-	totalStake := PerValidatorStake * int64(len(ValidatorNames))
+	totalStake := PerValidatorStake * int64(len(validatorNames))
 	cChainGenesis := fmt.Sprintf(`{"config":{"chainId":1337},"nonce":"0x0","timestamp":"0x5fcb13d0","extraData":"0x","gasLimit":"0x5f5e100","difficulty":"0x0","mixHash":"0x0000000000000000000000000000000000000000000000000000000000000000","coinbase":"0x0000000000000000000000000000000000000000","alloc":{"8db97c7cece249c2b98bdc0226cc4c2a57bf52fc":{"balance":"0xc9f2c9cd04674edea40000000"}},"number":"0x0","gasUsed":"0x0","parentHash":"0x0000000000000000000000000000000000000000000000000000000000000000","baseFeePerGas":null,"excessBlobGas":null,"blobGasUsed":null}`)
 	networkGenesis := map[string]any{
 		"networkID": NetworkID,
@@ -231,13 +295,13 @@ func Generate(runtimeDir, traceDir string, nowUnix int64) (*RuntimeMeta, error) 
 				"unlockSchedule": []map[string]any{{"amount": 20000000000000000, "locktime": 0}, {"amount": 1000000000000000, "locktime": locktime}},
 			},
 		},
-		"startTime":                startTime,
-		"initialStakeDuration":     InitialStakeDuration,
+		"startTime":                  startTime,
+		"initialStakeDuration":       InitialStakeDuration,
 		"initialStakeDurationOffset": InitialStakeDurationOffset,
-		"initialStakedFunds":       []string{StakedSrcX},
-		"initialStakers":           stakers,
-		"cChainGenesis":            cChainGenesis,
-		"message":                  "seminar avalanche bench (issue 119)",
+		"initialStakedFunds":         []string{StakedSrcX},
+		"initialStakers":             stakers,
+		"cChainGenesis":              cChainGenesis,
+		"message":                    "seminar avalanche bench (issue 119)",
 	}
 	if err := writeJSON(filepath.Join(runtimeDir, "network-genesis.json"), networkGenesis); err != nil {
 		return nil, err
@@ -250,13 +314,14 @@ func Generate(runtimeDir, traceDir string, nowUnix int64) (*RuntimeMeta, error) 
 
 	meta := &RuntimeMeta{
 		NetworkID:            NetworkID,
+		NodeCount:            nodeCount,
 		StartTime:            startTime,
 		Locktime:             locktime,
 		OwnerAddress:         owner,
 		InitialStakeDuration: InitialStakeDuration,
-		SubnetValidatorEnd:   SubnetValidatorEnd(ExpectedPrimaryEnd(startTime)),
+		SubnetValidatorEnd:   SubnetValidatorEnd(ExpectedPrimaryEndFor(startTime, nodeCount)),
 		ValidatorWeight:      ValidatorWeight,
-		ValidatorWeights:     ValidatorWeights(),
+		ValidatorWeights:     ValidatorWeightsFor(nodeCount),
 		Nodes:                nodes,
 	}
 	if err := writeJSON(filepath.Join(runtimeDir, "nodes.json"), meta); err != nil {
@@ -283,20 +348,20 @@ func buildChainGenesis(owner string, startTime uint64) map[string]any {
 			"londonBlock":         0,
 			"subnetEVMTimestamp":  0,
 			"feeConfig": map[string]any{
-				"gasLimit":               200000000,
-				"targetBlockRate":        1,
-				"minBaseFee":             25000000000,
-				"targetGas":              2000000000,
+				"gasLimit":                 200000000,
+				"targetBlockRate":          1,
+				"minBaseFee":               25000000000,
+				"targetGas":                2000000000,
 				"baseFeeChangeDenominator": 36,
-				"minBlockGasCost":        0,
-				"maxBlockGasCost":        0,
-				"blockGasCostStep":       0,
+				"minBlockGasCost":          0,
+				"maxBlockGasCost":          0,
+				"blockGasCostStep":         0,
 			},
-			"txAllowListConfig":             map[string]any{"blockTimestamp": 0, "adminAddresses": admins},
+			"txAllowListConfig":               map[string]any{"blockTimestamp": 0, "adminAddresses": admins},
 			"contractDeployerAllowListConfig": map[string]any{"blockTimestamp": 0, "adminAddresses": admins},
 		},
 		"alloc": map[string]any{
-			strings.TrimPrefix(owner, "0x"):  map[string]any{"balance": EwoqBalance},
+			strings.TrimPrefix(owner, "0x"):       map[string]any{"balance": EwoqBalance},
 			strings.TrimPrefix(EwoqEthAddr, "0x"): map[string]any{"balance": EwoqBalance},
 		},
 		"nonce":      "0x0",

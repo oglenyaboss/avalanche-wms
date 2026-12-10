@@ -1,5 +1,5 @@
 // Command subnetcreate creates the seminar subnet, its Subnet-EVM chain, and
-// registers the 4 runtime validators with absolute weight 100 each.
+// registers the runtime validators (4|7|10) with absolute weight 100 each.
 //
 // It runs in a golang:1.24 container (see ../../Dockerfile): avalanchego
 // v1.14.0 imports under Go >= 1.25 stdlib panics in genesis init
@@ -48,8 +48,9 @@ func main() {
 	uri := flag.String("uri", getenv("AVAGO_URI", "http://val1:9650"), "avalanchego HTTP base URL")
 	vmIDStr := flag.String("vm-id", semruntime.DefaultVMID, "subnet-evm VMID")
 	chainName := flag.String("chain-name", "SeminarSubnetEVM", "blockchain name")
+	nodes := flag.Int("nodes", 0, "validator count: 4|7|10 (0 = infer from nodes.json)")
 	flag.Parse()
-	if err := run(*runtimeDir, *uri, *vmIDStr, *chainName); err != nil {
+	if err := run(*runtimeDir, *uri, *vmIDStr, *chainName, *nodes); err != nil {
 		fmt.Fprintln(os.Stderr, "FATAL:", err)
 		os.Exit(1)
 	}
@@ -64,7 +65,7 @@ func ewoqKey() (*secp256k1.PrivateKey, error) {
 	return secp256k1.ToPrivateKey(b)
 }
 
-func run(runtimeDir, uri, vmIDStr, chainName string) error {
+func run(runtimeDir, uri, vmIDStr, chainName string, wantNodes int) error {
 	meta, err := semruntime.LoadNodes(runtimeDir)
 	if err != nil {
 		return err
@@ -77,8 +78,11 @@ func run(runtimeDir, uri, vmIDStr, chainName string) error {
 		}
 		nodeIDs = append(nodeIDs, n)
 	}
-	if len(nodeIDs) != 4 {
-		return fmt.Errorf("want 4 validator NodeIDs, got %d", len(nodeIDs))
+	if err := semruntime.ValidateNodeCount(len(nodeIDs)); err != nil {
+		return err
+	}
+	if wantNodes != 0 && wantNodes != len(nodeIDs) {
+		return fmt.Errorf("--nodes %d disagrees with nodes.json validator count %d", wantNodes, len(nodeIDs))
 	}
 
 	ctx := context.Background()
@@ -154,7 +158,7 @@ func run(runtimeDir, uri, vmIDStr, chainName string) error {
 	if err != nil {
 		return err
 	}
-	weights := semruntime.ValidatorWeights()
+	weights := semruntime.ValidatorWeightsFor(len(nodeIDs))
 	for i, nodeID := range nodeIDs {
 		if existing[nodeID.String()] {
 			fmt.Printf("==> %s already a subnet validator — skip\n", nodeID)

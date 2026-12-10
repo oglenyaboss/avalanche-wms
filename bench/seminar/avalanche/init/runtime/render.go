@@ -8,10 +8,10 @@ import (
 )
 
 type SnowProfile struct {
-	Name      string
-	K         int
-	Alpha     int
-	Beta      int
+	Name  string
+	K     int
+	Alpha int
+	Beta  int
 }
 
 var SnowProfiles = map[string]SnowProfile{
@@ -53,11 +53,15 @@ func RenderConfigs(runtimeDir, profile, templateDir, subnetID, chainID string) e
 		return fmt.Errorf("parse template: %w", err)
 	}
 
+	valCount := meta.ValidatorCount()
+	if err := ValidateNodeCount(valCount); err != nil {
+		return err
+	}
 	val1, found := meta.NodeByName("val1")
 	if !found {
 		return fmt.Errorf("val1 missing from nodes.json")
 	}
-	nodeIPs := NodeIPsForPrefix(BenchPrefix(runtimeDir))
+	nodeIPs := NodeIPsForPrefixN(BenchPrefix(runtimeDir), valCount)
 
 	for _, node := range meta.Nodes {
 		cfg := cloneMap(tmpl)
