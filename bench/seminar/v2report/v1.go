@@ -199,18 +199,18 @@ func ClientOccupiedBlockGapSec(events []common.RawEvent) *float64 {
 
 func repKey(rep int) string { return fmt.Sprintf("rep-%d", rep) }
 
-func buildV1Pairs(v1ResultsDir string) []V1Pair {
+func buildV1Pairs(v1ResultsDir string) ([]V1Pair, error) {
 	path := filepath.Join(v1ResultsDir, "summary.json")
 	if !fileExists(path) {
-		return []V1Pair{}
+		return []V1Pair{}, nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return []V1Pair{}
+		return nil, fmt.Errorf("read present v1 summary %s: %w", path, err)
 	}
 	var agg report.AggregateSummary
-	if json.Unmarshal(data, &agg) != nil {
-		return []V1Pair{}
+	if err := json.Unmarshal(data, &agg); err != nil {
+		return nil, fmt.Errorf("decode present v1 summary %s: %w", path, err)
 	}
 	var pairs []V1Pair
 	for _, p := range agg.Pairs {
@@ -279,7 +279,7 @@ func buildV1Pairs(v1ResultsDir string) []V1Pair {
 	if pairs == nil {
 		pairs = []V1Pair{}
 	}
-	return pairs
+	return pairs, nil
 }
 
 func sampledStallForCell(dir string) *float64 {
@@ -310,6 +310,19 @@ func sampledStallForCell(dir string) *float64 {
 	return report.MaxBlockStallSecWindowed(rows, *man.TraceStartTsMs, *man.TraceStartTsMs+durMs)
 }
 
+func v1TraceStartMs(v1ResultsDir, profile string, rep int) (int64, bool) {
+	path := filepath.Join(v1ResultsDir, "runs", profile, "kill1", repKey(rep), "manifest.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	var man common.RunManifest
+	if json.Unmarshal(data, &man) != nil || man.TraceStartTsMs == nil {
+		return 0, false
+	}
+	return *man.TraceStartTsMs, true
+}
+
 func BuildV1Mechanisms(v1ResultsDir, v1ArchiveDir string) (*V1Mechanisms, error) {
 	mech := &V1Mechanisms{
 		SchemaVersion:                    1,
@@ -321,7 +334,7 @@ func BuildV1Mechanisms(v1ResultsDir, v1ArchiveDir string) (*V1Mechanisms, error)
 		ClockAttribution: []string{
 			"client_occupied_block_observe_gap_sec: raw-events.jsonl client observe_ts_ms clock, timed events with block_number>0, min observe per distinct block (block-boundary times, not a specific action_id)",
 			"sampled_height_stall_sec: node-metrics.csv node clock (ts_ms), shared windowed API MaxBlockStallSecWindowed over [trace_start, trace_start+180s] for preset full; distinct from the unwindowed v1 max_block_stall_sec artifact (~176s drain tail)",
-			"scheduled_offset_ms windows: client schedule clock (scheduled_offset_ms), never conflated with observe or node-sample clocks",
+			"scheduled_offset_ms windows: client schedule clock (scheduled_offset_ms), used only for failure windows; kill1 timelines bucket by (observe_ts_ms - trace_start_ts_ms) per run manifest (client observe clock)",
 		},
 		Pairs: []V1Pair{},
 	}
@@ -354,6 +367,11 @@ func BuildV1Mechanisms(v1ResultsDir, v1ArchiveDir string) (*V1Mechanisms, error)
 		mech.RawArchiveLoaded = true
 	}
 
+	// verifiedPaths is the ONLY subset of the archive that may serve as
+	// evidence for derived stats/timelines: entries whose SHA-256 (and
+	// size) matched raw-digests.json. Extra archive files (e.g. rep-4)
+	// are never evidence.
+	verifiedPaths := map[string]string{}
 	if digests != nil {
 		for _, c := range digests.Cells {
 			profile := report.NormalizeProfile(c.Profile)
@@ -388,6 +406,7 @@ func BuildV1Mechanisms(v1ResultsDir, v1ArchiveDir string) (*V1Mechanisms, error)
 					return nil, fmt.Errorf("v1 archive size mismatch for %s/%s/rep-%d: got %d, expected %d", profile, c.Mode, c.Repeat, n, *c.RawEventsBytes)
 				}
 				mech.VerifiedRawFiles++
+				verifiedPaths[key] = path
 				src.Verified = true
 				src.Source = "archive"
 			}
@@ -437,7 +456,11 @@ func BuildV1Mechanisms(v1ResultsDir, v1ArchiveDir string) (*V1Mechanisms, error)
 		}
 	}
 
-	mech.Pairs = buildV1Pairs(v1ResultsDir)
+	pairs, perr := buildV1Pairs(v1ResultsDir)
+	if perr != nil {
+		return nil, perr
+	}
+	mech.Pairs = pairs
 
 	if v1ArchiveDir == "" {
 		// Honest absence: no fabricated counts, windows, or timelines.
@@ -449,8 +472,18 @@ func BuildV1Mechanisms(v1ResultsDir, v1ArchiveDir string) (*V1Mechanisms, error)
 		return mech, nil
 	}
 
-	// Archive-backed extraction.
-	// Raft kill1 failures + client gaps over reps present in the archive.
+	verifiedRepKeys := func(profile string) []int {
+		var reps []int
+		for rep := 1; rep <= 99; rep++ {
+			if _, ok := verifiedPaths[profile+"|kill1|"+strconv.Itoa(rep)]; ok {
+				reps = append(reps, rep)
+			}
+		}
+		return reps
+	}
+
+	// Archive-backed extraction, verified entries only.
+	// Raft kill1 failures + client gaps over digest-verified reps.
 	var timeoutCnt, submitCnt, invalidCnt, rejectedCnt int
 	timeoutWin := []int64(nil)
 	submitWin := []int64(nil)
@@ -468,12 +501,8 @@ func BuildV1Mechanisms(v1ResultsDir, v1ArchiveDir string) (*V1Mechanisms, error)
 		}
 		return win
 	}
-	for rep := 1; rep <= 9; rep++ {
-		key := "fabric-raft|kill1|" + strconv.Itoa(rep)
-		path, ok := index[key]
-		if !ok {
-			continue
-		}
+	for _, rep := range verifiedRepKeys("fabric-raft") {
+		path := verifiedPaths["fabric-raft|kill1|"+strconv.Itoa(rep)]
 		events, err := readRawEventsFile(path)
 		if err != nil {
 			return nil, err
@@ -524,15 +553,17 @@ func BuildV1Mechanisms(v1ResultsDir, v1ArchiveDir string) (*V1Mechanisms, error)
 		mech.RaftKill1ObservedFailures.PerCodeWindows["invalid_mvcc"] = invalidWin
 	}
 
-	// Per-second kill1 timelines (client schedule clock buckets of
-	// scheduled_offset_ms) for all 5 profiles, median across repeats.
+	// Per-second kill1 timelines: CLIENT-OBSERVED applied completions
+	// bucketed by (observe_ts_ms - trace_start_ts_ms) using each run's own
+	// manifest trace start. Scheduled offsets are never plotted here;
+	// they remain only in the separate failure-window metric above.
 	timelines := map[string]*Kill1Timeline{}
 	for _, profile := range profiles {
 		perRep := map[int]map[int]int{}
 		var repsPresent []int
-		for rep := 1; rep <= 9; rep++ {
-			key := profile + "|kill1|" + strconv.Itoa(rep)
-			path, ok := index[key]
+		for _, rep := range verifiedRepKeys(profile) {
+			path := verifiedPaths[profile+"|kill1|"+strconv.Itoa(rep)]
+			traceStart, ok := v1TraceStartMs(v1ResultsDir, profile, rep)
 			if !ok {
 				continue
 			}
@@ -545,13 +576,14 @@ func BuildV1Mechanisms(v1ResultsDir, v1ArchiveDir string) (*V1Mechanisms, error)
 				if e.Phase != "" && e.Phase != common.PhaseTimed {
 					continue
 				}
-				if e.Status != "applied" {
+				if e.Status != "applied" || e.ObserveTsMs <= 0 {
 					continue
 				}
-				if e.ScheduledOffsetMs < 0 {
+				rel := e.ObserveTsMs - traceStart
+				if rel < 0 {
 					continue
 				}
-				buckets[int(e.ScheduledOffsetMs/1000)]++
+				buckets[int(rel/1000)]++
 			}
 			perRep[rep] = buckets
 			repsPresent = append(repsPresent, rep)
@@ -559,11 +591,9 @@ func BuildV1Mechanisms(v1ResultsDir, v1ArchiveDir string) (*V1Mechanisms, error)
 		if len(repsPresent) == 0 {
 			continue
 		}
-		secSet := map[int]bool{}
 		maxSec := 0
 		for _, buckets := range perRep {
 			for s := range buckets {
-				secSet[s] = true
 				if s > maxSec {
 					maxSec = s
 				}
@@ -573,8 +603,6 @@ func BuildV1Mechanisms(v1ResultsDir, v1ArchiveDir string) (*V1Mechanisms, error)
 			maxSec = 3600
 		}
 		tl := &Kill1Timeline{Profile: profile, RepeatsPresent: repsPresent}
-		// Fill every second 0..maxSec so medians are aligned; cap length to
-		// keep SVG size bounded (real data: <=180s).
 		for s := 0; s <= maxSec; s++ {
 			var vals []float64
 			for _, rep := range repsPresent {

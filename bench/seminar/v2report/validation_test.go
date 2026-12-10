@@ -22,6 +22,21 @@ func mutatePlan(t *testing.T, v2Dir string, fn func(*PlanV2)) {
 		t.Fatal(err)
 	}
 	fn(&plan)
+	if isHex64(plan.PlanSHA256) {
+		resignPlan(t, &plan)
+		for _, sidecar := range []string{"n10-guard.json", "cutoff-state.json"} {
+			sp := filepath.Join(v2Dir, sidecar)
+			raw, rerr := os.ReadFile(sp)
+			if rerr != nil {
+				continue
+			}
+			var doc map[string]any
+			if json.Unmarshal(raw, &doc) == nil {
+				doc["plan_sha256"] = plan.PlanSHA256
+				writeJSON(t, sp, doc)
+			}
+		}
+	}
 	writeJSON(t, path, plan)
 }
 

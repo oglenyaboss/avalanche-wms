@@ -166,6 +166,7 @@ func TestR5Full70CellSummarySize(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	sha = resignPlan(t, &plan)
 	writeJSON(t, filepath.Join(v2Dir, "run-plan.json"), plan)
 	writeJSON(t, filepath.Join(v2Dir, "host-info.json"), map[string]any{"hostname": "fixture70"})
 	writeJSON(t, filepath.Join(v2Dir, "n10-guard.json"), map[string]any{

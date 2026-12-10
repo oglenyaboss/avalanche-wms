@@ -90,6 +90,24 @@ func writeValidCell(t *testing.T, v2Dir, relDir, rawProfile, mode string, rep in
 
 // canonical #142 fixture: short profile names, 1 failed_measurement,
 // 1 skipped_guard, 1 skipped_cutoff (no manifest/summary), only_exp A.
+
+// resignPlan recomputes the #142 digest for a fixture plan exactly as
+// the producer does (full body, sorted keys, compact, no plan_sha256).
+func resignPlan(t *testing.T, plan *PlanV2) string {
+	t.Helper()
+	plan.PlanSHA256 = strings.Repeat("0", 64)
+	raw, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha, err := computePlanSHA256(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.PlanSHA256 = sha
+	return sha
+}
+
 func buildV2Fixture(t *testing.T) (v2Dir, v1Dir string) {
 	t.Helper()
 	root := t.TempDir()
@@ -116,6 +134,7 @@ func buildV2Fixture(t *testing.T) (v2Dir, v1Dir string) {
 			{CellID: "a-besu-2", Exp: "exp_a", Profile: "besu-qbft", Nodes: 4, BatchTimeout: "na", Mode: "baseline", Repeat: 2, RelDir: "exp_a/besu-qbft/baseline/rep-2"},
 		},
 	}
+	resignPlan(t, &plan)
 	writeJSON(t, filepath.Join(v2Dir, "run-plan.json"), plan)
 	writeJSON(t, filepath.Join(v2Dir, "host-info.json"), map[string]any{"hostname": "fixture"})
 	writeJSON(t, filepath.Join(v2Dir, "n10-guard.json"), map[string]any{

@@ -44,10 +44,15 @@ func f3(v float64) string {
 	return strconv.FormatFloat(v, 'f', 3, 64)
 }
 
-func svgOpen(title string) string {
+func svgOpen(title string) string { return svgOpenHeight(title, cH) }
+
+func svgOpenHeight(title string, height int) string {
+	if height < cH {
+		height = cH
+	}
 	var b strings.Builder
 	b.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-	fmt.Fprintf(&b, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" viewBox=\"0 0 %d %d\" role=\"img\">\n", cW, cH, cW, cH)
+	fmt.Fprintf(&b, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" viewBox=\"0 0 %d %d\" role=\"img\">\n", cW, height, cW, height)
 	b.WriteString("<rect x=\"0\" y=\"0\" width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\n")
 	fmt.Fprintf(&b, "<text x=\"70\" y=\"28\" font-family=\"sans-serif\" font-size=\"17\" font-weight=\"bold\" fill=\"#111827\">%s</text>\n", esc(title))
 	return b.String()
@@ -179,7 +184,8 @@ func RenderKill1TimelineSVG(mech *V1Mechanisms) string {
 	writeNotes := func(startY float64) float64 {
 		y := startY
 		lines := []string{
-			"Clock attribution: x = scheduled_offset_ms (client schedule clock); block gaps use observe_ts_ms (client observe clock); sampled height uses node ts_ms — clocks are not conflated.",
+			"Client clock: x = (observe_ts_ms − per-run trace_start_ts_ms)/1000, including drain observations within 3600s.",
+			"Separate clocks: scheduled_offset_ms for failure windows; node ts_ms for sampled height stalls.",
 		}
 		if mech != nil {
 			lines = append(lines, fmt.Sprintf("raw_archive_loaded=%t verified_raw_files=%d (SHA-256 checked against raw-digests.json)", mech.RawArchiveLoaded, mech.VerifiedRawFiles))
@@ -218,7 +224,7 @@ func RenderKill1TimelineSVG(mech *V1Mechanisms) string {
 		}
 		plot.xMax = xMax
 		plot.yMax = niceMax(yMax)
-		drawAxes(&b, plot, "scheduled offset, sec (client schedule clock)", "applied timed actions per sec (median across repeats)", ticks5(0, plot.yMax), func(v float64) string { return fnum(v) }, ticks5(0, xMax), func(v float64) string { return fnum(v) }, nil, nil, "")
+		drawAxes(&b, plot, "observed offset, sec from trace_start (client observe clock)", "applied timed actions per sec (median across repeats)", ticks5(0, plot.yMax), func(v float64) string { return fnum(v) }, ticks5(0, xMax), func(v float64) string { return fnum(v) }, nil, nil, "")
 		legendY := plot.top + 18
 		for _, p := range chartProfiles {
 			tl := mech.Kill1Timelines[p]
@@ -331,7 +337,8 @@ type batchCategory struct {
 
 func RenderBatchControlSVG(sum *SummaryV2, mech *V1Mechanisms) string {
 	var b strings.Builder
-	b.WriteString(svgOpen("Batch control: fabric-raft vs fabric-smartbft latency (p95, ms)"))
+	// Header written after categories are known so the canvas can grow
+	// to fit every coverage note (F10).
 	// Categories: profile x mode union of v1 baseline/kill1 and v2 exp_a modes.
 	type catKey struct{ profile, mode string }
 	seen := map[catKey]bool{}
@@ -438,6 +445,21 @@ func RenderBatchControlSVG(sum *SummaryV2, mech *V1Mechanisms) string {
 			yMax = *c.v2
 		}
 	}
+	// Footer layout: first note at plot bottom+48, then 4 fixed lines
+	// (+16 each) and one coverage line per noted category (+14 each).
+	// Reserve canvas height for the actual category count.
+	notedCats := 0
+	for _, c := range cats {
+		if c.v1Note != "" || c.v2Note != "" {
+			notedCats++
+		}
+	}
+	footerLastY := 80 + 330 + 48 + 16*3 + 14*notedCats
+	canvasH := cH
+	if need := footerLastY + 20; need > canvasH {
+		canvasH = need
+	}
+	b.WriteString(svgOpenHeight("Batch control: fabric-raft vs fabric-smartbft latency (p95, ms)", canvasH))
 	plot := plotArea{left: 80, top: 80, width: 800, height: 330, xMin: 0, xMax: float64(len(cats)), yMin: 0, yMax: niceMax(yMax)}
 	if plot.yMax <= 1 {
 		plot.yMax = 100
@@ -519,6 +541,9 @@ func medianWindowApplied(pair PairResult, byID map[string]CellResult, window str
 		if !ok || !c.Valid {
 			continue
 		}
+		if ref.NetIOStatus != "ok" {
+			continue
+		}
 		if e, ok := c.WindowBreakdown[window]; ok {
 			v := float64(e.Applied)
 			vals = append(vals, &v)
@@ -568,7 +593,7 @@ func RenderKill2QuorumSVG(sum *SummaryV2) string {
 				textAnchor(&b, cx, plot.Y(*p.OutageHeightDeltaMedian)-6, 11, "#111827", "middle", fnum(*p.OutageHeightDeltaMedian))
 				idx := 0
 				for _, c := range p.Repeats {
-					if !c.Valid || c.OutageHeightDelta == nil {
+					if !c.Valid || c.NetIOStatus != "ok" || c.OutageHeightDelta == nil {
 						continue
 					}
 					dx := cx + float64(idx-1)*10
@@ -596,7 +621,7 @@ func RenderKill2QuorumSVG(sum *SummaryV2) string {
 		stall := "n/a"
 		var stallVals []bool
 		for _, c := range p.Repeats {
-			if c.Valid && c.OutageStallObserved != nil {
+			if c.Valid && c.NetIOStatus == "ok" && c.OutageStallObserved != nil {
 				stallVals = append(stallVals, *c.OutageStallObserved)
 			}
 		}
@@ -614,7 +639,7 @@ func RenderKill2QuorumSVG(sum *SummaryV2) string {
 		var lostVals []*float64
 		for _, ref := range p.Repeats {
 			c, ok := byID[ref.CellID]
-			if ok && c.Valid && c.OutageLostCount != nil {
+			if ok && c.Valid && ref.NetIOStatus == "ok" && c.OutageLostCount != nil {
 				v := float64(*c.OutageLostCount)
 				lostVals = append(lostVals, &v)
 			}
@@ -633,6 +658,51 @@ func RenderKill2QuorumSVG(sum *SummaryV2) string {
 	return b.String()
 }
 
+type scaleXY struct {
+	n  int
+	pt string
+}
+
+// scaleSegments splits a point sequence at absent intermediate N values
+// (present in the chart domain but missing in this series), so a gap is
+// drawn as a gap while measured endpoint markers remain.
+func scaleSegments(pts []scaleXY, domain []int) [][]scaleXY {
+	if len(pts) == 0 {
+		return nil
+	}
+	var segs [][]scaleXY
+	cur := []scaleXY{pts[0]}
+	for i := 1; i < len(pts); i++ {
+		gap := false
+		for _, d := range domain {
+			if d > pts[i-1].n && d < pts[i].n {
+				gap = true
+				break
+			}
+		}
+		if gap {
+			segs = append(segs, cur)
+			cur = []scaleXY{pts[i]}
+		} else {
+			cur = append(cur, pts[i])
+		}
+	}
+	return append(segs, cur)
+}
+
+func emitScaleSegments(b *strings.Builder, segs [][]scaleXY, attrs string) {
+	for _, seg := range segs {
+		if len(seg) < 2 {
+			continue
+		}
+		parts := make([]string, len(seg))
+		for i, s := range seg {
+			parts[i] = s.pt
+		}
+		fmt.Fprintf(b, "<polyline fill=\"none\" %s points=\"%s\"/>\n", attrs, strings.Join(parts, " "))
+	}
+}
+
 func RenderScaleSVG(sum *SummaryV2) string {
 	var b strings.Builder
 	b.WriteString(svgOpen("Exp C scale: N=4 → 7 (→ 10) network cost, latency and Snowman polls"))
@@ -642,6 +712,22 @@ func RenderScaleSVG(sum *SummaryV2) string {
 		series = sum.ExpC.Series
 		n10Status = sum.N10Status
 	}
+	// N=10 markers/points render only for completed|partial (D5).
+	showN10 := n10Status == "completed" || n10Status == "partial"
+	visibleN := func(n int) bool { return n != 10 || showN10 }
+	// Chart domain: every N appearing in any series (including nil-valued
+	// points) defines where a break must occur.
+	domainSet := map[int]bool{}
+	for _, s := range series {
+		for _, pt := range s.Points {
+			domainSet[pt.Nodes] = true
+		}
+	}
+	var domain []int
+	for n := range domainSet {
+		domain = append(domain, n)
+	}
+	sort.Ints(domain)
 	// Preferred mode for panel A per profile: rtt50 > baseline > first.
 	type aSeries struct {
 		profile string
@@ -672,7 +758,13 @@ func RenderScaleSVG(sum *SummaryV2) string {
 				break
 			}
 		}
-		aList = append(aList, aSeries{p, pick.Mode, pick.Points})
+		var visPts []ScalePoint
+		for _, pt := range pick.Points {
+			if visibleN(pt.Nodes) {
+				visPts = append(visPts, pt)
+			}
+		}
+		aList = append(aList, aSeries{p, pick.Mode, visPts})
 	}
 	// Panel A geometry.
 	plotA := plotArea{left: 80, top: 70, width: 640, height: 210, xMin: 4, xMax: 10, yMin: 0}
@@ -724,32 +816,27 @@ func RenderScaleSVG(sum *SummaryV2) string {
 		color := profileColors[s.profile]
 		pts := append([]ScalePoint(nil), s.points...)
 		sort.Slice(pts, func(i, j int) bool { return pts[i].Nodes < pts[j].Nodes })
-		var netPts, p95Pts []string
+		var netXY, p95XY []scaleXY
 		for _, pt := range pts {
 			if pt.NetKbPerActionMedian != nil {
-				netPts = append(netPts, fmt.Sprintf("%s,%s", fnum(plotA.X(float64(pt.Nodes))), fnum(plotA.Y(*pt.NetKbPerActionMedian))))
+				netXY = append(netXY, scaleXY{pt.Nodes, fmt.Sprintf("%s,%s", fnum(plotA.X(float64(pt.Nodes))), fnum(plotA.Y(*pt.NetKbPerActionMedian)))})
 			}
 			if pt.P95MsMedian != nil && p95Max > 0 {
-				secY := pt.P95MsMedian
-				primaryEquiv := *secY / niceMax(p95Max) * plotA.yMax
-				p95Pts = append(p95Pts, fmt.Sprintf("%s,%s", fnum(plotA.X(float64(pt.Nodes))), fnum(plotA.Y(primaryEquiv))))
+				primaryEquiv := *pt.P95MsMedian / niceMax(p95Max) * plotA.yMax
+				p95XY = append(p95XY, scaleXY{pt.Nodes, fmt.Sprintf("%s,%s", fnum(plotA.X(float64(pt.Nodes))), fnum(plotA.Y(primaryEquiv)))})
 			}
 		}
-		if len(netPts) > 0 {
-			fmt.Fprintf(&b, "<polyline fill=\"none\" stroke=\"%s\" stroke-width=\"2\" points=\"%s\"/>\n", color, strings.Join(netPts, " "))
-			for _, pt := range pts {
-				if pt.NetKbPerActionMedian != nil {
-					fmt.Fprintf(&b, "<circle cx=\"%s\" cy=\"%s\" r=\"3.5\" fill=\"%s\"/>\n", fnum(plotA.X(float64(pt.Nodes))), fnum(plotA.Y(*pt.NetKbPerActionMedian)), color)
-				}
+		emitScaleSegments(&b, scaleSegments(netXY, domain), fmt.Sprintf("stroke=\"%s\" stroke-width=\"2\"", color))
+		for _, pt := range pts {
+			if pt.NetKbPerActionMedian != nil {
+				fmt.Fprintf(&b, "<circle cx=\"%s\" cy=\"%s\" r=\"3.5\" fill=\"%s\"/>\n", fnum(plotA.X(float64(pt.Nodes))), fnum(plotA.Y(*pt.NetKbPerActionMedian)), color)
 			}
 		}
-		if len(p95Pts) > 0 {
-			fmt.Fprintf(&b, "<polyline fill=\"none\" stroke=\"%s\" stroke-width=\"2\" stroke-dasharray=\"6,3\" points=\"%s\"/>\n", color, strings.Join(p95Pts, " "))
-			for _, pt := range pts {
-				if pt.P95MsMedian != nil && p95Max > 0 {
-					primaryEquiv := *pt.P95MsMedian / niceMax(p95Max) * plotA.yMax
-					fmt.Fprintf(&b, "<rect x=\"%s\" y=\"%s\" width=\"7\" height=\"7\" fill=\"%s\"/>\n", fnum(plotA.X(float64(pt.Nodes))-3.5), fnum(plotA.Y(primaryEquiv)-3.5), color)
-				}
+		emitScaleSegments(&b, scaleSegments(p95XY, domain), fmt.Sprintf("stroke=\"%s\" stroke-width=\"2\" stroke-dasharray=\"6,3\"", color))
+		for _, pt := range pts {
+			if pt.P95MsMedian != nil && p95Max > 0 {
+				primaryEquiv := *pt.P95MsMedian / niceMax(p95Max) * plotA.yMax
+				fmt.Fprintf(&b, "<rect x=\"%s\" y=\"%s\" width=\"7\" height=\"7\" fill=\"%s\"/>\n", fnum(plotA.X(float64(pt.Nodes))-3.5), fnum(plotA.Y(primaryEquiv)-3.5), color)
 			}
 		}
 		var ns []string
@@ -780,6 +867,16 @@ func RenderScaleSVG(sum *SummaryV2) string {
 			}
 		}
 	}
+	// N=10 gating applies to panel B as well.
+	{
+		var vis []ScalePoint
+		for _, pt := range pollsPts {
+			if visibleN(pt.Nodes) {
+				vis = append(vis, pt)
+			}
+		}
+		pollsPts = vis
+	}
 	pollsMax := 0.0
 	for _, pt := range pollsPts {
 		if pt.PollsPerBlockMedian != nil && *pt.PollsPerBlockMedian > pollsMax {
@@ -792,15 +889,15 @@ func RenderScaleSVG(sum *SummaryV2) string {
 	}
 	drawAxes(&b, plotB, "consensus nodes N", "polls/block (snow43, kill1)", ticks5(0, plotB.yMax), func(v float64) string { return fnum(v) }, []float64{4, 7, 10}, func(v float64) string { return fnum(v) }, nil, nil, "")
 	color43 := profileColors["avalanche-snow43"]
-	var linePts []string
+	var lineXY []scaleXY
 	sort.Slice(pollsPts, func(i, j int) bool { return pollsPts[i].Nodes < pollsPts[j].Nodes })
 	for _, pt := range pollsPts {
 		if pt.PollsPerBlockMedian != nil {
-			linePts = append(linePts, fmt.Sprintf("%s,%s", fnum(plotB.X(float64(pt.Nodes))), fnum(plotB.Y(*pt.PollsPerBlockMedian))))
+			lineXY = append(lineXY, scaleXY{pt.Nodes, fmt.Sprintf("%s,%s", fnum(plotB.X(float64(pt.Nodes))), fnum(plotB.Y(*pt.PollsPerBlockMedian)))})
 		}
 	}
-	if len(linePts) > 0 {
-		fmt.Fprintf(&b, "<polyline fill=\"none\" stroke=\"%s\" stroke-width=\"2\" points=\"%s\"/>\n", color43, strings.Join(linePts, " "))
+	if len(lineXY) > 0 {
+		emitScaleSegments(&b, scaleSegments(lineXY, domain), fmt.Sprintf("stroke=\"%s\" stroke-width=\"2\"", color43))
 		for _, pt := range pollsPts {
 			if pt.PollsPerBlockMedian != nil {
 				fmt.Fprintf(&b, "<circle cx=\"%s\" cy=\"%s\" r=\"4\" fill=\"%s\"/>\n", fnum(plotB.X(float64(pt.Nodes))), fnum(plotB.Y(*pt.PollsPerBlockMedian)), color43)

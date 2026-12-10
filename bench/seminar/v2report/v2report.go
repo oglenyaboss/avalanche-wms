@@ -188,13 +188,20 @@ type RepeatRef struct {
 }
 
 type PairResult struct {
-	Exp                               string       `json:"exp"`
-	Profile                           string       `json:"profile"`
-	Nodes                             int          `json:"nodes"`
-	BatchTimeout                      string       `json:"batch_timeout"`
-	BatchTimeoutNote                  string       `json:"batch_timeout_note,omitempty"`
-	GenesisBatchTimeout               string       `json:"genesis_batch_timeout,omitempty"`
-	EffectiveRequestBatchMaxInterval  string       `json:"effective_request_batch_max_interval,omitempty"`
+	Exp                              string `json:"exp"`
+	Profile                          string `json:"profile"`
+	Nodes                            int    `json:"nodes"`
+	BatchTimeout                     string `json:"batch_timeout"`
+	BatchTimeoutNote                 string `json:"batch_timeout_note,omitempty"`
+	GenesisBatchTimeout              string `json:"genesis_batch_timeout,omitempty"`
+	EffectiveRequestBatchMaxInterval string `json:"effective_request_batch_max_interval,omitempty"`
+	// NetIO-eligible repeats (valid measurement AND net_io_status=ok) are
+	// the only repeats feeding pair medians/chart points (D3). Coverage
+	// is computed over eligible repeats; MeasurementCoverage over valid
+	// measurements, so a NetIO-missing valid run is never presented as a
+	// platform/measurement failure.
+	NetIOEligibleRepeats              []int        `json:"netio_eligible_repeats"`
+	MeasurementCoverage               string       `json:"measurement_coverage"`
 	Mode                              string       `json:"mode"`
 	ValidRepeats                      []int        `json:"valid_repeats"`
 	TotalRepeats                      int          `json:"total_repeats"`
@@ -707,6 +714,13 @@ func loadPlan(v2Dir string) (*PlanV2, error) {
 	if err := validatePlan(&plan); err != nil {
 		return nil, err
 	}
+	actual, err := computePlanSHA256(data)
+	if err != nil {
+		return nil, fmt.Errorf("run-plan: recompute plan_sha256: %w", err)
+	}
+	if plan.PlanSHA256 != actual {
+		return nil, fmt.Errorf("run-plan: plan_sha256 mismatch (claimed=%s actual=%s): plan body changed after freezing", plan.PlanSHA256, actual)
+	}
 	return &plan, nil
 }
 
@@ -1177,16 +1191,17 @@ func buildPairs(cells []CellResult) []PairResult {
 			}
 		}
 		p := PairResult{
-			Exp:              first.Exp,
-			Profile:          first.Profile,
-			Nodes:            first.Nodes,
-			BatchTimeout:     first.BatchTimeout,
-			BatchTimeoutNote: batchTimeoutNote(first.Profile, first.BatchTimeout, genesisEvidence, effectiveEvidence),
-			Mode:             first.Mode,
-			ValidRepeats:     []int{},
-			TotalRepeats:     len(members),
-			CellStatuses:     []string{},
-			Repeats:          []RepeatRef{},
+			Exp:                  first.Exp,
+			Profile:              first.Profile,
+			Nodes:                first.Nodes,
+			BatchTimeout:         first.BatchTimeout,
+			BatchTimeoutNote:     batchTimeoutNote(first.Profile, first.BatchTimeout, genesisEvidence, effectiveEvidence),
+			Mode:                 first.Mode,
+			ValidRepeats:         []int{},
+			NetIOEligibleRepeats: []int{},
+			TotalRepeats:         len(members),
+			CellStatuses:         []string{},
+			Repeats:              []RepeatRef{},
 		}
 		if first.Profile == "fabric-smartbft" {
 			genesis, effective, _ := smartbftControls(first.BatchTimeout, genesisEvidence, effectiveEvidence)
@@ -1209,6 +1224,15 @@ func buildPairs(cells []CellResult) []PairResult {
 				continue
 			}
 			p.ValidRepeats = append(p.ValidRepeats, m.Repeat)
+			// D3 eligibility: a valid measurement without usable NetIO
+			// (missing_net_io / zero_applied_actions) keeps its per-cell
+			// evidence (status, raw totals, latency fields in cells[])
+			// but feeds NO pair median and NO chart marker. It is not a
+			// platform/measurement failure.
+			if m.NetIOStatus != "ok" {
+				continue
+			}
+			p.NetIOEligibleRepeats = append(p.NetIOEligibleRepeats, m.Repeat)
 			p50s = append(p50s, m.P50Ms)
 			p95s = append(p95s, m.P95Ms)
 			p99s = append(p99s, m.P99Ms)
@@ -1217,20 +1241,28 @@ func buildPairs(cells []CellResult) []PairResult {
 				v := float64(*m.OutageHeightDelta)
 				outageDeltas = append(outageDeltas, &v)
 			}
-			if m.NetIOStatus == "ok" {
-				nets = append(nets, m.NetKbPerActionConsensusNode)
-				netSecs = append(netSecs, m.NetKbPerSecConsensusNode)
-			}
+			nets = append(nets, m.NetKbPerActionConsensusNode)
+			netSecs = append(netSecs, m.NetKbPerSecConsensusNode)
 			cpus = append(cpus, m.CPUPctPeakConsensus)
 			mems = append(mems, m.MemMBPeakConsensus)
 		}
+		// Coverage describes metric completeness over NetIO-eligible
+		// repeats; MeasurementCoverage describes measurement validity.
 		switch {
-		case len(p.ValidRepeats) == p.TotalRepeats && p.TotalRepeats > 0:
+		case len(p.NetIOEligibleRepeats) == p.TotalRepeats && p.TotalRepeats > 0:
 			p.Coverage = "complete"
-		case len(p.ValidRepeats) > 0:
+		case len(p.NetIOEligibleRepeats) > 0:
 			p.Coverage = "partial"
 		default:
 			p.Coverage = "failed"
+		}
+		switch {
+		case len(p.ValidRepeats) == p.TotalRepeats && p.TotalRepeats > 0:
+			p.MeasurementCoverage = "complete"
+		case len(p.ValidRepeats) > 0:
+			p.MeasurementCoverage = "partial"
+		default:
+			p.MeasurementCoverage = "failed"
 		}
 		p.P50Ms = medianFloats(p50s)
 		p.P95Ms = medianFloats(p95s)
@@ -1295,51 +1327,69 @@ func buildScaleSeries(pairs []PairResult) []ScaleSeries {
 				P50MsMedian:          p.P50Ms,
 				P95MsMedian:          p.P95Ms,
 				PollsPerBlockMedian:  p.PollsPerBlockMedian,
-				ValidRepeats:         len(p.ValidRepeats),
+				ValidRepeats:         len(p.NetIOEligibleRepeats),
 				TotalRepeats:         p.TotalRepeats,
 				Coverage:             p.Coverage,
 			})
 		}
 		series = append(series, s)
 	}
-	// Reuse exp_a fabric-raft bt=200ms N=4 point when exp_c has no N=4
-	// fabric-raft point for the matching mode.
-	hasRaftN4 := false
+	// Reuse exp_a fabric-raft bt=200ms N=4 points in Exp C BY MODE
+	// (baseline, rtt50, kill1, ...): for each mode, an exp_a N=4 point is
+	// joined only when Exp C has no direct N=4 point of that same mode.
+	// Direct separately-run Exp C N=4 cells always win; no cell records
+	// are duplicated (the reused point is a series point, not a cell).
+	hasDirectN4 := map[string]bool{}
 	for _, s := range series {
 		if s.Profile != "fabric-raft" {
 			continue
 		}
 		for _, pt := range s.Points {
 			if pt.Nodes == 4 {
-				hasRaftN4 = true
+				hasDirectN4[s.Mode] = true
 			}
 		}
 	}
-	if !hasRaftN4 {
-		for _, p := range pairs {
-			if expSectionName(p.Exp) != "exp_a" || p.Profile != "fabric-raft" || p.Nodes != 4 {
+	raftAByMode := map[string]PairResult{}
+	{
+		var candModes []string
+		for _, pr := range pairs {
+			if expSectionName(pr.Exp) != "exp_a" || pr.Profile != "fabric-raft" || pr.Nodes != 4 {
 				continue
 			}
-			if p.BatchTimeout != "" && p.BatchTimeout != "200ms" && p.BatchTimeout != "na" {
+			if pr.BatchTimeout != "" && pr.BatchTimeout != "200ms" && pr.BatchTimeout != "na" {
 				continue
 			}
+			if _, seen := raftAByMode[pr.Mode]; !seen {
+				raftAByMode[pr.Mode] = pr
+				candModes = append(candModes, pr.Mode)
+			} else if pr.BatchTimeout == "200ms" && raftAByMode[pr.Mode].BatchTimeout != "200ms" {
+				raftAByMode[pr.Mode] = pr
+			}
+		}
+		sort.Strings(candModes)
+		for _, mode := range candModes {
+			if hasDirectN4[mode] {
+				continue
+			}
+			pr := raftAByMode[mode]
 			pt := ScalePoint{
-				Nodes:                p.Nodes,
-				BatchTimeout:         p.BatchTimeout,
-				Mode:                 p.Mode,
+				Nodes:                pr.Nodes,
+				BatchTimeout:         pr.BatchTimeout,
+				Mode:                 pr.Mode,
 				Source:               "exp_a_reused",
-				NetKbPerActionMedian: p.NetKbPerActionConsensusNodeMedian,
-				NetKbPerSecMedian:    p.NetKbPerSecConsensusNodeMedian,
-				P50MsMedian:          p.P50Ms,
-				P95MsMedian:          p.P95Ms,
-				PollsPerBlockMedian:  p.PollsPerBlockMedian,
-				ValidRepeats:         len(p.ValidRepeats),
-				TotalRepeats:         p.TotalRepeats,
-				Coverage:             p.Coverage,
+				NetKbPerActionMedian: pr.NetKbPerActionConsensusNodeMedian,
+				NetKbPerSecMedian:    pr.NetKbPerSecConsensusNodeMedian,
+				P50MsMedian:          pr.P50Ms,
+				P95MsMedian:          pr.P95Ms,
+				PollsPerBlockMedian:  pr.PollsPerBlockMedian,
+				ValidRepeats:         len(pr.NetIOEligibleRepeats),
+				TotalRepeats:         pr.TotalRepeats,
+				Coverage:             pr.Coverage,
 			}
 			inserted := false
 			for i := range series {
-				if series[i].Profile == "fabric-raft" && series[i].Mode == p.Mode {
+				if series[i].Profile == "fabric-raft" && series[i].Mode == mode {
 					series[i].Points = append([]ScalePoint{pt}, series[i].Points...)
 					sort.Slice(series[i].Points, func(a, b int) bool { return series[i].Points[a].Nodes < series[i].Points[b].Nodes })
 					inserted = true
@@ -1347,9 +1397,8 @@ func buildScaleSeries(pairs []PairResult) []ScaleSeries {
 				}
 			}
 			if !inserted {
-				series = append(series, ScaleSeries{Profile: "fabric-raft", Mode: p.Mode, Points: []ScalePoint{pt}})
+				series = append(series, ScaleSeries{Profile: "fabric-raft", Mode: mode, Points: []ScalePoint{pt}})
 			}
-			break
 		}
 	}
 	if series == nil {
@@ -1698,6 +1747,23 @@ func Run(opts Options) error {
 	if err := GuardOutDir(outDir, opts.V1ResultsDir); err != nil {
 		return err
 	}
+	// F5: a separate --out-dir must never mutate the v2 input tree. When
+	// the canonical output differs from the canonical input (in-place
+	// publication is the canonical-equal case and stays allowed), every
+	// destination inside the v2 tree is protected just like v1 — this
+	// covers out subdirectories and symlinked charts aliases.
+	outCanon, err := canonicalPath(outDir)
+	if err != nil {
+		return fmt.Errorf("resolve --out-dir: %w", err)
+	}
+	v2Canon, err := canonicalPath(opts.V2Dir)
+	if err != nil {
+		return fmt.Errorf("resolve --v2-dir: %w", err)
+	}
+	separateOut := outCanon != v2Canon
+	if separateOut {
+		protected = append(protected, v2Canon)
+	}
 	files, _, _, err := generateOutputs(opts.V1ResultsDir, opts.V1ArchiveDir, opts.V2Dir)
 	if err != nil {
 		return err
@@ -1780,7 +1846,7 @@ func RenderSummaryMarkdown(sum *SummaryV2, mech *V1Mechanisms) string {
 		fmt.Fprintf(&b, "- v1 raw_archive_loaded: `%t` (verified_raw_files=%d)\n", mech.RawArchiveLoaded, mech.VerifiedRawFiles)
 	}
 	b.WriteString("\nNotes:\n\n")
-	b.WriteString("- Medians are computed over valid repeats only; incomplete/invalid repeats never enter a valid median and are excluded from charts.\n")
+	b.WriteString("- Medians are computed over NetIO-eligible repeats only (valid measurement with net_io_status=ok); other repeats keep per-cell evidence in cells[] but enter no median and no chart marker. Coverage is over eligible repeats; measurement_coverage is over valid measurements.\n")
 	b.WriteString("- NetIO: consensus nodes (validator/orderer) are separated from auxiliary nodes (observer/peer); units are decimal (1000 B = 1 KB).\n")
 	b.WriteString("- SmartBFT: genesis BatchTimeout (Fabric default 2s; verified stand value when present in pair notes) is separate from the effective SmartBFT RequestBatchMaxInterval for this stand (200ms) — neither is Raft BatchTimeout, and the plan batch_timeout field is never relabelled as genesis BatchTimeout.\n")
 	b.WriteString("- Cells with net_io_status != \"ok\" (zero_applied_actions / missing_net_io) are excluded from NetIO medians and chart points; their per-action value is null, never NaN/Inf.\n")
@@ -1791,13 +1857,17 @@ func RenderSummaryMarkdown(sum *SummaryV2, mech *V1Mechanisms) string {
 			b.WriteString("No cells in this experiment section of the plan.\n")
 			return
 		}
-		b.WriteString("| profile | nodes | batch_timeout | mode | coverage | valid/total | cell_statuses | p50 ms | p95 ms | net KB/action/node (median) | polls/block (median) |\n")
+		b.WriteString("| profile | nodes | batch_timeout | mode | coverage | eligible/total | cell_statuses | p50 ms | p95 ms | net KB/action/node (median) | polls/block (median) |\n")
 		b.WriteString("|---|---|---|---|---|---|---|---|---|---|---|\n")
 		for _, p := range pairs {
 			fmt.Fprintf(&b, "| %s | %d | %s | %s | %s | %d/%d | %s | %s | %s | %s | %s |\n",
 				mdEscape(p.Profile), p.Nodes, mdEscape(p.BatchTimeout), mdEscape(p.Mode), p.Coverage,
-				len(p.ValidRepeats), p.TotalRepeats, mdEscape(strings.Join(p.CellStatuses, ",")),
+				len(p.NetIOEligibleRepeats), p.TotalRepeats, mdEscape(strings.Join(p.CellStatuses, ",")),
 				fptrStr(p.P50Ms), fptrStr(p.P95Ms), fptrStr(p.NetKbPerActionConsensusNodeMedian), fptrStr(p.PollsPerBlockMedian))
+		}
+		// Pair notes go AFTER the intact table (a mid-table blockquote
+		// would terminate the table for GFM parsers).
+		for _, p := range pairs {
 			if p.BatchTimeoutNote != "" {
 				fmt.Fprintf(&b, "\n> %s batch_timeout=%s: %s\n", mdEscape(p.Profile), mdEscape(p.BatchTimeout), mdEscape(p.BatchTimeoutNote))
 			}

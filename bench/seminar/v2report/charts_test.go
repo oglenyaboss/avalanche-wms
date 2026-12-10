@@ -108,7 +108,7 @@ func TestR4ChartsDeterministicAndCases(t *testing.T) {
 				t.Fatalf("n10=%s chart %s not byte-identical on re-render", n10, k)
 			}
 		}
-		validateSVG(t, "kill1 n10="+n10, a["kill1"], []string{"scheduled offset", "applied timed actions per sec", "observe_ts_ms", "fabric-raft", "snow43"})
+		validateSVG(t, "kill1 n10="+n10, a["kill1"], []string{"observed offset", "applied timed actions per sec", "observe_ts_ms", "trace_start_ts_ms", "fabric-raft", "snow43"})
 		validateSVG(t, "batch n10="+n10, a["batch"], []string{"p95 latency", "ms", "RequestBatchMaxInterval", "BatchTimeout", "fabric-smartbft", "fabric-raft"})
 		if strings.Contains(a["batch"], "SmartBFT BatchTimeout=200ms") {
 			t.Fatal("batch chart conflates SmartBFT knob with Raft BatchTimeout")
