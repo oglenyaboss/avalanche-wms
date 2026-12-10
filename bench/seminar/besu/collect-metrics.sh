@@ -16,7 +16,11 @@
 #      until SIGTERM/SIGINT), COLLECT_STATS_TIMEOUT_SEC (10),
 #      COLLECT_DYNAMIC_CONTAINER_<n> (re-resolve node n RPC port via
 #      `docker port` each cycle, e.g. after kill1/kill2 port remap; an
-#      empty `docker port` result clears the stale URL for that node).
+#      empty `docker port` result clears the stale URL for that node) or
+#      COLLECT_DYNAMIC_CONTAINERS="<exact container names...>" (whitespace-
+#      separated; a name applies only to the node whose COLLECT_CONTAINERS
+#      entry is exactly that name, never by prefix/substring). Numbered
+#      COLLECT_DYNAMIC_CONTAINER_<n> wins over the list for that node.
 set -u
 
 METRICS_CSV="${1:-}"; PROPOSERS_CSV="${2:-}"
@@ -147,12 +151,15 @@ record_block() { # record_block <url> <node_id> <block_number_dec> <observed_ts_
 }
 
 refresh_dynamic_urls() {
-    # After docker kill/start the published ephemeral RPC port changes; if
-    # COLLECT_DYNAMIC_CONTAINER_<n> is set for node n, re-resolve its port.
-    local i var cont port
+    local i var cont port dyn_name
     for ((i = 0; i < N; i++)); do
         var="COLLECT_DYNAMIC_CONTAINER_$((i + 1))"
         cont="${!var:-}"
+        if [ -z "$cont" ]; then
+            for dyn_name in ${COLLECT_DYNAMIC_CONTAINERS:-}; do
+                if [ "$dyn_name" = "${CONTAINERS[i]:-}" ]; then cont="${CONTAINERS[i]}"; break; fi
+            done
+        fi
         [ -n "$cont" ] || continue
         port="$(bounded 5 docker port "$cont" 8545 2>/dev/null | head -n 1 | sed 's/.*://')"
         if [ -n "$port" ]; then

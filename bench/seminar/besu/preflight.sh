@@ -6,7 +6,7 @@
 #      prefunded deterministic owner) and run evmrunner --bootstrap-and-probe
 #      once: valid 1-item Receive applied with gasUsed < 140000, invalid one
 #      rejected with BadSignature(3). Results land in platform_meta.json.
-# usage: preflight.sh <trace_dir> <out_dir> [--nodes 4|7|10]
+# usage: preflight.sh <trace_dir> <out_dir> [--nodes 4|7|10] [--runtime-dir dir]
 # env: RPC_URL (val1 endpoint; default discovered via compose port),
 #      SEMINAR_PROJECT, SEMINAR_SEED (default 20261209),
 #      SEMINAR_EVMRUNNER_BIN (default: built into .runtime/<project>/bin),
@@ -51,6 +51,7 @@ maybe_reexec_under_lease() {
 }
 
 NODES="${SEMINAR_BESU_NODES:-}"
+RUNTIME_DIR_ARG="${SEMINAR_BESU_RUNTIME_DIR:-}"
 POSITIONAL=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -58,6 +59,10 @@ while [ "$#" -gt 0 ]; do
             [ "$#" -ge 2 ] || { echo "preflight: --nodes requires a value" >&2; exit 2; }
             NODES="$2"; shift 2 ;;
         --nodes=*) NODES="${1#--nodes=}"; shift ;;
+        --runtime-dir)
+            [ "$#" -ge 2 ] || { echo "preflight: --runtime-dir requires a value" >&2; exit 2; }
+            RUNTIME_DIR_ARG="$2"; shift 2 ;;
+        --runtime-dir=*) RUNTIME_DIR_ARG="${1#--runtime-dir=}"; shift ;;
         --*) echo "preflight: unknown flag $1" >&2; exit 2 ;;
         *) POSITIONAL+=("$1"); shift ;;
     esac
@@ -67,10 +72,10 @@ case "$NODES" in
     *) echo "preflight: --nodes must be 4|7|10, got $NODES" >&2; exit 2 ;;
 esac
 TRACE_DIR_ARG="${POSITIONAL[0]:-}"; OUT_DIR_ARG="${POSITIONAL[1]:-}"
-[ -n "$TRACE_DIR_ARG" ] && [ -n "$OUT_DIR_ARG" ] && [ "${#POSITIONAL[@]}" -eq 2 ] || { echo "usage: preflight.sh <trace_dir> <out_dir> [--nodes 4|7|10]" >&2; exit 2; }
+[ -n "$TRACE_DIR_ARG" ] && [ -n "$OUT_DIR_ARG" ] && [ "${#POSITIONAL[@]}" -eq 2 ] || { echo "usage: preflight.sh <trace_dir> <out_dir> [--nodes 4|7|10] [--runtime-dir dir]" >&2; exit 2; }
 TRACE_DIR="$(abs_path "$TRACE_DIR_ARG")"
 OUT_DIR="$(abs_path "$OUT_DIR_ARG")"
-maybe_reexec_under_lease "$TRACE_DIR" "$OUT_DIR" --nodes "${NODES:-}"
+maybe_reexec_under_lease "$TRACE_DIR" "$OUT_DIR" --nodes "${NODES:-}" --runtime-dir "${RUNTIME_DIR_ARG:-}"
 mkdir -p "$OUT_DIR"
 
 for tool in jq curl python3 docker; do command -v "$tool" >/dev/null 2>&1 || fail "$tool is required"; done
@@ -108,9 +113,38 @@ rpc_call() { # rpc_call <url> <method> <params-json> -> .result or empty (rc=1)
     printf '%s' "$resp" | jq -c '.result'
 }
 
+check_validator_identity() { # <validators-json-array> <validator-map.json> <expected-n>
+    python3 - "$1" "$2" "$3" <<'PYEOF'
+import json, re, sys
+actual_raw, map_path, expected = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    actual = json.loads(actual_raw)
+except Exception:
+    print("preflight identity FAIL: RPC validators are not a JSON array", file=sys.stderr); sys.exit(1)
+try:
+    vmap = json.load(open(map_path))
+except Exception as e:
+    print("preflight identity FAIL: cannot read validator-map.json %s (%s)" % (map_path, e), file=sys.stderr); sys.exit(1)
+addr_re = re.compile(r"^0x[0-9a-f]{40}$")
+mapped = [str(v.get("address", "")).lower() for v in vmap.get("validators", [])]
+act = [str(a).lower() for a in actual] if isinstance(actual, list) else []
+problems = []
+if len(act) != expected: problems.append("rpc count %d != %d" % (len(act), expected))
+if len(set(act)) != len(act): problems.append("rpc validators not unique")
+if len(mapped) != expected: problems.append("map count %d != %d" % (len(mapped), expected))
+if len(set(mapped)) != len(mapped): problems.append("mapped validators not unique")
+if any(not addr_re.match(a) for a in act): problems.append("rpc validator malformed address")
+if any(not addr_re.match(a) for a in mapped): problems.append("mapped validator malformed address")
+if set(act) != set(mapped): problems.append("rpc validator set != validator-map set")
+if problems:
+    print("preflight identity FAIL: " + "; ".join(problems), file=sys.stderr); sys.exit(1)
+print("preflight identity ok: %d validators match validator-map" % expected)
+PYEOF
+}
+
 # --- RPC endpoint -------------------------------------------------------------
 RPC_URL="${RPC_URL:-}"
-RUNTIME_DIR="$SEMINAR_DIR/.runtime/$PROJECT"
+RUNTIME_DIR="${RUNTIME_DIR_ARG:-$SEMINAR_DIR/.runtime/$PROJECT}"
 if [ -z "$NODES" ] && [ -f "$RUNTIME_DIR/validator-map.json" ]; then
     NODES="$(jq -r '.node_count // empty' "$RUNTIME_DIR/validator-map.json" 2>/dev/null || true)"
 fi
@@ -134,6 +168,8 @@ VALIDATORS_JSON="$(rpc_call "$RPC_URL" qbft_getValidatorsByBlockNumber '["latest
     || fail "qbft_getValidatorsByBlockNumber failed"
 VCOUNT="$(printf '%s' "$VALIDATORS_JSON" | jq 'length')"
 [ "$VCOUNT" = "$NODES" ] || fail "expected $NODES QBFT validators, got $VCOUNT: $VALIDATORS_JSON"
+check_validator_identity "$VALIDATORS_JSON" "$RUNTIME_DIR/validator-map.json" "$NODES" \
+    || fail "validator identity mismatch vs $RUNTIME_DIR/validator-map.json"
 VALIDATORS_CSV="$(printf '%s' "$VALIDATORS_JSON" | jq -r 'join(",")')"
 
 # --- step 1: raw P256VERIFY eth_call -------------------------------------------

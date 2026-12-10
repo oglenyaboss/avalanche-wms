@@ -63,9 +63,26 @@ case "${1:-}" in
             exit 0
         fi
         if [ "$mode" = "rlp" ]; then
-            n="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$mountsrc/validators-input.json")"
-            python3 -c 'import sys; sys.stdout.write("0x" + "ab" * (20 * int(sys.argv[1])))' "$n"
-            echo
+            python3 - "$mountsrc/validators-input.json" <<'PYEOF_RLP'
+import json, sys
+addrs = json.load(open(sys.argv[1]))
+def enc_str(b):
+    if len(b) == 1 and b[0] < 0x80:
+        return b
+    if len(b) < 56:
+        return bytes([0x80 + len(b)]) + b
+    lb = len(b).to_bytes((len(b).bit_length() + 7) // 8, "big")
+    return bytes([0xb7 + len(lb)]) + lb + b
+def enc_list(items):
+    payload = b"".join(items)
+    if len(payload) < 56:
+        return bytes([0xc0 + len(payload)]) + payload
+    lb = len(payload).to_bytes((len(payload).bit_length() + 7) // 8, "big")
+    return bytes([0xf7 + len(lb)]) + lb + payload
+vals = enc_list([enc_str(bytes.fromhex(a[2:])) for a in addrs])
+extra = enc_list([enc_str(b"\x00" * 32), vals, enc_list([]), enc_str(b""), enc_list([])])
+sys.stdout.write("0x" + extra.hex() + "\n")
+PYEOF_RLP
             exit 0
         fi
         ;;
@@ -112,9 +129,55 @@ for n in (4, 7, 10):
     qbft = gen["config"]["qbft"]
     assert qbft["blockperiodseconds"] == 1 and qbft["requesttimeoutseconds"] == 4, qbft
     assert gen["config"]["osakaTime"] == 0, gen["config"]
-    assert gen["extraData"].startswith("0x") and len(gen["extraData"]) == 2 + 40 * n, gen["extraData"]
     meta = json.load(open(os.path.join(rt, "meta.json")))
     assert meta["node_count"] == n, meta
+    def rdec(b, i=0):
+        c = b[i]
+        if c < 0x80:
+            return b[i:i+1], i + 1
+        if c < 0xb8:
+            return b[i+1:i+1+(c-0x80)], i + 1 + (c - 0x80)
+        if c < 0xc0:
+            ll = c - 0xb7; l = int.from_bytes(b[i+1:i+1+ll], "big")
+            return b[i+1+ll:i+1+ll+l], i + 1 + ll + l
+        if c < 0xf8:
+            l = c - 0xc0; return rdec_items(b[i+1:i+1+l]), i + 1 + l
+        ll = c - 0xf7; l = int.from_bytes(b[i+1:i+1+ll], "big")
+        return rdec_items(b[i+1+ll:i+1+ll+l]), i + 1 + ll + l
+    def rdec_items(b):
+        out = []; i = 0
+        while i < len(b):
+            v, i = rdec(b, i); out.append(v)
+        return out
+    def renc_str(x):
+        if len(x) == 1 and x[0] < 0x80: return x
+        if len(x) < 56: return bytes([0x80 + len(x)]) + x
+        lb = len(x).to_bytes((len(x).bit_length() + 7) // 8, "big")
+        return bytes([0xb7 + len(lb)]) + lb + x
+    def renc_list(items):
+        payload = b"".join(items)
+        if len(payload) < 56: return bytes([0xc0 + len(payload)]) + payload
+        lb = len(payload).to_bytes((len(payload).bit_length() + 7) // 8, "big")
+        return bytes([0xf7 + len(lb)]) + lb + payload
+    raw = bytes.fromhex(gen["extraData"][2:])
+    extra, consumed = rdec(raw)
+    assert consumed == len(raw), "trailing bytes in extraData"
+    assert isinstance(extra, list) and len(extra) == 5, extra
+    assert extra[0] == b"\x00" * 32, extra[0]
+    expected_vals = [bytes.fromhex(v["address"][2:]) for v in vals]
+    assert extra[1] == expected_vals, "extraData validators != validator-map addresses"
+    assert extra[2] == [] and extra[3] == b"" and extra[4] == [], extra[2:]
+    placeholder = b"\xab" * (20 * n)
+    try:
+        bad, _ = rdec(placeholder)
+        bad_vals = bad[1] if isinstance(bad, list) and len(bad) > 1 else None
+    except Exception:
+        bad_vals = None
+    assert bad_vals != expected_vals, "placeholder payload must not satisfy decoder"
+    foreign_vals = list(expected_vals); foreign_vals[0] = b"\xff" * 20
+    foreign_raw = renc_list([renc_str(b"\x00" * 32), renc_list([renc_str(x) for x in foreign_vals]), renc_list([]), renc_str(b""), renc_list([])])
+    fdec, _ = rdec(foreign_raw)
+    assert fdec[1] != expected_vals, "foreign-address encoding must not satisfy decoder"
     compose = open(os.path.join(rt, "compose.generated.yaml")).read()
     assert 'JAVA_OPTS: "-Xms256m -Xmx768m"' in compose, "JAVA_OPTS missing"
     assert 'seminar.bench: "true"' in compose, "bench label missing"
@@ -157,6 +220,7 @@ rc=$?
 FAKE="$TMP/fake"; mkdir -p "$FAKE/besu" "$FAKE/scripts"
 cp "$SCRIPT_DIR/run.sh" "$FAKE/besu/run.sh"
 cp "$SCRIPT_DIR/gen-network.sh" "$FAKE/besu/gen-network.sh"
+cp "$SCRIPT_DIR/preflight.sh" "$FAKE/besu/preflight.sh"
 cat >"$FAKE/scripts/docker-lease.sh" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"${LEASE_LOG:?}"
@@ -194,6 +258,15 @@ if [ "$rc" = "42" ] && grep -q -- "--nodes 10" "$LEASE_LOG"; then
     ok "R1 gen-network lease re-entry preserves --nodes 10"
 else
     bad "R1 gen-network lease forwarding (rc=$rc)"; cat "$LEASE_LOG" "$TMP/lease3.log" >&2
+fi
+
+: >"$LEASE_LOG"
+env -u SEMINAR_DOCKER_LEASE_HELD timeout 10 bash "$FAKE/besu/preflight.sh" "$TMP/trace-valid" "$TMP/pf-out" --runtime-dir "$TMP/rt7" >"$TMP/lease4.log" 2>&1
+rc=$?
+if [ "$rc" = "42" ] && grep -q -- "--runtime-dir $TMP/rt7" "$LEASE_LOG"; then
+    ok "R1 preflight lease re-entry preserves explicit --runtime-dir"
+else
+    bad "R1 preflight --runtime-dir forwarding (rc=$rc)"; cat "$LEASE_LOG" "$TMP/lease4.log" >&2
 fi
 
 # ---------- R1: netem sidecar list + /etc/hosts arithmetic (executed seams) --
@@ -277,6 +350,26 @@ rc=$?
 [ "$rc" != "0" ] && [ "$(jq -r '.jvm_max_heap_mb' "$TMP/jvm-meta2.json" 2>/dev/null)" = "2048" ] \
     && ok "R1 JVM heap probe rejects MaxHeapSize > 768MiB" \
     || { bad "R1 JVM heap over-cap rejection (rc=$rc)"; cat "$TMP/jvm2.log" >&2; }
+HEAPSTUB2="$TMP/heapstub2"; mkdir -p "$HEAPSTUB2"
+cat >"$HEAPSTUB2/docker" <<'SH'
+#!/usr/bin/env bash
+case "${1:-}" in
+    inspect) printf 'HOSTNAME=x\n' ;;
+    exec) : ;;
+esac
+exit 0
+SH
+chmod +x "$HEAPSTUB2/docker"
+printf '{}\n' >"$TMP/jvm-meta3.json"
+( env OUT_DIR="$TMP/jvm-out" PROJECT=projp NODES=4 PLATFORM_META_SRC="$TMP/jvm-meta3.json" PATH="$HEAPSTUB2:$PATH" \
+  bash -c '. "$1"; log() { echo "log: $*"; }; capture_jvm_heap' _ "$TMP/merge-meta.sh" ) >"$TMP/jvm3.log" 2>&1
+rc=$?
+if [ "$rc" != "0" ] && [ "$(jq -r '.jvm_max_heap_mb // "absent"' "$TMP/jvm-meta3.json" 2>/dev/null)" = "absent" ] \
+    && [ "$(jq -r '.jvm_opts // "absent"' "$TMP/jvm-meta3.json" 2>/dev/null)" = "absent" ]; then
+    ok "R4 JVM heap probe fails closed with no observed JAVA_OPTS (never invents cap)"
+else
+    bad "R4 JVM heap no-observed-opts rejection (rc=$rc)"; cat "$TMP/jvm3.log" "$TMP/jvm-meta3.json" >&2
+fi
 
 # ---------- R2: kill2 two-phase probe seam ------------------------------------
 awk '/^write_kill2_probe\(\) \{/,/^\}/' "$SCRIPT_DIR/run.sh" >"$TMP/write-k2probe.sh"
@@ -416,6 +509,12 @@ open(os.path.join(tmp, "k1-proposers.csv"), "w").write("\n".join(prows) + "\n")
 prows_bad = ["block_ts_ms,block_number,proposer,observed_by,observed_ts_ms",
              "12000,7,%s,val1,12001" % addrs["val4"]]
 open(os.path.join(tmp, "k1-proposers-bad.csv"), "w").write("\n".join(prows_bad) + "\n")
+prows_blank = ["block_ts_ms,block_number,proposer,observed_by,observed_ts_ms",
+               "12000,7,,val1,12001"]
+open(os.path.join(tmp, "k1-proposers-blank.csv"), "w").write("\n".join(prows_blank) + "\n")
+prows_foreign = ["block_ts_ms,block_number,proposer,observed_by,observed_ts_ms",
+                 "12000,7,0xffffffffffffffffffffffffffffffffffffffff,val1,12001"]
+open(os.path.join(tmp, "k1-proposers-foreign.csv"), "w").write("\n".join(prows_foreign) + "\n")
 PY
 bash -c '. "$1"; kill1_survivor_gate "$2" "$3" "$4" "$5" "$6"' _ "$TMP/kill1-gate.sh" "$TMP/k1-fault.json" "$TMP/k1-metrics.csv" "$TMP/k1-proposers.csv" "$TMP/rt4/validator-map.json" "val4" >"$TMP/k1gate1.log" 2>&1 || K1_OK=0
 bash -c '. "$1"; kill1_survivor_gate "$2" "$3" "$4" "$5" "$6"' _ "$TMP/kill1-gate.sh" "$TMP/k1-fault.json" "$TMP/k1-metrics.csv" "$TMP/k1-proposers-bad.csv" "$TMP/rt4/validator-map.json" "val4" >"$TMP/k1gate2.log" 2>&1 && K1_OK=0
@@ -427,8 +526,93 @@ d["validators"] = list(reversed(d["validators"]))
 json.dump(d, open(sys.argv[2], "w"), indent=2)
 PY
 bash -c '. "$1"; kill1_survivor_gate "$2" "$3" "$4" "$5" "$6"' _ "$TMP/kill1-gate.sh" "$TMP/k1-fault.json" "$TMP/k1-metrics.csv" "$TMP/k1-proposers.csv" "$TMP/k1-map-shuffled.json" "val4" >"$TMP/k1gate3.log" 2>&1 || K1_OK=0
-[ "$K1_OK" = "1" ] && ok "R1/D3 kill1 survivor gate uses validator-map identities (all survivors, shuffled map)" \
-                    || { bad "kill1 survivor gate"; cat "$TMP/k1gate1.log" "$TMP/k1gate2.log" "$TMP/k1gate3.log" >&2; }
+bash -c '. "$1"; kill1_survivor_gate "$2" "$3" "$4" "$5" "$6"' _ "$TMP/kill1-gate.sh" "$TMP/k1-fault.json" "$TMP/k1-metrics.csv" "$TMP/k1-proposers-blank.csv" "$TMP/rt4/validator-map.json" "val4" >"$TMP/k1gate4.log" 2>&1 && K1_OK=0
+bash -c '. "$1"; kill1_survivor_gate "$2" "$3" "$4" "$5" "$6"' _ "$TMP/kill1-gate.sh" "$TMP/k1-fault.json" "$TMP/k1-metrics.csv" "$TMP/k1-proposers-foreign.csv" "$TMP/rt4/validator-map.json" "val4" >"$TMP/k1gate5.log" 2>&1 && K1_OK=0
+[ "$K1_OK" = "1" ] && ok "R1/D3 kill1 survivor gate: mapped survivor required (blank/foreign/victim fail, shuffled map passes)" \
+                    || { bad "kill1 survivor gate"; cat "$TMP/k1gate1.log" "$TMP/k1gate2.log" "$TMP/k1gate3.log" "$TMP/k1gate4.log" "$TMP/k1gate5.log" >&2; }
+
+awk '/^check_validator_identity\(\) \{/,/^\}/' "$SCRIPT_DIR/preflight.sh" >"$TMP/check-identity.sh"
+ID_OK=1
+MAP4="$TMP/rt4/validator-map.json"
+POS_JSON="$(jq -c '[.validators[].address] | map(ascii_upcase) | reverse' "$MAP4")"
+FOREIGN_JSON="$(jq -c '[.validators[].address] | .[3]="0xffffffffffffffffffffffffffffffffffffffff"' "$MAP4")"
+DUP_JSON="$(jq -c '[.validators[].address] | .[3]=.[0]' "$MAP4")"
+bash -c '. "$1"; check_validator_identity "$2" "$3" "$4"' _ "$TMP/check-identity.sh" "$POS_JSON" "$MAP4" 4 >/dev/null 2>&1 || ID_OK=0
+bash -c '. "$1"; check_validator_identity "$2" "$3" "$4"' _ "$TMP/check-identity.sh" "$FOREIGN_JSON" "$MAP4" 4 >/dev/null 2>&1 && ID_OK=0
+bash -c '. "$1"; check_validator_identity "$2" "$3" "$4"' _ "$TMP/check-identity.sh" "$DUP_JSON" "$MAP4" 4 >/dev/null 2>&1 && ID_OK=0
+bash -c '. "$1"; check_validator_identity "$2" "$3" "$4"' _ "$TMP/check-identity.sh" "$POS_JSON" "$TMP/no-such-map.json" 4 >/dev/null 2>&1 && ID_OK=0
+[ "$ID_OK" = "1" ] && ok "R1 validator identity guard (single preflight implementation): shuffled/upper passes; foreign same-count, duplicate, missing map fail" \
+                    || bad "R1 validator identity guard"
+
+# ---------- actual collector launch wiring (runner -> collector env) --------
+awk '/^launch_collector\(\) \{/,/^\}/' "$SCRIPT_DIR/run.sh" >"$TMP/launch-collector.sh"
+COLSTUB="$TMP/colstub"; mkdir -p "$COLSTUB" "$TMP/launch-out7" "$TMP/launch-out4"
+cat >"$COLSTUB/collect-metrics.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'containers=[%s] nodes=[%s] dynlist=[%s] dyn3=[%s] dyn4=[%s] argc=%s argv1=%s last=%s\n' \
+    "${COLLECT_CONTAINERS:-}" "${COLLECT_NODE_IDS:-}" "${COLLECT_DYNAMIC_CONTAINERS:-}" \
+    "${COLLECT_DYNAMIC_CONTAINER_3:-}" "${COLLECT_DYNAMIC_CONTAINER_4:-}" "$#" "${3:-}" "${@: -1}" >>"${COLLECT_ENV_LOG:?}"
+SH
+chmod +x "$COLSTUB/collect-metrics.sh"
+LAUNCH_OK=1
+: >"$TMP/launch7.log"
+( SCRIPT_DIR="$COLSTUB" PROJECT=projp NODES=7 MODE=baseline OUT_DIR="$TMP/launch-out7" COLLECT_ENV_LOG="$TMP/launch7.log" RUN_COLLECTOR_PID="" \
+  bash -c '. "$1"; RPCS=(u1 u2 u3 u4 u5 u6 u7); launch_collector; wait "$COLLECTOR_PID"' _ "$TMP/launch-collector.sh" ) >/dev/null 2>&1
+sleep 0.3
+grep -q 'containers=\[projp-val1 projp-val2 projp-val3 projp-val4 projp-val5 projp-val6 projp-val7\]' "$TMP/launch7.log" || LAUNCH_OK=0
+grep -q 'nodes=\[val1 val2 val3 val4 val5 val6 val7\]' "$TMP/launch7.log" || LAUNCH_OK=0
+grep -q 'dynlist=\[\] dyn3=\[\] dyn4=\[\]' "$TMP/launch7.log" || LAUNCH_OK=0
+grep -q 'argc=9' "$TMP/launch7.log" || LAUNCH_OK=0
+: >"$TMP/launch4.log"
+( SCRIPT_DIR="$COLSTUB" PROJECT=projp NODES=4 MODE=kill2 OUT_DIR="$TMP/launch-out4" COLLECT_ENV_LOG="$TMP/launch4.log" \
+  bash -c '. "$1"; RPCS=(u1 u2 u3 u4); launch_collector; wait "$COLLECTOR_PID"' _ "$TMP/launch-collector.sh" ) >/dev/null 2>&1
+sleep 0.3
+grep -q 'containers=\[projp-val1 projp-val2 projp-val3 projp-val4\]' "$TMP/launch4.log" || LAUNCH_OK=0
+grep -q 'nodes=\[val1 val2 val3 val4\]' "$TMP/launch4.log" || LAUNCH_OK=0
+grep -q 'dynlist=\[projp-val3 projp-val4\] dyn3=\[projp-val3\] dyn4=\[projp-val4\]' "$TMP/launch4.log" || LAUNCH_OK=0
+[ "$LAUNCH_OK" = "1" ] && ok "collector actual launch env: N=7 containers/nodes exact, N=4 kill2 dyn list+numbered" \
+                        || { bad "collector actual launch wiring"; cat "$TMP/launch7.log" "$TMP/launch4.log" >&2; }
+
+# ---------- R6/F7: actual kill2 launch env/argv capture -----------------------
+awk '/^launch_kill2_cycle\(\) \{/,/^\}/' "$SCRIPT_DIR/run.sh" >"$TMP/launch-k2.sh"
+mkdir -p "$TMP/k2launch"
+cat >"$TMP/netem-stub.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'role=%s probe=%s argv=%s\n' "${KILL1_TARGET_ROLE:-}" "${KILL2_RESYNC_PROBE_CMD:-}" "$*" >>"${NV_LOG:?}"
+SH
+chmod +x "$TMP/netem-stub.sh"
+: >"$TMP/nv.log"
+env NV_LOG="$TMP/nv.log" PROJECT=projp OUT_DIR="$TMP/k2launch" FAULT_OFFSET=6 FAULT_DURATION=6 EVM_TIMEOUT_SEC=900 \
+    NETEM_SH="$TMP/netem-stub.sh" K2_PROBE_PY="$TMP/some probe.py" KILL2_PID="" \
+    bash -c '. "$1"; launch_kill2_cycle; wait "$KILL2_PID"' _ "$TMP/launch-k2.sh" >/dev/null 2>&1
+if grep -q "role=validator" "$TMP/nv.log" \
+    && grep -q "kill2-cycle projp-val3 projp-val4 projp-val1" "$TMP/nv.log" \
+    && grep -q -- "--target1-id val3 --target2-id val4 --project projp" "$TMP/nv.log" \
+    && grep -q 'some\\ probe.py' "$TMP/nv.log"; then
+    ok "R6 kill2 launch passes KILL1_TARGET_ROLE=validator, exact argv, %q-quoted probe path"
+else
+    bad "R6 kill2 launch env/argv capture"; cat "$TMP/nv.log" >&2
+fi
+
+# ---------- R6/F8: actual rtt50 clear dispatch argv capture -------------------
+awk '/^netem_sidecars\(\) \{/,/^\}/' "$SCRIPT_DIR/run.sh" >"$TMP/clear-rtt50.sh"
+awk '/^clear_rtt50_netem\(\) \{/,/^\}/' "$SCRIPT_DIR/run.sh" >>"$TMP/clear-rtt50.sh"
+cat >"$TMP/netem-clear-stub.sh" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${NV_LOG:?}"
+SH
+chmod +x "$TMP/netem-clear-stub.sh"
+: >"$TMP/clear.log"
+mkdir -p "$TMP/clear-out"
+env NV_LOG="$TMP/clear.log" PROJECT=projp NODES=10 OUT_DIR="$TMP/clear-out" NETEM_SH="$TMP/netem-clear-stub.sh" \
+    bash -c '. "$1"; clear_rtt50_netem' _ "$TMP/clear-rtt50.sh" >/dev/null 2>&1
+EXPECT_CLEAR="clear $(for i in $(seq 1 10); do printf 'projp-val%s-netem ' "$i"; done)"
+EXPECT_CLEAR="${EXPECT_CLEAR% }"
+if [ "$(cat "$TMP/clear.log")" = "$EXPECT_CLEAR" ]; then
+    ok "R6 clear dispatch argv is exactly val1..val10-netem (distinct, in order)"
+else
+    bad "R6 clear dispatch argv capture"; echo "got: $(cat "$TMP/clear.log")"; echo "want: $EXPECT_CLEAR" >&2
+fi
 
 # ---------- R3: pre-marker kill2 helper cancellation (mock pid) --------------
 awk '/^stop_pid_bounded\(\) \{/,/^\}/' "$SCRIPT_DIR/run.sh" >"$TMP/cancel-k2.sh"
@@ -613,6 +797,55 @@ else:
         fails.append("val4 stale URL not cleared: last=%r" % (v4[-1:],))
     if not v3 or v3[-1][3] == "" or v3[-1][5] != "true":
         fails.append("val3 rows after restart not healthy: %r" % (v3[-1:],))
+
+# Phase 3: COLLECT_DYNAMIC_CONTAINERS exact-name list form. val3 is listed
+# exactly; val4 is NOT (only the non-matching proj-val40), so val4 keeps
+# its initial URL (no prefix/substring match) while val3 re-resolves.
+metrics3 = os.path.join(tmp, "c3.csv"); proposers3 = os.path.join(tmp, "p3.csv")
+env = base_env(); env["COLLECT_MAX_SECONDS"] = "7"
+env["COLLECT_DYNAMIC_CONTAINERS"] = "proj-val40 proj-val3"
+if "COLLECT_DYNAMIC_CONTAINER_3" in env:
+    del env["COLLECT_DYNAMIC_CONTAINER_3"]
+if "COLLECT_DYNAMIC_CONTAINER_4" in env:
+    del env["COLLECT_DYNAMIC_CONTAINER_4"]
+if os.path.exists(down_file):
+    os.remove(down_file)
+proc = subprocess.Popen(["bash", collector, metrics3, proposers3, url, url, url, url],
+                        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+time.sleep(2.5)
+open(down_file, "w").write("down")
+out, err = proc.communicate(timeout=90)
+if proc.returncode != 0:
+    fails.append("phase3 collector rc=%s stderr=%s" % (proc.returncode, err[-1000:]))
+else:
+    rows = [l.split(",") for l in open(metrics3).read().strip().splitlines()[1:] if l]
+    v4 = [r for r in rows if r[1] == "val4"]
+    v3 = [r for r in rows if r[1] == "val3"]
+    if not v3 or v3[-1][3] == "" or v3[-1][5] != "true":
+        fails.append("phase3 val3 (exact list) not healthy: %r" % (v3[-1:],))
+    if not v4 or v4[-1][3] == "" or v4[-1][5] != "true":
+        fails.append("phase3 val4 matched non-exact proj-val40: %r" % (v4[-1:],))
+
+# Phase 4: list form with BOTH victims exact + shared reused port: val3
+# re-resolves to the live loopback RPC, val4 has no endpoint -> cleared.
+metrics4 = os.path.join(tmp, "c4.csv"); proposers4 = os.path.join(tmp, "p4.csv")
+env = base_env(); env["COLLECT_MAX_SECONDS"] = "7"
+env["COLLECT_DYNAMIC_CONTAINERS"] = "proj-val3 proj-val4"
+proc = subprocess.Popen(["bash", collector, metrics4, proposers4, url, url, url, url],
+                        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+time.sleep(2.5)
+open(down_file, "w").write("down")
+out, err = proc.communicate(timeout=90)
+if proc.returncode != 0:
+    fails.append("phase4 collector rc=%s stderr=%s" % (proc.returncode, err[-1000:]))
+else:
+    rows = [l.split(",") for l in open(metrics4).read().strip().splitlines()[1:] if l]
+    v4 = [r for r in rows if r[1] == "val4"]
+    v3 = [r for r in rows if r[1] == "val3"]
+    if not v4 or v4[-1][3] != "" or v4[-1][5] != "false":
+        fails.append("phase4 val4 stale URL not cleared: %r" % (v4[-1:],))
+    if not v3 or v3[-1][3] == "" or v3[-1][5] != "true":
+        fails.append("phase4 val3 replacement RPC not healthy: %r" % (v3[-1:],))
 
 srv.shutdown()
 if fails:

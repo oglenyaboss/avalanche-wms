@@ -264,7 +264,12 @@ capture_jvm_heap() {
     local opts="" heap_bytes="" heap_mb=""
     : >"$logf"
     opts="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$cont" 2>/dev/null | sed -n 's/^JAVA_OPTS=//p' | head -n 1)"
-    [ -n "$opts" ] || opts="-Xms256m -Xmx768m"
+    if [ -z "$opts" ]; then
+        printf 'container=%s\nJAVA_OPTS=<none observed>\n' "$cont" >"$logf"
+        log "jvm heap probe: no JAVA_OPTS observed on container; refusing to invent heap options"
+        return 1
+    fi
+    merge_platform_meta jvm_opts "$opts"
     {
         echo "container=$cont"
         echo "JAVA_OPTS=$opts"
@@ -282,7 +287,6 @@ for m in re.finditer(r'MaxHeapSize\s*(?::=|=)\s*([0-9]+)', text):
     print(m.group(1)); break
 PY
 )"
-    merge_platform_meta node_count "$NODES" jvm_opts "$opts"
     if [ -z "$heap_bytes" ]; then
         log "jvm heap probe: no MaxHeapSize found in $logf"
         return 1
@@ -295,6 +299,26 @@ PY
     fi
     log "jvm heap probe: MaxHeapSize=$heap_bytes bytes (${heap_mb} MiB) opts=$opts"
     return 0
+}
+
+launch_collector() {
+    local containers_str="" node_ids_str="" dyn3="" dyn4="" dyn_list="" _i
+    for _i in $(seq 1 "$NODES"); do
+        containers_str="${containers_str} ${PROJECT}-val${_i}"
+        node_ids_str="${node_ids_str} val${_i}"
+    done
+    containers_str="${containers_str# }"; node_ids_str="${node_ids_str# }"
+    if [ "$MODE" = "kill1" ]; then dyn4="${PROJECT}-val4"; fi
+    if [ "$MODE" = "kill2" ]; then dyn3="${PROJECT}-val3"; dyn4="${PROJECT}-val4"; fi
+    [ -n "$dyn3" ] && dyn_list="$dyn_list $dyn3"
+    [ -n "$dyn4" ] && dyn_list="$dyn_list $dyn4"
+    dyn_list="${dyn_list# }"
+    COLLECT_CONTAINERS="$containers_str" COLLECT_NODE_IDS="$node_ids_str" \
+    COLLECT_DYNAMIC_CONTAINER_3="$dyn3" COLLECT_DYNAMIC_CONTAINER_4="$dyn4" COLLECT_DYNAMIC_CONTAINERS="$dyn_list" \
+    COLLECT_INTERVAL_SEC="${COLLECT_INTERVAL_SEC:-2}" \
+        bash "$SCRIPT_DIR/collect-metrics.sh" "$OUT_DIR/node-metrics.csv" "$OUT_DIR/proposers.csv" \
+            "${RPCS[@]}" >"$OUT_DIR/collect-metrics.log" 2>&1 &
+    COLLECTOR_PID=$!
 }
 
 save_validator_logs() {
@@ -406,6 +430,25 @@ cancel_kill2_premarker() {
     return 0
 }
 
+launch_kill2_cycle() {
+    printf -v KILL2_RESYNC_PROBE_CMD 'python3 %q' "$K2_PROBE_PY"
+    KILL1_TARGET_ROLE=validator \
+    KILL2_RESYNC_PROBE_CMD="$KILL2_RESYNC_PROBE_CMD" \
+    KILL2_CATCHUP_BLOCK_TOLERANCE="${KILL2_CATCHUP_BLOCK_TOLERANCE:-1}" \
+    KILL2_TRACE_START_TIMEOUT_SEC="$((EVM_TIMEOUT_SEC + 120))" \
+        bash "$NETEM_SH" kill2-cycle "${PROJECT}-val3" "${PROJECT}-val4" "${PROJECT}-val1" \
+            "$OUT_DIR/trace-start.json" "$FAULT_OFFSET" "$FAULT_DURATION" "$OUT_DIR/fault.json" \
+            --target1-id val3 --target2-id val4 --project "$PROJECT" \
+            >"$OUT_DIR/kill2.log" 2>&1 &
+    KILL2_PID=$!
+}
+
+clear_rtt50_netem() {
+    local -a _sidecars
+    mapfile -t _sidecars < <(netem_sidecars)
+    bash "$NETEM_SH" clear "${_sidecars[@]}" >"$OUT_DIR/netem-clear.log" 2>&1
+}
+
 kill1_survivor_gate() { # kill1_survivor_gate <fault.json> <node-metrics.csv> <proposers.csv> <validator-map.json> <victim_ids_csv>
     python3 - "$1" "$2" "$3" "$4" "$5" <<'PYEOF'
 import csv, json, sys
@@ -427,10 +470,10 @@ for node in survivors:
     inside = [h for ts, h in samples if ts <= start]
     assert before and inside and max(inside) > before[-1], \
         "%s did not advance across outage (before=%s inside_max=%s)" % (node, before[-1] if before else None, max(inside) if inside else None)
-victim_addrs = {by_id[v] for v in victims}
 prows = list(csv.DictReader(open(sys.argv[3])))
+survivor_addrs = {by_id[s] for s in survivors}
 hits = [r for r in prows if r.get("block_ts_ms") and stop <= int(r["block_ts_ms"]) <= start
-        and r["proposer"].lower() not in victim_addrs]
+        and r["proposer"].lower() in survivor_addrs]
 assert hits, "no survivor-proposed block inside outage interval"
 print("survivor gate ok: survivors=%s survivor blocks in outage=%d first=%s" % (",".join(survivors), len(hits), hits[0]["block_number"]))
 PYEOF
@@ -841,7 +884,7 @@ fi
 # --- preflight (step 1+2, P256 proof, one-time bootstrap) --------------------------------
 if [ "$STAGE_STATUS" = "ok" ]; then
     if RPC_URL="$RPC1" SEMINAR_DOCKER_LEASE_HELD=1 SEMINAR_EVMRUNNER_BIN="$EVMRUNNER_BIN" \
-        bash "$SCRIPT_DIR/preflight.sh" "$TRACE_DIR" "$OUT_DIR" --nodes "$NODES" >"$OUT_DIR/preflight.log" 2>&1; then
+        bash "$SCRIPT_DIR/preflight.sh" "$TRACE_DIR" "$OUT_DIR" --nodes "$NODES" --runtime-dir "$RUNTIME_DIR" >"$OUT_DIR/preflight.log" 2>&1; then
         PREFLIGHT_OK=1
         log "preflight ok"
     else
@@ -969,21 +1012,7 @@ fi
 
 # --- measurement: collector + (kill1/kill2 arming) + evmrunner timed ------------------------------
 if [ "$PREFLIGHT_OK" = "1" ] && [ "$MEASURE_OK" = "1" ]; then
-    COLLECT_CONTAINERS_STR=""; COLLECT_NODE_IDS_STR=""
-    for _i in $(seq 1 "$NODES"); do
-        COLLECT_CONTAINERS_STR="${COLLECT_CONTAINERS_STR} ${PROJECT}-val${_i}"
-        COLLECT_NODE_IDS_STR="${COLLECT_NODE_IDS_STR} val${_i}"
-    done
-    COLLECT_CONTAINERS_STR="${COLLECT_CONTAINERS_STR# }"; COLLECT_NODE_IDS_STR="${COLLECT_NODE_IDS_STR# }"
-    DYN3=""; DYN4=""
-    [ "$MODE" = "kill1" ] && DYN4="${PROJECT}-val4"
-    if [ "$MODE" = "kill2" ]; then DYN3="${PROJECT}-val3"; DYN4="${PROJECT}-val4"; fi
-    COLLECT_CONTAINERS="$COLLECT_CONTAINERS_STR" COLLECT_NODE_IDS="$COLLECT_NODE_IDS_STR" \
-    COLLECT_DYNAMIC_CONTAINER_3="$DYN3" COLLECT_DYNAMIC_CONTAINER_4="$DYN4" \
-    COLLECT_INTERVAL_SEC="${COLLECT_INTERVAL_SEC:-2}" \
-        bash "$SCRIPT_DIR/collect-metrics.sh" "$OUT_DIR/node-metrics.csv" "$OUT_DIR/proposers.csv" \
-            "${RPCS[@]}" >"$OUT_DIR/collect-metrics.log" 2>&1 &
-    COLLECTOR_PID=$!
+    launch_collector
     log "collector pid=$COLLECTOR_PID"
 
     if [ "$MODE" = "kill1" ]; then
@@ -1015,15 +1044,7 @@ if [ "$PREFLIGHT_OK" = "1" ] && [ "$MEASURE_OK" = "1" ]; then
         # (docker start remaps val3's ephemeral port), never a static URL.
         K2_PROBE_PY="$RUNTIME_DIR/kill2-resync-probe.py"
         write_kill2_probe "$K2_PROBE_PY"
-        printf -v KILL2_RESYNC_PROBE_CMD 'python3 %q' "$K2_PROBE_PY"
-        KILL2_RESYNC_PROBE_CMD="$KILL2_RESYNC_PROBE_CMD" \
-        KILL2_CATCHUP_BLOCK_TOLERANCE="${KILL2_CATCHUP_BLOCK_TOLERANCE:-1}" \
-        KILL2_TRACE_START_TIMEOUT_SEC="$((EVM_TIMEOUT_SEC + 120))" \
-            bash "$NETEM_SH" kill2-cycle "${PROJECT}-val3" "${PROJECT}-val4" "${PROJECT}-val1" \
-                "$OUT_DIR/trace-start.json" "$FAULT_OFFSET" "$FAULT_DURATION" "$OUT_DIR/fault.json" \
-                --target1-id val3 --target2-id val4 --project "$PROJECT" \
-                >"$OUT_DIR/kill2.log" 2>&1 &
-        KILL2_PID=$!
+        launch_kill2_cycle
         log "kill2-cycle armed pid=$KILL2_PID offset=${FAULT_OFFSET}s duration=${FAULT_DURATION}s"
     fi
 
@@ -1126,11 +1147,9 @@ if [ "$PREFLIGHT_OK" = "1" ] && [ "$MEASURE_OK" = "1" ]; then
         RESTORE_OK=1
         case "$MODE" in
             rtt50)
-                # All four sidecars are shaped; clear exactly those four (the
+                # All N sidecars are shaped; clear exactly those N (the
                 # helper then measures the after-ping on the val1->val2 pair).
-                mapfile -t _sidecars < <(netem_sidecars)
-                bash "$NETEM_SH" clear "${_sidecars[@]}" \
-                    >"$OUT_DIR/netem-clear.log" 2>&1 || RESTORE_OK=0
+                clear_rtt50_netem || RESTORE_OK=0
                 ;;
             slow200)
                 # Only val4 is shaped: clear ONLY val4 (clearing the unshaped
