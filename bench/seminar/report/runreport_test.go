@@ -1102,7 +1102,10 @@ func TestKill2Validity(t *testing.T) {
 
 	t.Run("insufficient separated survivor samples invalid", func(t *testing.T) {
 		fx := kill2Fixture(t)
-		replaceKill2OutageSamples(&fx, "val1", []common.NodeMetricRow{kill2OutageRow("val1", 40000, 100)})
+		unavailable := kill2OutageRow("val1", 50000, 0)
+		unavailable.Height = nil
+		unavailable.HealthOK = false
+		replaceKill2OutageSamples(&fx, "val1", []common.NodeMetricRow{kill2OutageRow("val1", 40000, 100), unavailable})
 		replaceKill2OutageSamples(&fx, "val2", []common.NodeMetricRow{kill2OutageRow("val2", 45000, 103)})
 		opts := writeFixture(t, fx)
 		summary, err := Compute(opts)
@@ -1111,6 +1114,9 @@ func TestKill2Validity(t *testing.T) {
 		}
 		if summary.Valid {
 			t.Fatal("want invalid for <2 separated outage samples per survivor")
+		}
+		if summary.OutageHeightDelta != nil || summary.OutageStallObserved != nil {
+			t.Fatalf("missing height must not count as evidence: delta=%v stall=%v", summary.OutageHeightDelta, summary.OutageStallObserved)
 		}
 		assertReason(t, summary, "insufficient_outage_samples")
 	})
