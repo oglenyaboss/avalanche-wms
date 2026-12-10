@@ -125,13 +125,15 @@ if sleep_sec > 0:
     os.makedirs(out_dir, exist_ok=True)
     write_logs(partial=True)
     if os.environ.get("MOCK_HOLD_LEASE_MATCH") and os.environ["MOCK_HOLD_LEASE_MATCH"] in key:
-        open(os.path.join(state, "lease-holder"), "w").write(str(os.getpid()))
-        fd = open(os.path.join(state, "lease.lock"), "w")
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except Exception:
-            pass
+        # Hold the SAME flock the orchestrator lease uses
+        # (SEMINAR_DOCKER_LOCK_FILE): blocking acquire, errors propagate
+        # (nonzero cell exit), and the ready marker is written only
+        # AFTER acquisition succeeds, so marker observers know the real
+        # lease is genuinely held by this cell process.
+        fd = open(os.environ["SEMINAR_DOCKER_LOCK_FILE"], "r+")
+        fcntl.flock(fd, fcntl.LOCK_EX)
         globals()["_lease_fd"] = fd
+        open(os.path.join(state, "lease-holder"), "w").write(str(os.getpid()))
         if os.environ.get("MOCK_SEED_DOCKER_ON_SLEEP") == "1" and os.environ.get("MOCK_DOCKER_STATE"):
             ds = os.environ["MOCK_DOCKER_STATE"]
             with open(os.path.join(ds, "containers.txt"), "a") as f:
@@ -146,6 +148,7 @@ if sleep_sec > 0:
         pid = os.fork()
         if pid == 0:
             os.setpgid(0, 0)
+            if "_lease_fd" in globals(): os.close(globals()["_lease_fd"].fileno())
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             json.dump({"pid": os.getpid(), "pgid": os.getpgid(0), "sid": os.getsid(0)},
                       open(os.path.join(state, "separate-child.json"), "w"))
@@ -154,6 +157,7 @@ if sleep_sec > 0:
         pid2 = os.fork()
         if pid2 == 0:
             os.setsid()
+            if "_lease_fd" in globals(): os.close(globals()["_lease_fd"].fileno())
             json.dump({"pid": os.getpid(), "pgid": os.getpgid(0), "sid": os.getsid(0)},
                       open(os.path.join(state, "bystander.json"), "w"))
             time.sleep(60)
@@ -706,14 +710,17 @@ expect_contains "S11 frozen deadline printed on resume" "$TMP/s11-run2.log" "dea
 
 # --- S12: in-flight cutoff ------------------------------------------------------
 fresh_scenario s12
-dl_unix=$(( $(date +%s) + 20 ))
+# Deadline/reserve sized so the resume below (real clock against this
+# frozen deadline) still has time to actually run its post-check and
+# reporter under the strict F6 budgets (KILL grace inside remaining).
+dl_unix=$(( $(date +%s) + 45 ))
 dl_rfc="$(date -u -d "@$dl_unix" +%Y-%m-%dT%H:%M:%SZ)"
 export MOCK_SLEEP_MATCH="fabric-raft|baseline|n4|rep1" MOCK_SLEEP_SEC=30
 export MOCK_HOLD_LEASE_MATCH="fabric-raft|baseline|n4|rep1"
 export MOCK_SEED_DOCKER_ON_SLEEP=1
 bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
     --out "$TMP/s12/out" --archive-dir "$TMP/s12/archive" \
-    --aggregation-reserve-sec 8 --min-launch-margin-sec 1 \
+    --aggregation-reserve-sec 18 --min-launch-margin-sec 1 \
     --deadline-rfc3339 "$dl_rfc" > "$TMP/s12.log" 2>&1 &
 s12_pid=$!
 # Marker sync (no sleep guess): the mock writes lease-holder only
@@ -726,7 +733,24 @@ for _ in $(seq 1 200); do
     kill -0 "$s12_pid" 2>/dev/null || break
     sleep 0.05
 done
+# F10: while the marker says the mock cell is in flight, the REAL lease
+# (SEMINAR_DOCKER_LOCK_FILE, the same file cleanup must acquire) must be
+# unavailable to a non-blocking probe -- the mock holds it, and the
+# marker was written only after its blocking flock succeeded. Probed
+# immediately on the exact marker (no sleep), well before hard_stop.
+s12_lease_blocked=0
+python3 - "$SEMINAR_DOCKER_LOCK_FILE" <<'PY'
+import fcntl, sys
+fd = open(sys.argv[1], "r+")
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(0)
+sys.exit(1)
+PY
+[ $? -eq 0 ] && s12_lease_blocked=1
 wait "$s12_pid"; rc12=$?
+expect_eq "S12/F10 same lease unavailable during marker (mock holds it)" "$s12_lease_blocked" 1
 expect_eq "S12 in-flight marker observed before cutoff" "$s12_marker" 1
 expect_nonzero "S12 cutoff+foreign-leftover post-check nonzero" "$rc12"
 python3 - "$TMP/s12/out/cutoff-state.json" "$TMP/s12/out/run-plan.json" <<'PY'
@@ -754,6 +778,21 @@ if grep -q "mock-foreign-keep" "$MOCK_DOCKER_STATE/containers.txt"; then ok "S12
 if grep -q "mock-cleanup-me" "$MOCK_DOCKER_STATE/containers.txt"; then bad "S12 our container cleaned"; else ok "S12 our container cleaned from docker state"; fi
 holder_pid="$(cat "$MOCK_STATE/lease-holder" 2>/dev/null || echo '')"
 if [ -n "$holder_pid" ] && ! kill -0 "$holder_pid" 2>/dev/null; then ok "S12 lease-holding cell process terminated"; else bad "S12 lease-holding cell process terminated (pid=$holder_pid)"; fi
+# F10: after the session terminated, the same lease is acquirable again
+# (fixture probe): the orchestrator cleanup acquired it under lease to
+# remove only our project above, and released it on completion.
+s12_lease_free=0
+python3 - "$SEMINAR_DOCKER_LOCK_FILE" <<'PY'
+import fcntl, sys
+fd = open(sys.argv[1], "r+")
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(1)
+sys.exit(0)
+PY
+[ $? -eq 0 ] && s12_lease_free=1
+expect_eq "S12/F10 same lease acquired by fixture after session terminated" "$s12_lease_free" 1
 expect_file "S12 reporter still called after cutoff" "$TMP/s12/out/reporter-called.json"
 python3 - "$TMP/s12/out/raw-digests.json" "$TMP/s12/archive/runs/exp_a/fabric-raft/n4/baseline/rep-1" <<'PY'
 import hashlib, json, sys
@@ -1138,6 +1177,282 @@ SEMINAR_V2_USE_LEASE=0 bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repe
     --out "$TMP/s23b/out" --archive-dir "$TMP/s23b/archive" > "$TMP/s23b.log" 2>&1
 expect_exit "S23/E3 explicit USE_LEASE=0 bypass run exit 0" 0 $?
 expect_eq "S23/E3 bypass made 3 platform calls" "$(total_calls)" 3
+
+# --- S24 (F1/F9): effective lease lock/holder + temp ancestry both ways ---
+fresh_scenario s24
+mkdir -p "$TMP/s24/v1" "$TMP/s24/tmp-ancestor/v1" "$TMP/s24/scratch-disjoint"
+printf 'previous measurement\n' > "$TMP/s24/v1/measurement.log"
+sha24="$(sha256sum "$TMP/s24/v1/measurement.log" | awk '{print $1}')"
+SEMINAR_DOCKER_LOCK_FILE="$TMP/s24/v1/measurement.log" bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s24/out1" --archive-dir "$TMP/s24/arch1" --v1-results "$TMP/s24/v1" > "$TMP/s24a.log" 2>&1
+expect_exit "S24/F1 lock inside v1 exit 2" 2 $?
+expect_eq "S24/F1 sentinel unchanged (lock in v1)" "$(sha256sum "$TMP/s24/v1/measurement.log" | awk '{print $1}')" "$sha24"
+expect_no_file "S24/F1 no out created before lock rejection" "$TMP/s24/out1"
+ln -s "$TMP/s24/v1/measurement.log" "$TMP/s24/lease.lock.holder"
+SEMINAR_DOCKER_LOCK_FILE="$TMP/s24/lease.lock" bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s24/out2" --archive-dir "$TMP/s24/arch2" --v1-results "$TMP/s24/v1" > "$TMP/s24b.log" 2>&1
+expect_exit "S24/F1 holder symlink into v1 exit 2" 2 $?
+expect_eq "S24/F1 sentinel unchanged (holder symlink)" "$(sha256sum "$TMP/s24/v1/measurement.log" | awk '{print $1}')" "$sha24"
+expect_no_file "S24/F1 no out created (holder)" "$TMP/s24/out2"
+ln -s "$TMP/s24/v1/measurement.log" "$TMP/s24/link.lock"
+SEMINAR_DOCKER_LOCK_FILE="$TMP/s24/link.lock" bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s24/out3" --archive-dir "$TMP/s24/arch3" --v1-results "$TMP/s24/v1" > "$TMP/s24c.log" 2>&1
+expect_exit "S24/F1 lock symlink into v1 exit 2" 2 $?
+expect_eq "S24/F1 sentinel unchanged (lock symlink)" "$(sha256sum "$TMP/s24/v1/measurement.log" | awk '{print $1}')" "$sha24"
+ln -s lockloop "$TMP/s24/lockloop"
+SEMINAR_DOCKER_LOCK_FILE="$TMP/s24/lockloop" bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s24/out4" --archive-dir "$TMP/s24/arch4" --v1-results "$TMP/s24/v1" > "$TMP/s24d.log" 2>&1
+expect_exit "S24/F1 lock symlink loop (ELOOP) exit 2" 2 $?
+TMPDIR="$TMP/s24/tmp-ancestor" bash "$HERE/run-v2.sh" --dry-run --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s24/out5" --archive-dir "$TMP/s24/arch5" --v1-results "$TMP/s24/tmp-ancestor/v1" > "$TMP/s24e.log" 2>&1
+expect_exit "S24/F9 TMPDIR ancestor of supplied v1 exit 2" 2 $?
+expect_no_file "S24/F9 no plan on TMPDIR-ancestor rejection" "$TMP/s24/out5/run-plan.json"
+GOTMPDIR="$TMP/s24/tmp-ancestor" bash "$HERE/run-v2.sh" --dry-run --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s24/out6" --archive-dir "$TMP/s24/arch6" --v1-results "$TMP/s24/tmp-ancestor/v1" > "$TMP/s24f.log" 2>&1
+expect_exit "S24/F9 GOTMPDIR ancestor of supplied v1 exit 2" 2 $?
+TMPDIR="$TMP/s24/scratch-disjoint" bash "$HERE/run-v2.sh" --dry-run --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s24/out7" --archive-dir "$TMP/s24/arch7" --v1-results "$TMP/s24/v1" > "$TMP/s24g.log" 2>&1
+expect_exit "S24/F9 valid disjoint explicit TMPDIR exit 0" 0 $?
+expect_file "S24/F9 disjoint scratch plan written" "$TMP/s24/out7/run-plan.json"
+SEMINAR_DOCKER_LOCK_FILE="$TMP/s24/external.lock" bash "$HERE/run-v2.sh" --dry-run --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s24/out8" --archive-dir "$TMP/s24/arch8" --v1-results "$TMP/s24/v1" > "$TMP/s24h.log" 2>&1
+expect_exit "S24/F1 legit external temp lock preserved exit 0" 0 $?
+
+# --- S25 (F2): successful N=7 retry without samples must not authorize N=10 ---
+fresh_scenario s25
+rel25="exp_c/besu-qbft/n7/baseline/rep-1"
+export MOCK_HOST_CPU_PCT=40 MOCK_HOST_SWAP_DELTA_MIB=100 MOCK_SLEEP_N7_SEC=0.3
+export MOCK_PREFLIGHT_MATCH="besu-qbft|baseline|n7|rep1"
+bash "$HERE/run-v2.sh" --only-exp C --preset smoke --repeats 1 \
+    --out "$TMP/s25/out" --archive-dir "$TMP/s25/archive" > "$TMP/s25-run1.log" 2>&1
+expect_exit "S25/F2 run1 (preflight N7) exit 0" 0 $?
+unset MOCK_PREFLIGHT_MATCH
+export MOCK_HOST_SAMPLER_SKIP_MATCH="besu-qbft/n7/baseline/rep-1"
+bash "$HERE/run-v2.sh" --only-exp C --preset smoke --repeats 1 \
+    --out "$TMP/s25/out" --archive-dir "$TMP/s25/archive" --resume > "$TMP/s25-run2.log" 2>&1
+rc25=$?
+unset MOCK_SLEEP_N7_SEC MOCK_HOST_SAMPLER_SKIP_MATCH
+expect_exit "S25/F2 retry-without-samples exit 0" 0 $rc25
+expect_eq "S25/F2 guard incomplete after sample-less retry" "$(json_field "$TMP/s25/out/n10-guard.json" decision)" "skipped_n7_evidence_incomplete"
+expect_eq "S25/F2 samples counted for current attempts only (11/12)" "$(json_field "$TMP/s25/out/n10-guard.json" n7_cells_with_samples)" "11"
+expect_eq "S25/F2 no N=10 calls" "$(count_calls '|n10|')" 0
+expect_eq "S25/F2 retried cell called twice" "$(count_calls 'besu-qbft|baseline|n7|rep1')" 2
+expect_eq "S25/F2 retried cell now published ok" "$(json_field "$TMP/s25/out/runs/$rel25/manifest.json" stage_status)" "ok"
+expect_file "S25/F2 prior samples retained only in attempts" "$TMP/s25/archive/attempts/$rel25/attempt-1/host-guard-samples.csv"
+expect_no_file "S25/F2 stale CSV absent from archive/runs current" "$TMP/s25/archive/runs/$rel25/host-guard-samples.csv"
+
+# --- S26 (F3): terminal staging attempts recovered on resume, no rerun --------
+fresh_scenario s26
+bash "$HERE/run-v2.sh" --dry-run --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s26/out" --archive-dir "$TMP/s26/archive" > "$TMP/s26-dry.log" 2>&1
+expect_exit "S26/F3 dry-run exit 0" 0 $?
+rel26a="exp_a/fabric-raft/n4/baseline/rep-1"; rel26b="exp_a/fabric-raft/n4/rtt50/rep-1"
+mkdir -p "$TMP/s26/archive/work/$rel26a" "$TMP/s26/archive/work/$rel26b"
+printf '{"stage_status":"failed_measurement"}\n' > "$TMP/s26/archive/work/$rel26a/manifest.json"
+printf '{"valid":false}\n' > "$TMP/s26/archive/work/$rel26a/run-summary.json"
+printf "runner-a\n" > "$TMP/s26/archive/work/$rel26a/fabric-runner.log"
+printf '{"stage_status":"ok"}\n' > "$TMP/s26/archive/work/$rel26b/manifest.json"
+printf '{"valid":true}\n' > "$TMP/s26/archive/work/$rel26b/run-summary.json"
+sha26a_m="$(sha256sum "$TMP/s26/archive/work/$rel26a/manifest.json" | awk '{print $1}')"
+sha26a_s="$(sha256sum "$TMP/s26/archive/work/$rel26a/run-summary.json" | awk '{print $1}')"
+sha26b_m="$(sha256sum "$TMP/s26/archive/work/$rel26b/manifest.json" | awk '{print $1}')"
+sha_plan26="$(sha256sum "$TMP/s26/out/run-plan.json" | awk '{print $1}')"
+bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s26/out" --archive-dir "$TMP/s26/archive" --resume > "$TMP/s26-run.log" 2>&1
+expect_exit "S26/F3 resume exit 0" 0 $?
+expect_eq "S26/F3 failed_measurement published exact bytes" "$(sha256sum "$TMP/s26/out/runs/$rel26a/manifest.json" | awk '{print $1}')" "$sha26a_m"
+expect_eq "S26/F3 failed_measurement summary exact bytes" "$(sha256sum "$TMP/s26/out/runs/$rel26a/run-summary.json" | awk '{print $1}')" "$sha26a_s"
+expect_eq "S26/F3 valid published exact bytes" "$(sha256sum "$TMP/s26/out/runs/$rel26b/manifest.json" | awk '{print $1}')" "$sha26b_m"
+expect_eq "S26/F3 valid stage ok" "$(json_field "$TMP/s26/out/runs/$rel26b/manifest.json" stage_status)" "ok"
+expect_file "S26/F3 recovered runner log archived" "$TMP/s26/archive/runs/$rel26a/fabric-runner.log"
+expect_eq "S26/F3 zero calls for recovered failed cell" "$(count_calls 'fabric-raft|baseline|n4|rep1')" 0
+expect_eq "S26/F3 zero calls for recovered valid cell" "$(count_calls 'fabric-raft|rtt50|n4|rep1')" 0
+expect_eq "S26/F3 only unrecovered cell ran" "$(count_calls 'fabric-raft|kill1|n4|rep1')" 1
+expect_eq "S26/F3 frozen plan bytes unchanged" "$(sha256sum "$TMP/s26/out/run-plan.json" | awk '{print $1}')" "$sha_plan26"
+
+# --- S27 (F4): missing baseline after N=7 began must fail closed --------------
+fresh_scenario s27
+bash "$HERE/run-v2.sh" --dry-run --only-exp C --preset smoke --repeats 1 \
+    --out "$TMP/s27/out" --archive-dir "$TMP/s27/archive" > "$TMP/s27-dry.log" 2>&1
+expect_exit "S27/F4 dry-run exit 0" 0 $?
+python3 - "$TMP/s27" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+cells = json.loads((root / 'out/run-plan.json').read_text())['cells']
+n7 = [c for c in cells if c['nodes'] == 7]
+last_n7 = n7[-1]
+for c in cells:
+    if c is last_n7 or c['conditional_n10']:
+        continue
+    pub = root / 'out/runs' / c['rel_dir']; pub.mkdir(parents=True, exist_ok=True)
+    (pub / 'manifest.json').write_text('{"stage_status":"ok"}')
+    (pub / 'run-summary.json').write_text('{"valid":true}')
+    if c['nodes'] == 7:
+        arc = root / 'archive/runs' / c['rel_dir']; arc.mkdir(parents=True, exist_ok=True)
+        (arc / 'host-guard-samples.csv').write_text('1,40,614400\n')
+guard = root / 'out/n10-guard.json'
+if guard.exists():
+    guard.unlink()
+print("last_n7=" + last_n7['profile'] + "|" + last_n7['mode'])
+PY
+printf 'MemTotal:       8192000 kB\nSwapTotal:     614400 kB\nSwapFree:       0 kB\n' > "$TMP/s27/meminfo"
+export SEMINAR_V2_MEMINFO_FILE="$TMP/s27/meminfo" MOCK_HOST_SWAP_USED_KB=614400 MOCK_HOST_CPU_PCT=40
+bash "$HERE/run-v2.sh" --only-exp C --preset smoke --repeats 1 \
+    --out "$TMP/s27/out" --archive-dir "$TMP/s27/archive" --resume > "$TMP/s27-run.log" 2>&1
+rc27=$?
+unset SEMINAR_V2_MEMINFO_FILE MOCK_HOST_SWAP_USED_KB
+expect_exit "S27/F4 resume exit 0" 0 $rc27
+python3 - "$TMP/s27/out/n10-guard.json" <<'PY'
+import json, sys
+g = json.load(open(sys.argv[1]))
+assert g['decision'] == 'skipped_n7_evidence_incomplete', g
+assert g['swap_baseline_kb'] is None, g
+assert g['swap_delta_mib'] is None, g
+PY
+if [ $? -eq 0 ]; then ok "S27/F4 no rebasing after N=7 began (+600 MiB swap) -> incomplete"; else bad "S27/F4 guard"; cat "$TMP/s27-run.log"; fi
+expect_eq "S27/F4 no N=10 calls" "$(count_calls '|n10|')" 0
+expect_eq "S27/F4 last N=7 cell ran once" "$(count_calls 'fabric-smartbft|kill1|n7|rep1')" 1
+
+# S27b/S27c (F4/P1): a guard whose plan_sha256 does not match the frozen
+# plan (S27b), or whose baseline is a JSON string rather than a number
+# (S27c, correct SHA), is not an accepted persisted baseline in either
+# consumer: after N=7 began it is never recaptured/rebased, the exact
+# guard decision is incomplete with baseline null, and N=10 never runs.
+seed_s27_family() {
+    local name="$1" mode="$2" rcx
+    bash "$HERE/run-v2.sh" --dry-run --only-exp C --preset smoke --repeats 1 \
+        --out "$TMP/$name/out" --archive-dir "$TMP/$name/archive" > "$TMP/$name-dry.log" 2>&1
+    expect_exit "$name/F4 dry-run exit 0" 0 $?
+    python3 - "$TMP/$name" "$mode" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1]); mode = sys.argv[2]
+plan = json.loads((root / 'out/run-plan.json').read_text())
+cells = plan['cells']; n7 = [c for c in cells if c['nodes'] == 7]; last_n7 = n7[-1]
+for c in cells:
+    if c is last_n7 or c['conditional_n10']:
+        continue
+    pub = root / 'out/runs' / c['rel_dir']; pub.mkdir(parents=True, exist_ok=True)
+    (pub / 'manifest.json').write_text('{"stage_status":"ok"}')
+    (pub / 'run-summary.json').write_text('{"valid":true}')
+    if c['nodes'] == 7:
+        arc = root / 'archive/runs' / c['rel_dir']; arc.mkdir(parents=True, exist_ok=True)
+        (arc / 'host-guard-samples.csv').write_text('1,40,614400\n')
+if mode == 'other-sha':
+    guard = {"schema_version": 2, "plan_sha256": "deadbeef" * 8, "decision": "allow", "swap_baseline_kb": 614400}
+else:
+    guard = {"schema_version": 2, "plan_sha256": plan['plan_sha256'], "decision": "allow", "swap_baseline_kb": "614400"}
+(root / 'out/n10-guard.json').write_text(json.dumps(guard))
+PY
+    printf 'MemTotal:       8192000 kB\nSwapTotal:     614400 kB\nSwapFree:       0 kB\n' > "$TMP/$name/meminfo"
+    export SEMINAR_V2_MEMINFO_FILE="$TMP/$name/meminfo" MOCK_HOST_SWAP_USED_KB=614400 MOCK_HOST_CPU_PCT=40
+    bash "$HERE/run-v2.sh" --only-exp C --preset smoke --repeats 1 \
+        --out "$TMP/$name/out" --archive-dir "$TMP/$name/archive" --resume > "$TMP/$name-run.log" 2>&1
+    rcx=$?
+    unset SEMINAR_V2_MEMINFO_FILE MOCK_HOST_SWAP_USED_KB
+    expect_exit "$name/F4 resume exit 0" 0 $rcx
+    python3 - "$TMP/$name/out/n10-guard.json" <<'PY'
+import json, sys
+g = json.load(open(sys.argv[1]))
+assert g['decision'] == 'skipped_n7_evidence_incomplete', g
+assert g['swap_baseline_kb'] is None, g
+assert g['swap_delta_mib'] is None, g
+PY
+    if [ $? -eq 0 ]; then ok "$name/F4 malformed/other-SHA baseline rejected -> incomplete, baseline null"; else bad "$name/F4 guard"; cat "$TMP/$name-run.log"; fi
+    expect_file "$name/F4 failed-baseline marker written (no recapture)" "$TMP/$name/archive/.swap-baseline-failed"
+    expect_eq "$name/F4 no N=10 calls" "$(count_calls '|n10|')" 0
+    expect_eq "$name/F4 last N=7 cell ran once" "$(count_calls 'fabric-smartbft|kill1|n7|rep1')" 1
+}
+fresh_scenario s27b; seed_s27_family s27b other-sha
+fresh_scenario s27c; seed_s27_family s27c string-baseline
+
+# --- S28 (F5): wrong archive on resume rejected pre-write, digests intact -----
+fresh_scenario s28
+bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s28/out" --archive-dir "$TMP/s28/archive" > "$TMP/s28-run1.log" 2>&1
+expect_exit "S28/F5 run1 exit 0" 0 $?
+sha28="$(sha256sum "$TMP/s28/out/raw-digests.json" | awk '{print $1}')"
+bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s28/out" --archive-dir "$TMP/s28/different" --resume > "$TMP/s28-wrong.log" 2>&1
+expect_exit "S28/F5 wrong explicit archive exit 2" 2 $?
+expect_eq "S28/F5 raw-digests bytes unchanged (wrong archive)" "$(sha256sum "$TMP/s28/out/raw-digests.json" | awk '{print $1}')" "$sha28"
+expect_no_file "S28/F5 wrong archive dir not created" "$TMP/s28/different"
+bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s28/out" --resume > "$TMP/s28-omitted.log" 2>&1
+expect_exit "S28/F5 omitted original custom archive exit 2" 2 $?
+expect_eq "S28/F5 raw-digests bytes unchanged (omitted archive)" "$(sha256sum "$TMP/s28/out/raw-digests.json" | awk '{print $1}')" "$sha28"
+# P2: deleting one indexed archive file while KEEPING the archive-side
+# binding must still fail closed on resume (exit 2, index untouched);
+# the fixture file is restored before the identical-archive resume.
+lost28="$(python3 - "$TMP/s28/out/raw-digests.json" "$TMP/s28/archive" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); e = d['cells'][0]; rel = e['rel_dir']; k = sorted(e['files'])[0]; arch = sys.argv[2]
+if k.startswith('attempts/'):
+    att, inner = k[len('attempts/'):].split('/', 1); print(f"{arch}/attempts/{rel}/{att}/{inner}")
+else:
+    print(f"{arch}/runs/{rel}/{k}")
+PY
+)"
+mv "$lost28" "$lost28.lostbak"
+expect_file "S28/P2 archive binding kept while indexed file lost" "$TMP/s28/archive/.run-v2-binding.json"
+bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s28/out" --archive-dir "$TMP/s28/archive" --resume > "$TMP/s28-lost.log" 2>&1
+expect_exit "S28/P2 lost indexed file exit 2 despite kept binding" 2 $?
+expect_eq "S28/P2 raw-digests bytes unchanged (lost indexed file)" "$(sha256sum "$TMP/s28/out/raw-digests.json" | awk '{print $1}')" "$sha28"
+mv "$lost28.lostbak" "$lost28"
+bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s28/out" --archive-dir "$TMP/s28/archive" --resume > "$TMP/s28-resume.log" 2>&1
+expect_exit "S28/F5 identical archive resume exit 0" 0 $?
+expect_eq "S28/F5 identical archive skips previous cells" "$(total_calls)" 3
+expect_eq "S28/F5 raw-digests bytes unchanged (identical resume)" "$(sha256sum "$TMP/s28/out/raw-digests.json" | awk '{print $1}')" "$sha28"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert len(d["cells"])==3, d' "$TMP/s28/out/raw-digests.json" \
+    && ok "S28/F5 digest entries preserved (3)" || bad "S28/F5 digest entries preserved"
+
+# --- S29 (F6/P3): deadline bounds a SIGTERM-ignoring reporter strictly ------
+fresh_scenario s29
+# Reporter ignores SIGTERM and records that the stage was reached; only
+# the timeout KILL backstop can stop it, and that grace is budgeted
+# INSIDE the remaining time, so the run must finish by the deadline.
+printf '#!/usr/bin/env python3\nimport signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nopen("%s/reporter-started", "w").write("started")\ntime.sleep(30)\n' "$TMP/s29" > "$TMP/s29/reporter-sleep.py"
+chmod +x "$TMP/s29/reporter-sleep.py"
+dl29_unix=$(( $(date +%s) + 8 ))
+dl29_rfc="$(date -u -d "@$dl29_unix" +%Y-%m-%dT%H:%M:%SZ)"
+SEMINAR_V2_REPORT_CMD="$TMP/s29/reporter-sleep.py" bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s29/out" --archive-dir "$TMP/s29/archive" \
+    --aggregation-reserve-sec 2 --min-launch-margin-sec 1 --deadline-rfc3339 "$dl29_rfc" > "$TMP/s29.log" 2>&1
+rc29=$?; fin29=$(date +%s)
+expect_nonzero "S29/P3 SIGTERM-ignoring reporter exit nonzero" "$rc29"
+expect_not_contains "S29/P3 no complete claim past deadline" "$TMP/s29.log" "run-v2: complete"
+expect_file "S29/P3 reporter stage reached (marker)" "$TMP/s29/reporter-started"
+if [ "$fin29" -le "$dl29_unix" ]; then ok "S29/P3 reporter KILLed by frozen deadline (grace inside budget)"; else bad "S29/P3 reporter bounded by deadline (fin=$fin29 dl=$dl29_unix)"; cat "$TMP/s29.log"; fi
+
+fresh_scenario s29b
+printf '#!/usr/bin/env python3\nimport os, signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nargs = sys.argv[1:]\nstate = os.environ.get("MOCK_DOCKER_STATE", "")\nif args and args[0] == "ps" and state:\n    cf = os.path.join(state, "pscount")\n    n = int(open(cf).read()) if os.path.exists(cf) else 0\n    n += 1\n    open(cf, "w").write(str(n))\n    if n >= 2:\n        open(os.path.join(state, "postcheck-started"), "w").write("started")\n        time.sleep(8)\nos.execv("%s/stubbin/docker", ["docker"] + args)\n' "$TMP" > "$TMP/s29b/docker-slow"
+chmod +x "$TMP/s29b/docker-slow"
+dl29b_unix=$(( $(date +%s) + 10 ))
+dl29b_rfc="$(date -u -d "@$dl29b_unix" +%Y-%m-%dT%H:%M:%SZ)"
+SEMINAR_V2_DOCKER_CMD="$TMP/s29b/docker-slow" bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s29b/out" --archive-dir "$TMP/s29b/archive" \
+    --aggregation-reserve-sec 2 --min-launch-margin-sec 1 --deadline-rfc3339 "$dl29b_rfc" > "$TMP/s29b.log" 2>&1
+rc29b=$?; fin29b=$(date +%s)
+expect_nonzero "S29b/P3 slow post-check exit nonzero" "$rc29b"
+expect_not_contains "S29b/P3 no complete claim (post-check)" "$TMP/s29b.log" "run-v2: complete"
+expect_file "S29b/P3 post-check stage reached (marker)" "$MOCK_DOCKER_STATE/postcheck-started"
+if [ "$fin29b" -le "$dl29b_unix" ]; then ok "S29b/P3 post-check bounded by frozen deadline (grace inside budget)"; else bad "S29b/P3 post-check bounded by deadline (fin=$fin29b dl=$dl29b_unix)"; cat "$TMP/s29b.log"; fi
+
+# --- S30 (F8): local cutoff resolved on the target date across DST ------------
+fresh_scenario s30
+now30ny="$(TZ=America/New_York date -d '2026-10-31 23:30:00' +%s)"
+TZ=America/New_York SEMINAR_V2_NOW_UNIX="$now30ny" bash "$HERE/run-v2.sh" --dry-run --only-exp A --cutoff-local 07:00 \
+    --out "$TMP/s30/out-ny" --archive-dir "$TMP/s30/arch-ny" > "$TMP/s30a.log" 2>&1
+expect_exit "S30/F8 NY dry exit 0" 0 $?
+expect_eq "S30/F8 Oct31 23:30 -> Nov1 07:00 EST exact" "$(json_field "$TMP/s30/out-ny/run-plan.json" deadline_local_rfc3339)" "2026-11-01T07:00:00-05:00"
+now30yek="$(TZ=Asia/Yekaterinburg date -d '2026-12-10 23:30:00' +%s)"
+TZ=Asia/Yekaterinburg SEMINAR_V2_NOW_UNIX="$now30yek" bash "$HERE/run-v2.sh" --dry-run --only-exp A --cutoff-local 07:00 \
+    --out "$TMP/s30/out-yek" --archive-dir "$TMP/s30/arch-yek" > "$TMP/s30b.log" 2>&1
+expect_exit "S30/F8 Yekaterinburg dry exit 0" 0 $?
+expect_eq "S30/F8 Dec10 23:30 -> Dec11 07:00+05 exact" "$(json_field "$TMP/s30/out-yek/run-plan.json" deadline_local_rfc3339)" "2026-12-11T07:00:00+05:00"
 
 echo "---"
 if [ "$fail_count" -ne 0 ]; then

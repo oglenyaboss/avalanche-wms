@@ -323,8 +323,8 @@ for var in ("TMPDIR", "GOTMPDIR"):
     if not val:
         continue
     cand = os.path.realpath(val)
-    if any(under(cand, t) for t in protected + [out, arch]):
-        print(f"run-v2: refusing {var}={val!r}: points into protected/owned path", file=sys.stderr)
+    if any(under(cand, t) or under(t, cand) for t in protected + [out, arch]):
+        print(f"run-v2: refusing {var}={val!r}: overlaps protected/owned path (either ancestry direction)", file=sys.stderr)
         sys.exit(1)
 PY
     then
@@ -514,9 +514,9 @@ if mode == "rfc":
 else:
     hh, mm = (int(x) for x in value.split(":"))
     now_dt = datetime.datetime.fromtimestamp(now).astimezone()
-    cand = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
-    if cand.timestamp() <= now:
-        cand = cand + datetime.timedelta(days=1)
+    d0 = now_dt.date()
+    if time.mktime(time.struct_time((d0.year, d0.month, d0.day, hh, mm, 0, 0, 0, -1))) <= now: d0 += datetime.timedelta(days=1)
+    cand = datetime.datetime.fromtimestamp(time.mktime(time.struct_time((d0.year, d0.month, d0.day, hh, mm, 0, 0, 0, -1)))).astimezone()
 print(cand.isoformat(timespec="seconds"))
 print(int(cand.timestamp()))
 PY
@@ -695,9 +695,9 @@ PY
     kernel="$(uname -sr 2>/dev/null || true)"
     tz_name="$(date +%Z 2>/dev/null || true)"
     hostname="$(hostname 2>/dev/null || true)"
-    python3 - "$host_info_path" "$run_id" "$started_rfc" "$cpu_model" "$cpu_count" "$mem_total" "$docker_v" "$git_sha" "$kernel" "$tz_name" "$hostname" <<'PY'
+    python3 - "$host_info_path" "$run_id" "$started_rfc" "$cpu_model" "$cpu_count" "$mem_total" "$docker_v" "$git_sha" "$kernel" "$tz_name" "$hostname" "$archive_dir" "$PLAN_SHA256" <<'PY'
 import json, os, sys
-(p, run_id, started, cpu_model, cpu_count, mem_total, docker_v, sha, kernel, tz, host) = sys.argv[1:12]
+(p, run_id, started, cpu_model, cpu_count, mem_total, docker_v, sha, kernel, tz, host, arch_dir, plan_sha) = sys.argv[1:14]
 def num_or_null(v):
     try:
         return int(v)
@@ -716,7 +716,7 @@ data = {
     "ram_total_kb": num_or_null(mem_total),
     "docker_version": str_or_null(docker_v),
     "kernel": str_or_null(kernel),
-    "hostname": str_or_null(host),
+    "hostname": str_or_null(host), "archive_dir": os.path.realpath(arch_dir) if arch_dir else None, "plan_sha256": plan_sha or None,
 }
 import tempfile
 _fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(p)), prefix=".runv2-", suffix=".tmp")
@@ -896,10 +896,10 @@ BASELINE_FAILED=0
 load_guard_state() {
     GUARD_DECISION="pending"; SWAP_BASELINE_KB=""; BASELINE_PERSISTED=0
     [ -f "$guard_path" ] || return 0
-    local d b
-    d="$(json_get "$guard_path" decision)"
-    b="$(json_get "$guard_path" swap_baseline_kb)"
-    [ -n "$d" ] && GUARD_DECISION="$d"
+    local d b g
+    d="$(json_get "$guard_path" decision)"; g="$(json_get "$guard_path" plan_sha256)"
+    b="$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); v=d.get('swap_baseline_kb'); print(v if type(v) is int and v >= 0 and sys.argv[2] and d.get('plan_sha256') == sys.argv[2] else '')" "$guard_path" "${PLAN_SHA256:-}" 2>/dev/null || true)"
+    [ "$g" = "${PLAN_SHA256:-}" ] && [ -n "$g" ] && [ -n "$d" ] && GUARD_DECISION="$d"
     case "$b" in
         ''|*[!0-9-]*) ;;
         *) SWAP_BASELINE_KB="$b"; BASELINE_PERSISTED=1 ;;
@@ -909,26 +909,26 @@ load_guard_state() {
 ensure_swap_baseline() {
     # Persist the swap baseline exactly once, before the first N=7 launch.
     # On resume the persisted value is loaded and never rebased. A failed
-    # snapshot is recorded (marker file in the archive) as missing for the
-    # whole plan: it is never retried after loads began, and the guard can
-    # never reach allow without a baseline.
+    # snapshot (marker file in the archive) or any N=7 attempt already
+    # started without a persisted baseline stays missing/fail-closed.
     if [ "$BASELINE_PERSISTED" -eq 1 ] || [ "$BASELINE_FAILED" -eq 1 ]; then
         return 0
     fi
     load_guard_state
-    if [ "$BASELINE_PERSISTED" -eq 1 ]; then
-        return 0
-    fi
+    if [ "$BASELINE_PERSISTED" -eq 1 ]; then return 0; fi
     if [ -f "$archive_dir/.swap-baseline-failed" ]; then
         BASELINE_FAILED=1
         return 0
     fi
+    if n7_attempt_started; then
+        BASELINE_FAILED=1
+        mkdir -p "$archive_dir" 2>/dev/null || io_failure=1
+        : > "$archive_dir/.swap-baseline-failed" 2>/dev/null || io_failure=1
+        return 0
+    fi
     local cur
     cur="$(read_swap_used_kb)"
-    case "$cur" in
-        ''|*[!0-9-]*) cur="-" ;;
-        -*) cur="-" ;;
-    esac
+    case "$cur" in ''|*[!0-9-]*|-*) cur="-" ;; esac
     write_guard_initial pending "$cur"
     if [ "$cur" != "-" ]; then
         SWAP_BASELINE_KB="$cur"; BASELINE_PERSISTED=1
@@ -961,7 +961,7 @@ baseline = None
 try:
     old = json.load(open(guard_path))
     b = old.get("swap_baseline_kb")
-    if isinstance(b, int) and not isinstance(b, bool) and b >= 0:
+    if isinstance(old, dict) and old.get("plan_sha256") == sha and sha and isinstance(b, int) and not isinstance(b, bool) and b >= 0:
         baseline = b
 except Exception:
     pass
@@ -1108,8 +1108,8 @@ run_global_docker_check() {
     # is bounded by timeout so a post-cutoff check cannot eat the reserve
     # reserved for reporting.
     local budget="${1:-35}"
-    case "$budget" in ''|*[!0-9]*) budget=35 ;; esac
-    [ "$budget" -ge 1 ] || budget=1
+    case "$budget" in ''|*[!0-9.]*|*.*.*) budget=35 ;; esac
+    awk -v b="$budget" 'BEGIN{exit !(b > 0)}' || budget=35
     if [ "${SEMINAR_V2_SKIP_DOCKER_CHECK:-0}" = "1" ]; then
         echo "run-v2: global docker check skipped via SEMINAR_V2_SKIP_DOCKER_CHECK=1"
         return 0
@@ -1117,14 +1117,14 @@ run_global_docker_check() {
     if [ "${SEMINAR_V2_USE_LEASE:-1}" = "0" ]; then
         # Explicit bypass only (tests); a real run never falls back
         # silently to an unleased check when lease/flock is missing.
-        timeout "$budget" bash -c 'global_docker_check'
+        timeout -k 2 "$budget" bash -c 'global_docker_check'
         return $?
     fi
     if [ ! -x "$LEASE_SCRIPT" ] || ! command -v flock >/dev/null 2>&1; then
         echo "run-v2: docker lease ($LEASE_SCRIPT) and flock are required for a real run; refusing unleased global docker check" >&2
         return 1
     fi
-    timeout "$budget" "$LEASE_SCRIPT" run seminar-bench -- bash -c 'global_docker_check'
+    timeout -k 2 "$budget" "$LEASE_SCRIPT" run seminar-bench -- bash -c 'global_docker_check'
     return $?
 }
 
@@ -1164,7 +1164,7 @@ cleanup_project() {
     # Runs under a bounded short docker lease (the killed platform lease
     # holder has released it; this never wraps a platform run.sh itself).
     # Total budget is also capped by the time left to the hard deadline.
-    local proj="$1" budget=30 rem rc
+    local proj="$1" budget=28 rem rc
     if [ "${SEMINAR_V2_SKIP_DOCKER_CHECK:-0}" = "1" ]; then
         return 0
     fi
@@ -1176,17 +1176,17 @@ cleanup_project() {
                 budget="$rem"
                 [ "$budget" -ge 10 ] || budget=10
             fi
-            [ "$budget" -le 30 ] || budget=30
+            [ "$budget" -le 28 ] || budget=28
             ;;
     esac
     if [ "${SEMINAR_V2_USE_LEASE:-1}" = "0" ]; then
-        timeout "$budget" bash -c 'cleanup_project_inner "$1"' _ "$proj"
+        timeout -k 2 "$budget" bash -c 'cleanup_project_inner "$1"' _ "$proj"
         rc=$?
     elif [ ! -x "$LEASE_SCRIPT" ] || ! command -v flock >/dev/null 2>&1; then
         echo "run-v2: docker lease ($LEASE_SCRIPT) and flock are required for cutoff cleanup; refusing unleased cleanup" >&2
         rc=1
     else
-        timeout "$budget" "$LEASE_SCRIPT" run seminar-bench -- bash -c 'cleanup_project_inner "$1"' _ "$proj"
+        timeout -k 2 "$budget" "$LEASE_SCRIPT" run seminar-bench -- bash -c 'cleanup_project_inner "$1"' _ "$proj"
         rc=$?
     fi
     if [ "$rc" -ne 0 ]; then
@@ -1337,18 +1337,19 @@ archive_cell_files() {
     [ -d "$staging" ] || return 0
     mkdir -p "$dest" || { io_failure=1; return 1; }
     for f in raw-events.jsonl fabric-runner.log evmrunner.log run-v2-stdout.log fault.json host-guard-samples.csv; do
-        if [ -f "$staging/$f" ]; then
-            cp "$staging/$f" "$dest/$f" 2>/dev/null || { echo "run-v2: failed to archive $staging/$f" >&2; io_failure=1; }
-        fi
+        if [ -f "$staging/$f" ]; then cp "$staging/$f" "$dest/$f" 2>/dev/null || { echo "run-v2: failed to archive $staging/$f" >&2; io_failure=1; }
+        elif [ -f "$dest/$f" ]; then rm -f "$dest/$f" || io_failure=1; fi
     done
     for f in "$staging"/*.log; do
         [ -e "$f" ] || continue
         cp "$f" "$dest/" 2>/dev/null || { echo "run-v2: failed to archive $f" >&2; io_failure=1; }
     done
-    if [ -d "$staging/logs" ]; then
-        mkdir -p "$dest/logs" || io_failure=1
-        cp -a "$staging/logs/." "$dest/logs/" 2>/dev/null || { echo "run-v2: failed to archive $staging/logs" >&2; io_failure=1; }
-    fi
+    for f in "$dest"/*.log; do
+        [ -e "$f" ] || continue
+        [ -f "$staging/${f##*/}" ] || rm -f "$f" || io_failure=1
+    done
+    if [ -d "$dest/logs" ]; then find "$dest/logs" \( -type f -o -type l \) -delete || io_failure=1; find "$dest/logs" -depth -type d -empty -delete 2>/dev/null || true; fi
+    if [ -d "$staging/logs" ]; then mkdir -p "$dest/logs" || io_failure=1; cp -a "$staging/logs/." "$dest/logs/" 2>/dev/null || { echo "run-v2: failed to archive $staging/logs" >&2; io_failure=1; }; fi
     return 0
 }
 
@@ -1405,7 +1406,6 @@ archive_attempt_if_any() {
     local staging="$1" rel="$2" n=1
     local attempts="$archive_dir/attempts/$rel"
     [ -d "$staging" ] || return 0
-    # Non-empty?
     if [ -z "$(find "$staging" -mindepth 1 -print -quit 2>/dev/null)" ]; then
         return 0
     fi
@@ -1471,6 +1471,151 @@ with open(tmp, "w") as f:
     f.write("\n")
 os.replace(tmp, out_path)
 PY
+}
+
+# --- resume evidence helpers ------------------------------------------------------
+
+n7_attempt_started() {
+    # True when any planned N=7 cell has a published manifest or any
+    # staging / archive-current / archived-attempt record. Used only to
+    # refuse recapturing a swap baseline after N=7 measurements began.
+    local rec nodes rel d
+    for rec in "${CELLS_R[@]}"; do
+        nodes="$(cell_field "$rec" 4)"; rel="$(cell_field "$rec" 9)"
+        [ "$nodes" = "7" ] || continue
+        [ -f "$out_dir/runs/$rel/manifest.json" ] && return 0
+        for d in "$staging_root/$rel" "$archive_dir/runs/$rel" "$archive_dir/attempts/$rel"; do
+            if [ -d "$d" ] && [ -n "$(find "$d" -mindepth 1 -print -quit 2>/dev/null)" ]; then return 0; fi
+        done
+    done
+    return 1
+}
+
+write_archive_binding() {
+    # Persist the canonical {out, archive, plan} binding inside the
+    # archive (the out-side twin is host-info.json archive_dir/plan_sha256,
+    # written with the plan; the plan schema/hash are unchanged).
+    python3 - "$archive_dir/.run-v2-binding.json" "$out_dir" "$archive_dir" "$PLAN_SHA256" "$run_id" <<'PY'
+import json, os, sys
+path, out_dir, arch_dir, sha, run_id = sys.argv[1:6]
+data = {"schema_version": 2, "plan_sha256": sha, "run_id": run_id,
+        "out_dir": os.path.realpath(out_dir), "archive_dir": os.path.realpath(arch_dir)}
+import tempfile
+_fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".runv2-", suffix=".tmp")
+os.close(_fd)
+with open(tmp, "w") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+os.replace(tmp, path)
+PY
+}
+
+verify_archive_binding() {
+    # Resume only, before any writes: the supplied/resolved archive must
+    # be the canonical archive bound to this plan at first write. A
+    # different explicit or default archive (including an empty
+    # replacement dir while out evidence remains) exits 2 here, before
+    # raw-digests.json or any other file can be rewritten/lost. A merely
+    # missing archive-side binding with no attempted evidence yet
+    # (dry-run -> resume) is allowed and backfilled on the real run;
+    # legacy runs with no binding on either side are allowed likewise.
+    if ! python3 - "$out_dir" "$archive_dir" "$PLAN_SHA256" "$host_info_path" <<'PY'
+import hashlib, json, os, sys
+out = os.path.realpath(sys.argv[1]); arch = os.path.realpath(sys.argv[2])
+sha = sys.argv[3]; host_path = sys.argv[4]
+def load(p):
+    try:
+        with open(p) as f: return json.load(f)
+    except Exception:
+        return None
+def canon(p):
+    return os.path.realpath(p) if isinstance(p, str) and p else None
+def reject(msg):
+    print(f"run-v2: refusing resume: {msg}", file=sys.stderr); sys.exit(1)
+def any_file(base):
+    for _r, _d, fs in os.walk(base):
+        if fs: return True
+    return False
+def out_has_evidence():
+    runs = os.path.join(out, "runs")
+    for _r, _d, fs in os.walk(runs):
+        if "manifest.json" in fs or "cell-state.json" in fs: return True
+    digests = load(os.path.join(out, "raw-digests.json"))
+    return bool(digests and digests.get("cells"))
+def arch_has_evidence():
+    return any(any_file(os.path.join(arch, sub)) for sub in ("runs", "attempts", "work"))
+def file_sha(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+def verify_index():
+    # Every file the existing raw-digests index points at must still be
+    # present with the exact indexed SHA-256 (runs/<rel>/<file>, or
+    # attempts/<rel>/<attempt>/... for attempts/ keys), even when the
+    # archive-side binding file itself was kept. New unindexed files
+    # are fine; a missing index (or zero-cell dry-run index) checks
+    # nothing. A present index must carry the current plan SHA.
+    idx_path = os.path.join(out, "raw-digests.json")
+    if not os.path.exists(idx_path):
+        return
+    try:
+        with open(idx_path) as f: idx = json.load(f)
+    except Exception:
+        reject("raw-digests.json present but unreadable; refusing resume")
+    if not isinstance(idx, dict):
+        reject("raw-digests.json malformed (not an object); refusing resume")
+    if "plan_sha256" in idx and idx["plan_sha256"] != sha:
+        reject("raw-digests.json plan_sha256 does not match the frozen plan")
+    cells = idx.get("cells")
+    if not isinstance(cells, list):
+        reject("raw-digests.json malformed (cells not a list); refusing resume")
+    for entry in cells:
+        if not isinstance(entry, dict):
+            reject("raw-digests.json malformed cell entry; refusing resume")
+        rel = entry.get("rel_dir"); files = entry.get("files")
+        if not isinstance(rel, str) or not rel or not isinstance(files, dict):
+            reject("raw-digests.json malformed cell entry; refusing resume")
+        for key, digest in files.items():
+            if not isinstance(key, str) or not isinstance(digest, str):
+                reject("raw-digests.json malformed file entry; refusing resume")
+            if key.startswith("attempts/"):
+                rest = key[len("attempts/"):]; parts = rest.split("/", 1)
+                if len(parts) != 2 or not parts[0] or not parts[1]:
+                    reject(f"raw-digests.json malformed attempts key {key!r}")
+                target = os.path.join(arch, "attempts", rel, parts[0], parts[1])
+            else:
+                target = os.path.join(arch, "runs", rel, key)
+            target = os.path.normpath(target)
+            if target != arch and not target.startswith(arch + "/"):
+                reject(f"raw-digests.json entry {key!r} escapes the archive; refusing resume")
+            if not os.path.isfile(target):
+                reject(f"indexed archive file missing: {key!r} ({target}); refusing to rewrite raw-digests.json with entries lost")
+            try:
+                actual = file_sha(target)
+            except Exception:
+                reject(f"indexed archive file unreadable: {key!r}")
+            if actual != digest:
+                reject(f"indexed archive file SHA mismatch: {key!r}; refusing resume")
+verify_index()
+host = load(host_path) or {}
+if isinstance(host.get("plan_sha256"), str) and host["plan_sha256"] not in ("", sha): reject("host-info plan_sha256 does not match the frozen plan")
+bound_arch = canon(host.get("archive_dir"))
+if bound_arch is not None and bound_arch != arch:
+    reject(f"archive {arch!r} does not match the archive bound at first write {bound_arch!r}; refusing to rewrite raw-digests.json against a different archive")
+binding = load(os.path.join(arch, ".run-v2-binding.json"))
+if binding is not None:
+    if canon(binding.get("archive_dir")) != arch: reject("archive-side binding archive_dir mismatch")
+    if canon(binding.get("out_dir")) != out: reject("archive-side binding out_dir mismatch")
+    if binding.get("plan_sha256") != sha: reject("archive-side binding plan_sha256 mismatch")
+elif bound_arch is not None and out_has_evidence() and not arch_has_evidence():
+    reject("bound archive has no cell evidence while published evidence remains (archive replaced/emptied); refusing to lose raw-digests.json entries")
+PY
+    then
+        echo "run-v2: archive binding check failed; refusing resume before any writes" >&2
+        exit 2
+    fi
 }
 
 # --- platform invocation with in-flight cutoff watchdog -------------------------------
@@ -1874,6 +2019,21 @@ if [ -e "$archive_dir/trace" ] || [ -L "$archive_dir/trace" ]; then
     guard_path "$archive_dir/trace" "$archive_dir" "existing trace tree" "${PROTECTED[@]}"
 fi
 
+# The effective docker-lease lock/holder destinations are opened for
+# truncation/writing by docker-lease.sh (for the global checks and by
+# platform scripts): validate them at this same pre-write boundary,
+# through symlinks (ELOOP fails closed in guard_path), against every
+# protected path and both owned roots, in either ancestry direction.
+lock_file="${SEMINAR_DOCKER_LOCK_FILE:-/tmp/seminar-bench-docker.lock}"
+guard_path "$lock_file" "-" "docker lease lock" "${PROTECTED[@]}" "$out_dir" "$archive_dir"
+guard_path "${lock_file}.holder" "-" "docker lease holder" "${PROTECTED[@]}" "$out_dir" "$archive_dir"
+
+# F5: on resume the archive must be the canonical archive bound to this
+# plan (host-info + archive-side binding), checked before mkdir/writes.
+if [ "$resume_flag" -eq 1 ]; then
+    verify_archive_binding
+fi
+
 # Create output/archive roots and the canonical files (plan first on fresh).
 mkdir -p "$out_dir" || { echo "run-v2: cannot create --out dir $out_dir" >&2; exit 1; }
 
@@ -1891,6 +2051,7 @@ if [ "$resume_flag" -eq 0 ]; then
     write_cutoff_state
     if [ "$dry_run" -eq 0 ]; then
         mkdir -p "$archive_dir" "$staging_root" || { echo "run-v2: cannot create archive dir $archive_dir" >&2; exit 1; }
+        write_archive_binding || io_failure=1
     fi
 else
     # Resume: preserve host-info/guard/cutoff/deadline exactly as frozen;
@@ -1919,6 +2080,7 @@ else
     fi
     if [ "$dry_run" -eq 0 ]; then
         mkdir -p "$archive_dir" "$staging_root" || { echo "run-v2: cannot create archive dir $archive_dir" >&2; exit 1; }
+        write_archive_binding || io_failure=1
     fi
 fi
 
@@ -2019,9 +2181,28 @@ for rec in "${CELLS_R[@]}"; do
 
     # Terminal skipped_cutoff state is preserved byte-for-byte on resume
     # (especially interrupted_in_flight=true); never rewritten or rerun.
+    # Checked BEFORE any staging recovery: a timed-out partial attempt
+    # behind a terminal skipped_cutoff is never republished as a result.
     if [ "$estatus" = "skipped_cutoff" ]; then
         echo "[$index/$total_cells] $cell_id skip (terminal skipped_cutoff preserved)"
         continue
+    fi
+
+    # Resume recovery: a prior attempt that reached a terminal result in
+    # staging (valid or failed_measurement, same classification as the
+    # published dir) but was interrupted before publication is archived
+    # and published byte-for-byte here, with no rerun. Anything else in
+    # staging (failed_preflight/incomplete/malformed/missing) is not
+    # terminal evidence and follows the normal retry path below.
+    if [ "$resume_flag" -eq 1 ]; then
+        sstate="$(measurement_state "$staging_dir")"
+        if [ "$sstate" = "valid" ] || [ "$sstate" = "failed_measurement" ]; then
+            echo "[$index/$total_cells] $cell_id recovered terminal staging attempt ($sstate); publishing without rerun"
+            archive_cell_files "$staging_dir" "$rel"
+            reset_published_cell "$rel"
+            publish_cell_files "$staging_dir" "$rel"
+            continue
+        fi
     fi
 
     # Whole-host guard transition: the first conditional N=10 cell is only
@@ -2159,14 +2340,20 @@ fi
 
 generate_raw_digests || io_failure=1
 
+# The absolute deadline bounds the global post-check and reporting on
+# EVERY path (real wall clock, never the frozen/test NOW override):
+# budgets are fractional seconds to the absolute deadline with the
+# timeout hard-KILL grace (2s) and a subsecond/integer-clock allowance
+# (0.5s) INSIDE the remaining time, so TERM+KILL always lands before
+# the deadline; with no sufficient budget the stage is not launched
+# and the run fails nonzero instead of claiming timely success. The
+# frozen deadline itself is never extended or recomputed here.
 post_check_rc=0
-post_budget=35
-if [ "$cutoff_hit" -eq 1 ]; then
-    post_budget=$(( DEADLINE_UNIX - $(date +%s) - 2 ))
-    [ "$post_budget" -ge 5 ] || post_budget=5
-    [ "$post_budget" -le 35 ] || post_budget=35
-fi
-if ! run_global_docker_check "$post_budget"; then
+post_budget="$(awk -v d="$DEADLINE_UNIX" -v n="$(date +%s.%N)" 'BEGIN{r = d - n; b = r - 4.5; if (b >= 0.25) { if (b > 33) b = 33; printf "%.3f", b }}')"
+if [ -z "$post_budget" ]; then
+    echo "run-v2: insufficient time before deadline for global docker post-check (grace/allowance included); not launching it and refusing timely success" >&2
+    post_check_rc=1
+elif ! run_global_docker_check "$post_budget"; then
     echo "run-v2: global docker post-check failed (leftover seminar.bench resources; foreign resources are never deleted)" >&2
     post_check_rc=1
 fi
@@ -2180,23 +2367,14 @@ report_args+=(--v2-dir "$out_dir" --out-dir "$out_dir")
 
 echo "run-v2: reporting plan=$plan_path out=$out_dir"
 agg_rc=0
-reporter_timeout=""
-if [ "$cutoff_hit" -eq 1 ]; then
-    reporter_timeout=$(( DEADLINE_UNIX - $(date +%s) ))
-    [ "$reporter_timeout" -ge 1 ] || reporter_timeout=1
-fi
-if [ -n "$report_cmd" ]; then
-    if [ -n "$reporter_timeout" ]; then
-        timeout "$reporter_timeout" "$report_cmd" "${report_args[@]}" || agg_rc=$?
-    else
-        "$report_cmd" "${report_args[@]}" || agg_rc=$?
-    fi
+reporter_timeout="$(awk -v d="$DEADLINE_UNIX" -v n="$(date +%s.%N)" 'BEGIN{r = d - n; b = r - 2.5; if (b >= 0.25) printf "%.3f", b}')"
+if [ -z "$reporter_timeout" ]; then
+    echo "run-v2: insufficient time before deadline for reporting (KILL grace/allowance included); not launching reporter and refusing timely success" >&2
+    agg_rc=1
+elif [ -n "$report_cmd" ]; then
+    timeout -k 2 "$reporter_timeout" "$report_cmd" "${report_args[@]}" || agg_rc=$?
 else
-    if [ -n "$reporter_timeout" ]; then
-        (cd "$SCRIPT_DIR" && timeout "$reporter_timeout" go run ./cmd/v2report "${report_args[@]}") || agg_rc=$?
-    else
-        (cd "$SCRIPT_DIR" && go run ./cmd/v2report "${report_args[@]}") || agg_rc=$?
-    fi
+    (cd "$SCRIPT_DIR" && timeout -k 2 "$reporter_timeout" go run ./cmd/v2report "${report_args[@]}") || agg_rc=$?
 fi
 
 if [ "$agg_rc" -ne 0 ]; then
