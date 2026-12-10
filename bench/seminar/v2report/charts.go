@@ -709,7 +709,7 @@ func emitScaleSegments(b *strings.Builder, segs [][]scaleXY, attrs string) {
 
 func RenderScaleSVG(sum *SummaryV2) string {
 	var b strings.Builder
-	b.WriteString(svgOpen("Exp C scale: N=4 → 7 (→ 10) network cost, latency and Snowman polls"))
+	b.WriteString(svgOpenHeight("Exp C scale: N=4 → 7 (→ 10) network cost, latency and Snowman polls", 580))
 	var series []ScaleSeries
 	var n10Status string
 	if sum != nil {
@@ -905,13 +905,19 @@ func RenderScaleSVG(sum *SummaryV2) string {
 		for _, pt := range pollsPts {
 			if pt.PollsPerBlockMedian != nil {
 				fmt.Fprintf(&b, "<circle cx=\"%s\" cy=\"%s\" r=\"4\" fill=\"%s\"/>\n", fnum(plotB.X(float64(pt.Nodes))), fnum(plotB.Y(*pt.PollsPerBlockMedian)), color43)
-				textAnchor(&b, plotB.X(float64(pt.Nodes)), plotB.Y(*pt.PollsPerBlockMedian)-8, 11, "#111827", "middle", fnum(*pt.PollsPerBlockMedian))
+				labelX := plotB.X(float64(pt.Nodes))
+				anchor := "middle"
+				if pt.Nodes == int(plotB.xMin) {
+					labelX += 8
+					anchor = "start"
+				}
+				textAnchor(&b, labelX, plotB.Y(*pt.PollsPerBlockMedian)-8, 11, "#111827", anchor, fnum(*pt.PollsPerBlockMedian))
 			}
 		}
 	} else {
 		textAnchor(&b, plotB.left+plotB.width/2, plotB.top+plotB.height/2, 12, "#9ca3af", "middle", "no snow43 kill1 polls/block scale data")
 	}
-	y := plotB.top + plotB.height + 34
+	y := plotB.top + plotB.height + 58
 	textEl(&b, 80, y, 11, "#374151", fmt.Sprintf("N=10 status: %s — missing/skipped N points are absent (gap), trends are plotted exactly as measured (growth, plateau, or inversion).", n10Status))
 	y += 16
 	textEl(&b, 80, y, 11, "#374151", "Panel (a): solid = net KB/action/consensus node (left axis); dashed squares = p95 latency ms (right axis). Cells with net_io_status != ok are excluded.")
