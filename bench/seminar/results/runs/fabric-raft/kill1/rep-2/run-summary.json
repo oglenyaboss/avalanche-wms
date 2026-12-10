@@ -1,0 +1,55 @@
+{
+  "schema_version": "v1",
+  "profile": "fabric-raft",
+  "mode": "kill1",
+  "repeat": 2,
+  "valid": false,
+  "invalid_reasons": [
+    "stage_status_not_ok",
+    "applied_count_mismatch"
+  ],
+  "expected_actions": 720,
+  "unique_submitted": 720,
+  "applied": 713,
+  "rejected": 0,
+  "invalid_mvcc": 0,
+  "timeouts": 6,
+  "errors": 1,
+  "latency_submit_to_observe_ms": {
+    "p50": 1016,
+    "p95": 2016,
+    "p99": 8766
+  },
+  "latency_schedule_to_observe_ms": {
+    "p50": 1024,
+    "p95": 2025,
+    "p99": 8774
+  },
+  "max_block_stall_sec": 176.905,
+  "drain_sec": 0.017,
+  "drain_cutoff_sec": 180,
+  "window_breakdown": {
+    "fault": {
+      "applied": 239,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 0,
+      "errors": 1
+    },
+    "post": {
+      "applied": 238,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 0,
+      "errors": 0
+    },
+    "pre": {
+      "applied": 236,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 6,
+      "errors": 0
+    }
+  },
+  "polls_per_block": null
+}

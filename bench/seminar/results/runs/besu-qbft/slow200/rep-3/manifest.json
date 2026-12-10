@@ -1,0 +1,42 @@
+{
+  "schema_version": "v1",
+  "profile": "besu",
+  "mode": "slow200",
+  "repeat": 3,
+  "preset": "full",
+  "trace_sha256": "1894bfa42f0cbbf3266db2ba51d7f58e160357a0c5ca46cd0e59e4df47c77710",
+  "warmup_sha256": "8f6b27c23d15a4dd94103cb02de517514c94b37ab4978e0d4822a80c4404ba49",
+  "expected_timed_actions": 720,
+  "actions_per_tx": 1,
+  "trace_start_ts_ms": 1796884221197,
+  "stage_status": "ok",
+  "stage_reason": "",
+  "fault": {
+    "fault_type": "slow200",
+    "target_node": "val4",
+    "target_role": "validator",
+    "signal_ts_ms": 0,
+    "actual_stop_ts_ms": null,
+    "observed_loss_ts_ms": null,
+    "actual_start_ts_ms": null,
+    "resync_ts_ms": null,
+    "overlap_tx_count": null,
+    "netem_rtt_before_ms": 0,
+    "netem_rtt_during_ms": 200,
+    "netem_rtt_after_ms": 0
+  },
+  "platform_meta": {
+    "chain_id": "31337",
+    "registry_address": "0xf0C80e590330Ea72Cbf67A37B0371b9249CB457C",
+    "wms_address": "0x859FB20beE7Ee5e99237cC094b265415ced8B04A",
+    "validators": "0x557740253a2dc36176c8c9be10d6cfe8f8032943,0x836292fbba241c0f313d27ce127fb9c0c8d98b6a,0x86f9b834927f3fc7f5264d861c7905b8e7ec0913,0xfd1673d36c6db5286d6e871dbc0a353be8fdbf77",
+    "validator_count": "4",
+    "p256_native_1item_gas": "108785",
+    "p256_raw_valid_result": "0x0000000000000000000000000000000000000000000000000000000000000001",
+    "p256_raw_invalid_result": "0x",
+    "besu_image": "hyperledger/besu:26.11.3",
+    "teardown_ok": "true",
+    "project": "besu-slow200",
+    "rpc_url": "http://127.0.0.1:35155"
+  }
+}

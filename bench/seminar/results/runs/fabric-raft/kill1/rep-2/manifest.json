@@ -1,0 +1,43 @@
+{
+  "schema_version": "v1",
+  "profile": "fabric-raft",
+  "mode": "kill1",
+  "repeat": 2,
+  "preset": "full",
+  "trace_sha256": "1894bfa42f0cbbf3266db2ba51d7f58e160357a0c5ca46cd0e59e4df47c77710",
+  "warmup_sha256": "8f6b27c23d15a4dd94103cb02de517514c94b37ab4978e0d4822a80c4404ba49",
+  "expected_timed_actions": 720,
+  "actions_per_tx": 1,
+  "trace_start_ts_ms": 1796888120694,
+  "stage_status": "failed_measurement",
+  "stage_reason": "measurement_rows_invalid",
+  "fault": {
+    "fault_type": "kill1",
+    "target_node": "orderer3",
+    "target_role": "orderer-leader",
+    "signal_ts_ms": 1796888180694,
+    "actual_stop_ts_ms": 1796888180982,
+    "observed_loss_ts_ms": 1796888181025,
+    "actual_start_ts_ms": 1796888241104,
+    "resync_ts_ms": 1796888265279,
+    "overlap_tx_count": 240,
+    "leader_change_observed": true,
+    "leader_change_during_outage": true,
+    "netem_rtt_before_ms": null,
+    "netem_rtt_during_ms": null,
+    "netem_rtt_after_ms": null
+  },
+  "platform_meta": {
+    "fabric_version": "3.1.5",
+    "consensus": "etcdraft",
+    "channel_id": "warehouse",
+    "chaincode": "seminar",
+    "endorsement_policy": "OutOf(3, 'Org1MSP.peer', 'Org2MSP.peer', 'Org3MSP.peer', 'Org4MSP.peer')",
+    "gateway": "github.com/hyperledger/fabric-gateway v1.10.1",
+    "runner": "fabric-gateway-go",
+    "actions_per_tx": "1",
+    "fault_semantics": "kill1-leader: SIGKILL current orderer leader resolved at injection time, target_role=orderer-leader",
+    "teardown_ok": "true",
+    "project": "seminar-fabric-raft-kill1"
+  }
+}

@@ -1,0 +1,3357 @@
+{
+  "schema_version": "v1",
+  "preset": "full",
+  "expected_repeats": 3,
+  "expected_timed_actions": 720,
+  "fault_offset_sec": 60,
+  "fault_duration_sec": 60,
+  "trace_sha256": "1894bfa42f0cbbf3266db2ba51d7f58e160357a0c5ca46cd0e59e4df47c77710",
+  "warmup_sha256": "8f6b27c23d15a4dd94103cb02de517514c94b37ab4978e0d4822a80c4404ba49",
+  "fabric_initial_status": "ready",
+  "fabric_initial_reason": "",
+  "fabric_status": "measurement_failed",
+  "fabric_reason": "fabric measured failure: fabric-raft/kill1/rep-1, fabric-raft/kill1/rep-2, fabric-raft/kill1/rep-3",
+  "matrix_complete": true,
+  "missing_cells": [],
+  "invalid_cells": [
+    {
+      "profile": "fabric-raft",
+      "mode": "rtt50",
+      "repeat": 1,
+      "stage_status": "failed_preflight",
+      "valid": false,
+      "reasons": [
+        "applied_count_mismatch",
+        "missing_action_ids",
+        "missing_raw_events",
+        "missing_trace_start_ts_ms",
+        "stage_reason:fabric_runner_failed_before_trace_start_rc=1",
+        "stage_status_not_ok"
+      ]
+    },
+    {
+      "profile": "fabric-raft",
+      "mode": "kill1",
+      "repeat": 1,
+      "stage_status": "failed_measurement",
+      "valid": false,
+      "reasons": [
+        "applied_count_mismatch",
+        "stage_reason:measurement_rows_invalid",
+        "stage_status_not_ok"
+      ]
+    },
+    {
+      "profile": "fabric-raft",
+      "mode": "kill1",
+      "repeat": 2,
+      "stage_status": "failed_measurement",
+      "valid": false,
+      "reasons": [
+        "applied_count_mismatch",
+        "stage_reason:measurement_rows_invalid",
+        "stage_status_not_ok"
+      ]
+    },
+    {
+      "profile": "fabric-raft",
+      "mode": "kill1",
+      "repeat": 3,
+      "stage_status": "failed_measurement",
+      "valid": false,
+      "reasons": [
+        "applied_count_mismatch",
+        "stage_reason:measurement_rows_invalid",
+        "stage_status_not_ok"
+      ]
+    },
+    {
+      "profile": "fabric-smartbft",
+      "mode": "rtt50",
+      "repeat": 2,
+      "stage_status": "failed_preflight",
+      "valid": false,
+      "reasons": [
+        "applied_count_mismatch",
+        "missing_action_ids",
+        "missing_raw_events",
+        "missing_trace_start_ts_ms",
+        "stage_reason:fabric_runner_failed_before_trace_start_rc=1",
+        "stage_status_not_ok"
+      ]
+    }
+  ],
+  "plan_mismatch_cells": [],
+  "pairs": [
+    {
+      "profile": "avalanche-snow32",
+      "mode": "baseline",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        2,
+        3
+      ],
+      "complete": true,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1128,
+            "p95": 2102,
+            "p99": 2153
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1132,
+            "p95": 2105,
+            "p99": 2155
+          },
+          "max_block_stall_sec": 3.518,
+          "drain_sec": 1.897,
+          "polls_per_block": 20.719101123595507
+        },
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1078,
+            "p95": 2049,
+            "p99": 2093
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1082,
+            "p95": 2052,
+            "p99": 2097
+          },
+          "max_block_stall_sec": 3.413,
+          "drain_sec": 1.795,
+          "polls_per_block": 20.59550561797753
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1084,
+            "p95": 2054,
+            "p99": 2106
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1475,
+            "p95": 2539,
+            "p99": 2752
+          },
+          "max_block_stall_sec": 3.654,
+          "drain_sec": 1.115,
+          "polls_per_block": 20.863636363636363
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": 1084,
+          "min": 1078,
+          "max": 1128,
+          "values": [
+            1128,
+            1078,
+            1084
+          ]
+        },
+        "p95": {
+          "median": 2054,
+          "min": 2049,
+          "max": 2102,
+          "values": [
+            2102,
+            2049,
+            2054
+          ]
+        },
+        "p99": {
+          "median": 2106,
+          "min": 2093,
+          "max": 2153,
+          "values": [
+            2153,
+            2093,
+            2106
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": 1132,
+          "min": 1082,
+          "max": 1475,
+          "values": [
+            1132,
+            1082,
+            1475
+          ]
+        },
+        "p95": {
+          "median": 2105,
+          "min": 2052,
+          "max": 2539,
+          "values": [
+            2105,
+            2052,
+            2539
+          ]
+        },
+        "p99": {
+          "median": 2155,
+          "min": 2097,
+          "max": 2752,
+          "values": [
+            2155,
+            2097,
+            2752
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": 3.518,
+        "min": 3.413,
+        "max": 3.654,
+        "values": [
+          3.518,
+          3.413,
+          3.654
+        ]
+      },
+      "drain_sec": {
+        "median": 1.795,
+        "min": 1.115,
+        "max": 1.897,
+        "values": [
+          1.897,
+          1.795,
+          1.115
+        ]
+      },
+      "polls_per_block": {
+        "median": 20.719101123595507,
+        "min": 20.59550561797753,
+        "max": 20.863636363636363,
+        "values": [
+          20.719101123595507,
+          20.59550561797753,
+          20.863636363636363
+        ]
+      }
+    },
+    {
+      "profile": "avalanche-snow32",
+      "mode": "rtt50",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        2,
+        3
+      ],
+      "complete": true,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1531,
+            "p95": 2415,
+            "p99": 2473
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1609,
+            "p95": 2490,
+            "p99": 2554
+          },
+          "max_block_stall_sec": 2.913,
+          "drain_sec": 2,
+          "polls_per_block": 21.202247191011235
+        },
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1498,
+            "p95": 2410,
+            "p99": 2439
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1554,
+            "p95": 2467,
+            "p99": 2516
+          },
+          "max_block_stall_sec": 2.715,
+          "drain_sec": 1.963,
+          "polls_per_block": 21.61111111111111
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1447,
+            "p95": 2413,
+            "p99": 2486
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1524,
+            "p95": 2471,
+            "p99": 2539
+          },
+          "max_block_stall_sec": 2.698,
+          "drain_sec": 1.937,
+          "polls_per_block": 21.84269662921348
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": 1498,
+          "min": 1447,
+          "max": 1531,
+          "values": [
+            1531,
+            1498,
+            1447
+          ]
+        },
+        "p95": {
+          "median": 2413,
+          "min": 2410,
+          "max": 2415,
+          "values": [
+            2415,
+            2410,
+            2413
+          ]
+        },
+        "p99": {
+          "median": 2473,
+          "min": 2439,
+          "max": 2486,
+          "values": [
+            2473,
+            2439,
+            2486
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": 1554,
+          "min": 1524,
+          "max": 1609,
+          "values": [
+            1609,
+            1554,
+            1524
+          ]
+        },
+        "p95": {
+          "median": 2471,
+          "min": 2467,
+          "max": 2490,
+          "values": [
+            2490,
+            2467,
+            2471
+          ]
+        },
+        "p99": {
+          "median": 2539,
+          "min": 2516,
+          "max": 2554,
+          "values": [
+            2554,
+            2516,
+            2539
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": 2.715,
+        "min": 2.698,
+        "max": 2.913,
+        "values": [
+          2.913,
+          2.715,
+          2.698
+        ]
+      },
+      "drain_sec": {
+        "median": 1.963,
+        "min": 1.937,
+        "max": 2,
+        "values": [
+          2,
+          1.963,
+          1.937
+        ]
+      },
+      "polls_per_block": {
+        "median": 21.61111111111111,
+        "min": 21.202247191011235,
+        "max": 21.84269662921348,
+        "values": [
+          21.202247191011235,
+          21.61111111111111,
+          21.84269662921348
+        ]
+      }
+    },
+    {
+      "profile": "avalanche-snow32",
+      "mode": "slow200",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        2,
+        3
+      ],
+      "complete": true,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1779,
+            "p95": 2789,
+            "p99": 3106
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1792,
+            "p95": 2796,
+            "p99": 3115
+          },
+          "max_block_stall_sec": 3.107,
+          "drain_sec": 1.61,
+          "polls_per_block": 22.775280898876403
+        },
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1737,
+            "p95": 2717,
+            "p99": 3019
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1740,
+            "p95": 2721,
+            "p99": 3022
+          },
+          "max_block_stall_sec": 2.977,
+          "drain_sec": 1.999,
+          "polls_per_block": 23.247191011235955
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1691,
+            "p95": 2667,
+            "p99": 2899
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1856,
+            "p95": 2906,
+            "p99": 3364
+          },
+          "max_block_stall_sec": 3.639,
+          "drain_sec": 2.151,
+          "polls_per_block": 23.137931034482758
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": 1737,
+          "min": 1691,
+          "max": 1779,
+          "values": [
+            1779,
+            1737,
+            1691
+          ]
+        },
+        "p95": {
+          "median": 2717,
+          "min": 2667,
+          "max": 2789,
+          "values": [
+            2789,
+            2717,
+            2667
+          ]
+        },
+        "p99": {
+          "median": 3019,
+          "min": 2899,
+          "max": 3106,
+          "values": [
+            3106,
+            3019,
+            2899
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": 1792,
+          "min": 1740,
+          "max": 1856,
+          "values": [
+            1792,
+            1740,
+            1856
+          ]
+        },
+        "p95": {
+          "median": 2796,
+          "min": 2721,
+          "max": 2906,
+          "values": [
+            2796,
+            2721,
+            2906
+          ]
+        },
+        "p99": {
+          "median": 3115,
+          "min": 3022,
+          "max": 3364,
+          "values": [
+            3115,
+            3022,
+            3364
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": 3.107,
+        "min": 2.977,
+        "max": 3.639,
+        "values": [
+          3.107,
+          2.977,
+          3.639
+        ]
+      },
+      "drain_sec": {
+        "median": 1.999,
+        "min": 1.61,
+        "max": 2.151,
+        "values": [
+          1.61,
+          1.999,
+          2.151
+        ]
+      },
+      "polls_per_block": {
+        "median": 23.137931034482758,
+        "min": 22.775280898876403,
+        "max": 23.247191011235955,
+        "values": [
+          22.775280898876403,
+          23.247191011235955,
+          23.137931034482758
+        ]
+      }
+    },
+    {
+      "profile": "avalanche-snow32",
+      "mode": "kill1",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        2,
+        3
+      ],
+      "complete": true,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1327,
+            "p95": 6957,
+            "p99": 9454
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1331,
+            "p95": 6960,
+            "p99": 9457
+          },
+          "max_block_stall_sec": 9.999,
+          "drain_sec": 1.496,
+          "polls_per_block": 246.46666666666667
+        },
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1236,
+            "p95": 4440,
+            "p99": 8226
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1142,
+            "p95": 4444,
+            "p99": 8498
+          },
+          "max_block_stall_sec": 9.957,
+          "drain_sec": 0.395,
+          "polls_per_block": 174.10526315789474
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1285,
+            "p95": 3836,
+            "p99": 4824
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1288,
+            "p95": 3839,
+            "p99": 4827
+          },
+          "max_block_stall_sec": 5.584,
+          "drain_sec": 0.331,
+          "polls_per_block": 183.9
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": 1285,
+          "min": 1236,
+          "max": 1327,
+          "values": [
+            1327,
+            1236,
+            1285
+          ]
+        },
+        "p95": {
+          "median": 4440,
+          "min": 3836,
+          "max": 6957,
+          "values": [
+            6957,
+            4440,
+            3836
+          ]
+        },
+        "p99": {
+          "median": 8226,
+          "min": 4824,
+          "max": 9454,
+          "values": [
+            9454,
+            8226,
+            4824
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": 1288,
+          "min": 1142,
+          "max": 1331,
+          "values": [
+            1331,
+            1142,
+            1288
+          ]
+        },
+        "p95": {
+          "median": 4444,
+          "min": 3839,
+          "max": 6960,
+          "values": [
+            6960,
+            4444,
+            3839
+          ]
+        },
+        "p99": {
+          "median": 8498,
+          "min": 4827,
+          "max": 9457,
+          "values": [
+            9457,
+            8498,
+            4827
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": 9.957,
+        "min": 5.584,
+        "max": 9.999,
+        "values": [
+          9.999,
+          9.957,
+          5.584
+        ]
+      },
+      "drain_sec": {
+        "median": 0.395,
+        "min": 0.331,
+        "max": 1.496,
+        "values": [
+          1.496,
+          0.395,
+          0.331
+        ]
+      },
+      "polls_per_block": {
+        "median": 183.9,
+        "min": 174.10526315789474,
+        "max": 246.46666666666667,
+        "values": [
+          246.46666666666667,
+          174.10526315789474,
+          183.9
+        ]
+      },
+      "fault_type": "kill1-val4"
+    },
+    {
+      "profile": "avalanche-snow43",
+      "mode": "baseline",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        2,
+        3
+      ],
+      "complete": true,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1072,
+            "p95": 1843,
+            "p99": 1847
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1075,
+            "p95": 1846,
+            "p99": 1850
+          },
+          "max_block_stall_sec": 3.405,
+          "drain_sec": 0,
+          "polls_per_block": 20.640449438202246
+        },
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 976,
+            "p95": 1949,
+            "p99": 1995
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 980,
+            "p95": 1953,
+            "p99": 1997
+          },
+          "max_block_stall_sec": 3.465,
+          "drain_sec": 1.741,
+          "polls_per_block": 20.865168539325843
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 875,
+            "p95": 1840,
+            "p99": 1844
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 879,
+            "p95": 1843,
+            "p99": 1847
+          },
+          "max_block_stall_sec": 3.421,
+          "drain_sec": 0,
+          "polls_per_block": 20.651685393258425
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": 976,
+          "min": 875,
+          "max": 1072,
+          "values": [
+            1072,
+            976,
+            875
+          ]
+        },
+        "p95": {
+          "median": 1843,
+          "min": 1840,
+          "max": 1949,
+          "values": [
+            1843,
+            1949,
+            1840
+          ]
+        },
+        "p99": {
+          "median": 1847,
+          "min": 1844,
+          "max": 1995,
+          "values": [
+            1847,
+            1995,
+            1844
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": 980,
+          "min": 879,
+          "max": 1075,
+          "values": [
+            1075,
+            980,
+            879
+          ]
+        },
+        "p95": {
+          "median": 1846,
+          "min": 1843,
+          "max": 1953,
+          "values": [
+            1846,
+            1953,
+            1843
+          ]
+        },
+        "p99": {
+          "median": 1850,
+          "min": 1847,
+          "max": 1997,
+          "values": [
+            1850,
+            1997,
+            1847
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": 3.421,
+        "min": 3.405,
+        "max": 3.465,
+        "values": [
+          3.405,
+          3.465,
+          3.421
+        ]
+      },
+      "drain_sec": {
+        "median": 0,
+        "min": 0,
+        "max": 1.741,
+        "values": [
+          0,
+          1.741,
+          0
+        ]
+      },
+      "polls_per_block": {
+        "median": 20.651685393258425,
+        "min": 20.640449438202246,
+        "max": 20.865168539325843,
+        "values": [
+          20.640449438202246,
+          20.865168539325843,
+          20.651685393258425
+        ]
+      }
+    },
+    {
+      "profile": "avalanche-snow43",
+      "mode": "rtt50",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        2,
+        3
+      ],
+      "complete": true,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1558,
+            "p95": 2426,
+            "p99": 2475
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1633,
+            "p95": 2503,
+            "p99": 2541
+          },
+          "max_block_stall_sec": 2.9,
+          "drain_sec": 2.039,
+          "polls_per_block": 21.258426966292134
+        },
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1423,
+            "p95": 2359,
+            "p99": 2417
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1102,
+            "p95": 2063,
+            "p99": 2488
+          },
+          "max_block_stall_sec": 2.71,
+          "drain_sec": 0.132,
+          "polls_per_block": 21.855555555555554
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1477,
+            "p95": 2442,
+            "p99": 2509
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1552,
+            "p95": 2513,
+            "p99": 2569
+          },
+          "max_block_stall_sec": 2.714,
+          "drain_sec": 2.044,
+          "polls_per_block": 21.7
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": 1477,
+          "min": 1423,
+          "max": 1558,
+          "values": [
+            1558,
+            1423,
+            1477
+          ]
+        },
+        "p95": {
+          "median": 2426,
+          "min": 2359,
+          "max": 2442,
+          "values": [
+            2426,
+            2359,
+            2442
+          ]
+        },
+        "p99": {
+          "median": 2475,
+          "min": 2417,
+          "max": 2509,
+          "values": [
+            2475,
+            2417,
+            2509
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": 1552,
+          "min": 1102,
+          "max": 1633,
+          "values": [
+            1633,
+            1102,
+            1552
+          ]
+        },
+        "p95": {
+          "median": 2503,
+          "min": 2063,
+          "max": 2513,
+          "values": [
+            2503,
+            2063,
+            2513
+          ]
+        },
+        "p99": {
+          "median": 2541,
+          "min": 2488,
+          "max": 2569,
+          "values": [
+            2541,
+            2488,
+            2569
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": 2.714,
+        "min": 2.71,
+        "max": 2.9,
+        "values": [
+          2.9,
+          2.71,
+          2.714
+        ]
+      },
+      "drain_sec": {
+        "median": 2.039,
+        "min": 0.132,
+        "max": 2.044,
+        "values": [
+          2.039,
+          0.132,
+          2.044
+        ]
+      },
+      "polls_per_block": {
+        "median": 21.7,
+        "min": 21.258426966292134,
+        "max": 21.855555555555554,
+        "values": [
+          21.258426966292134,
+          21.855555555555554,
+          21.7
+        ]
+      }
+    },
+    {
+      "profile": "avalanche-snow43",
+      "mode": "slow200",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        2,
+        3
+      ],
+      "complete": true,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1973,
+            "p95": 2967,
+            "p99": 3194
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1977,
+            "p95": 2980,
+            "p99": 3203
+          },
+          "max_block_stall_sec": 3.118,
+          "drain_sec": 1.846,
+          "polls_per_block": 22.735632183908045
+        },
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1894,
+            "p95": 2860,
+            "p99": 3066
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1897,
+            "p95": 2863,
+            "p99": 3069
+          },
+          "max_block_stall_sec": 2.974,
+          "drain_sec": 2.021,
+          "polls_per_block": 21.831460674157302
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1844,
+            "p95": 2816,
+            "p99": 3170
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1847,
+            "p95": 2818,
+            "p99": 3172
+          },
+          "max_block_stall_sec": 2.978,
+          "drain_sec": 2.072,
+          "polls_per_block": 20.689655172413794
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": 1894,
+          "min": 1844,
+          "max": 1973,
+          "values": [
+            1973,
+            1894,
+            1844
+          ]
+        },
+        "p95": {
+          "median": 2860,
+          "min": 2816,
+          "max": 2967,
+          "values": [
+            2967,
+            2860,
+            2816
+          ]
+        },
+        "p99": {
+          "median": 3170,
+          "min": 3066,
+          "max": 3194,
+          "values": [
+            3194,
+            3066,
+            3170
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": 1897,
+          "min": 1847,
+          "max": 1977,
+          "values": [
+            1977,
+            1897,
+            1847
+          ]
+        },
+        "p95": {
+          "median": 2863,
+          "min": 2818,
+          "max": 2980,
+          "values": [
+            2980,
+            2863,
+            2818
+          ]
+        },
+        "p99": {
+          "median": 3172,
+          "min": 3069,
+          "max": 3203,
+          "values": [
+            3203,
+            3069,
+            3172
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": 2.978,
+        "min": 2.974,
+        "max": 3.118,
+        "values": [
+          3.118,
+          2.974,
+          2.978
+        ]
+      },
+      "drain_sec": {
+        "median": 2.021,
+        "min": 1.846,
+        "max": 2.072,
+        "values": [
+          1.846,
+          2.021,
+          2.072
+        ]
+      },
+      "polls_per_block": {
+        "median": 21.831460674157302,
+        "min": 20.689655172413794,
+        "max": 22.735632183908045,
+        "values": [
+          22.735632183908045,
+          21.831460674157302,
+          20.689655172413794
+        ]
+      }
+    },
+    {
+      "profile": "avalanche-snow43",
+      "mode": "kill1",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        2,
+        3
+      ],
+      "complete": true,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1332,
+            "p95": 8602,
+            "p99": 13247
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1334,
+            "p95": 8605,
+            "p99": 13250
+          },
+          "max_block_stall_sec": 15.577,
+          "drain_sec": 0.126,
+          "polls_per_block": 1821.1176470588234
+        },
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1129,
+            "p95": 7047,
+            "p99": 9466
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1133,
+            "p95": 7048,
+            "p99": 9471
+          },
+          "max_block_stall_sec": 10.027,
+          "drain_sec": 1.395,
+          "polls_per_block": 1242.2
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1182,
+            "p95": 2303,
+            "p99": 4295
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1184,
+            "p95": 2307,
+            "p99": 4298
+          },
+          "max_block_stall_sec": 5.519,
+          "drain_sec": 0,
+          "polls_per_block": 2085.1153846153848
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": 1182,
+          "min": 1129,
+          "max": 1332,
+          "values": [
+            1332,
+            1129,
+            1182
+          ]
+        },
+        "p95": {
+          "median": 7047,
+          "min": 2303,
+          "max": 8602,
+          "values": [
+            8602,
+            7047,
+            2303
+          ]
+        },
+        "p99": {
+          "median": 9466,
+          "min": 4295,
+          "max": 13247,
+          "values": [
+            13247,
+            9466,
+            4295
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": 1184,
+          "min": 1133,
+          "max": 1334,
+          "values": [
+            1334,
+            1133,
+            1184
+          ]
+        },
+        "p95": {
+          "median": 7048,
+          "min": 2307,
+          "max": 8605,
+          "values": [
+            8605,
+            7048,
+            2307
+          ]
+        },
+        "p99": {
+          "median": 9471,
+          "min": 4298,
+          "max": 13250,
+          "values": [
+            13250,
+            9471,
+            4298
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": 10.027,
+        "min": 5.519,
+        "max": 15.577,
+        "values": [
+          15.577,
+          10.027,
+          5.519
+        ]
+      },
+      "drain_sec": {
+        "median": 0.126,
+        "min": 0,
+        "max": 1.395,
+        "values": [
+          0.126,
+          1.395,
+          0
+        ]
+      },
+      "polls_per_block": {
+        "median": 1821.1176470588234,
+        "min": 1242.2,
+        "max": 2085.1153846153848,
+        "values": [
+          1821.1176470588234,
+          1242.2,
+          2085.1153846153848
+        ]
+      },
+      "fault_type": "kill1-val4"
+    },
+    {
+      "profile": "besu-qbft",
+      "mode": "baseline",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        2,
+        3
+      ],
+      "complete": true,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 565,
+            "p95": 1026,
+            "p99": 1030
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 568,
+            "p95": 1030,
+            "p99": 1039
+          },
+          "max_block_stall_sec": 3.021,
+          "drain_sec": 0.772,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 427,
+            "p95": 921,
+            "p99": 922
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 431,
+            "p95": 924,
+            "p99": 928
+          },
+          "max_block_stall_sec": 2.535,
+          "drain_sec": 0.64,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 613,
+            "p95": 871,
+            "p99": 878
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 616,
+            "p95": 875,
+            "p99": 880
+          },
+          "max_block_stall_sec": 2.889,
+          "drain_sec": 0,
+          "polls_per_block": null
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": 565,
+          "min": 427,
+          "max": 613,
+          "values": [
+            565,
+            427,
+            613
+          ]
+        },
+        "p95": {
+          "median": 921,
+          "min": 871,
+          "max": 1026,
+          "values": [
+            1026,
+            921,
+            871
+          ]
+        },
+        "p99": {
+          "median": 922,
+          "min": 878,
+          "max": 1030,
+          "values": [
+            1030,
+            922,
+            878
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": 568,
+          "min": 431,
+          "max": 616,
+          "values": [
+            568,
+            431,
+            616
+          ]
+        },
+        "p95": {
+          "median": 924,
+          "min": 875,
+          "max": 1030,
+          "values": [
+            1030,
+            924,
+            875
+          ]
+        },
+        "p99": {
+          "median": 928,
+          "min": 880,
+          "max": 1039,
+          "values": [
+            1039,
+            928,
+            880
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": 2.889,
+        "min": 2.535,
+        "max": 3.021,
+        "values": [
+          3.021,
+          2.535,
+          2.889
+        ]
+      },
+      "drain_sec": {
+        "median": 0.64,
+        "min": 0,
+        "max": 0.772,
+        "values": [
+          0.772,
+          0.64,
+          0
+        ]
+      },
+      "polls_per_block": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": [
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "profile": "besu-qbft",
+      "mode": "rtt50",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        2,
+        3
+      ],
+      "complete": true,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 688,
+            "p95": 1197,
+            "p99": 1225
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 716,
+            "p95": 1225,
+            "p99": 1254
+          },
+          "max_block_stall_sec": 3.381,
+          "drain_sec": 0,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 687,
+            "p95": 1146,
+            "p99": 1170
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 716,
+            "p95": 1199,
+            "p99": 1202
+          },
+          "max_block_stall_sec": 3.4,
+          "drain_sec": 0.946,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 711,
+            "p95": 1145,
+            "p99": 3367
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 949,
+            "p95": 1685,
+            "p99": 3478
+          },
+          "max_block_stall_sec": 5.415,
+          "drain_sec": 0.983,
+          "polls_per_block": null
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": 688,
+          "min": 687,
+          "max": 711,
+          "values": [
+            688,
+            687,
+            711
+          ]
+        },
+        "p95": {
+          "median": 1146,
+          "min": 1145,
+          "max": 1197,
+          "values": [
+            1197,
+            1146,
+            1145
+          ]
+        },
+        "p99": {
+          "median": 1225,
+          "min": 1170,
+          "max": 3367,
+          "values": [
+            1225,
+            1170,
+            3367
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": 716,
+          "min": 716,
+          "max": 949,
+          "values": [
+            716,
+            716,
+            949
+          ]
+        },
+        "p95": {
+          "median": 1225,
+          "min": 1199,
+          "max": 1685,
+          "values": [
+            1225,
+            1199,
+            1685
+          ]
+        },
+        "p99": {
+          "median": 1254,
+          "min": 1202,
+          "max": 3478,
+          "values": [
+            1254,
+            1202,
+            3478
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": 3.4,
+        "min": 3.381,
+        "max": 5.415,
+        "values": [
+          3.381,
+          3.4,
+          5.415
+        ]
+      },
+      "drain_sec": {
+        "median": 0.946,
+        "min": 0,
+        "max": 0.983,
+        "values": [
+          0,
+          0.946,
+          0.983
+        ]
+      },
+      "polls_per_block": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": [
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "profile": "besu-qbft",
+      "mode": "slow200",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        2,
+        3
+      ],
+      "complete": true,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 613,
+            "p95": 1072,
+            "p99": 1121
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 616,
+            "p95": 1075,
+            "p99": 1123
+          },
+          "max_block_stall_sec": 4.296,
+          "drain_sec": 0.623,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 613,
+            "p95": 1073,
+            "p99": 1126
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 616,
+            "p95": 1076,
+            "p99": 1129
+          },
+          "max_block_stall_sec": 4.208,
+          "drain_sec": 0,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 565,
+            "p95": 1022,
+            "p99": 1086
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 568,
+            "p95": 1026,
+            "p99": 1089
+          },
+          "max_block_stall_sec": 4.264,
+          "drain_sec": 0.826,
+          "polls_per_block": null
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": 613,
+          "min": 565,
+          "max": 613,
+          "values": [
+            613,
+            613,
+            565
+          ]
+        },
+        "p95": {
+          "median": 1072,
+          "min": 1022,
+          "max": 1073,
+          "values": [
+            1072,
+            1073,
+            1022
+          ]
+        },
+        "p99": {
+          "median": 1121,
+          "min": 1086,
+          "max": 1126,
+          "values": [
+            1121,
+            1126,
+            1086
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": 616,
+          "min": 568,
+          "max": 616,
+          "values": [
+            616,
+            616,
+            568
+          ]
+        },
+        "p95": {
+          "median": 1075,
+          "min": 1026,
+          "max": 1076,
+          "values": [
+            1075,
+            1076,
+            1026
+          ]
+        },
+        "p99": {
+          "median": 1123,
+          "min": 1089,
+          "max": 1129,
+          "values": [
+            1123,
+            1129,
+            1089
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": 4.264,
+        "min": 4.208,
+        "max": 4.296,
+        "values": [
+          4.296,
+          4.208,
+          4.264
+        ]
+      },
+      "drain_sec": {
+        "median": 0.623,
+        "min": 0,
+        "max": 0.826,
+        "values": [
+          0.623,
+          0,
+          0.826
+        ]
+      },
+      "polls_per_block": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": [
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "profile": "besu-qbft",
+      "mode": "kill1",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        2,
+        3
+      ],
+      "complete": true,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 616,
+            "p95": 4122,
+            "p99": 4890
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 619,
+            "p95": 4124,
+            "p99": 4893
+          },
+          "max_block_stall_sec": 6.295,
+          "drain_sec": 0,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 718,
+            "p95": 4032,
+            "p99": 4995
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 721,
+            "p95": 4035,
+            "p99": 5000
+          },
+          "max_block_stall_sec": 6.287,
+          "drain_sec": 0.722,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 768,
+            "p95": 4037,
+            "p99": 5039
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 771,
+            "p95": 4040,
+            "p99": 5041
+          },
+          "max_block_stall_sec": 6.294,
+          "drain_sec": 0.031,
+          "polls_per_block": null
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": 718,
+          "min": 616,
+          "max": 768,
+          "values": [
+            616,
+            718,
+            768
+          ]
+        },
+        "p95": {
+          "median": 4037,
+          "min": 4032,
+          "max": 4122,
+          "values": [
+            4122,
+            4032,
+            4037
+          ]
+        },
+        "p99": {
+          "median": 4995,
+          "min": 4890,
+          "max": 5039,
+          "values": [
+            4890,
+            4995,
+            5039
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": 721,
+          "min": 619,
+          "max": 771,
+          "values": [
+            619,
+            721,
+            771
+          ]
+        },
+        "p95": {
+          "median": 4040,
+          "min": 4035,
+          "max": 4124,
+          "values": [
+            4124,
+            4035,
+            4040
+          ]
+        },
+        "p99": {
+          "median": 5000,
+          "min": 4893,
+          "max": 5041,
+          "values": [
+            4893,
+            5000,
+            5041
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": 6.294,
+        "min": 6.287,
+        "max": 6.295,
+        "values": [
+          6.295,
+          6.287,
+          6.294
+        ]
+      },
+      "drain_sec": {
+        "median": 0.031,
+        "min": 0,
+        "max": 0.722,
+        "values": [
+          0,
+          0.722,
+          0.031
+        ]
+      },
+      "polls_per_block": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": [
+          null,
+          null,
+          null
+        ]
+      },
+      "fault_type": "kill1-val4"
+    },
+    {
+      "profile": "fabric-raft",
+      "mode": "baseline",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        2,
+        3
+      ],
+      "complete": true,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1014,
+            "p95": 2012,
+            "p99": 2016
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1023,
+            "p95": 2021,
+            "p99": 2026
+          },
+          "max_block_stall_sec": 4.03,
+          "drain_sec": 1.516,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1014,
+            "p95": 2012,
+            "p99": 2016
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1022,
+            "p95": 2022,
+            "p99": 2026
+          },
+          "max_block_stall_sec": 4.028,
+          "drain_sec": 1.019,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1013,
+            "p95": 2012,
+            "p99": 2016
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1022,
+            "p95": 2021,
+            "p99": 2025
+          },
+          "max_block_stall_sec": 4.029,
+          "drain_sec": 0.019,
+          "polls_per_block": null
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": 1014,
+          "min": 1013,
+          "max": 1014,
+          "values": [
+            1014,
+            1014,
+            1013
+          ]
+        },
+        "p95": {
+          "median": 2012,
+          "min": 2012,
+          "max": 2012,
+          "values": [
+            2012,
+            2012,
+            2012
+          ]
+        },
+        "p99": {
+          "median": 2016,
+          "min": 2016,
+          "max": 2016,
+          "values": [
+            2016,
+            2016,
+            2016
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": 1022,
+          "min": 1022,
+          "max": 1023,
+          "values": [
+            1023,
+            1022,
+            1022
+          ]
+        },
+        "p95": {
+          "median": 2021,
+          "min": 2021,
+          "max": 2022,
+          "values": [
+            2021,
+            2022,
+            2021
+          ]
+        },
+        "p99": {
+          "median": 2026,
+          "min": 2025,
+          "max": 2026,
+          "values": [
+            2026,
+            2026,
+            2025
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": 4.029,
+        "min": 4.028,
+        "max": 4.03,
+        "values": [
+          4.03,
+          4.028,
+          4.029
+        ]
+      },
+      "drain_sec": {
+        "median": 1.019,
+        "min": 0.019,
+        "max": 1.516,
+        "values": [
+          1.516,
+          1.019,
+          0.019
+        ]
+      },
+      "polls_per_block": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": [
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "profile": "fabric-raft",
+      "mode": "rtt50",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        2,
+        3
+      ],
+      "complete": false,
+      "repeats": [
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1215,
+            "p95": 2213,
+            "p99": 2217
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1224,
+            "p95": 2222,
+            "p99": 2226
+          },
+          "max_block_stall_sec": 4.034,
+          "drain_sec": 0.668,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1215,
+            "p95": 2214,
+            "p99": 2217
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1224,
+            "p95": 2223,
+            "p99": 2226
+          },
+          "max_block_stall_sec": 4.034,
+          "drain_sec": 0.479,
+          "polls_per_block": null
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": [
+            1215,
+            1215
+          ]
+        },
+        "p95": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": [
+            2213,
+            2214
+          ]
+        },
+        "p99": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": [
+            2217,
+            2217
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": [
+            1224,
+            1224
+          ]
+        },
+        "p95": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": [
+            2222,
+            2223
+          ]
+        },
+        "p99": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": [
+            2226,
+            2226
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": [
+          4.034,
+          4.034
+        ]
+      },
+      "drain_sec": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": [
+          0.668,
+          0.479
+        ]
+      },
+      "polls_per_block": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": [
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "profile": "fabric-raft",
+      "mode": "slow200",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        2,
+        3
+      ],
+      "complete": true,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1212,
+            "p95": 2018,
+            "p99": 2215
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1220,
+            "p95": 2026,
+            "p99": 2225
+          },
+          "max_block_stall_sec": 4.029,
+          "drain_sec": 1.468,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1211,
+            "p95": 2015,
+            "p99": 2213
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1220,
+            "p95": 2024,
+            "p99": 2223
+          },
+          "max_block_stall_sec": 4.03,
+          "drain_sec": 1.519,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 1211,
+            "p95": 2017,
+            "p99": 2215
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 1220,
+            "p95": 2025,
+            "p99": 2223
+          },
+          "max_block_stall_sec": 4.028,
+          "drain_sec": 1.718,
+          "polls_per_block": null
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": 1211,
+          "min": 1211,
+          "max": 1212,
+          "values": [
+            1212,
+            1211,
+            1211
+          ]
+        },
+        "p95": {
+          "median": 2017,
+          "min": 2015,
+          "max": 2018,
+          "values": [
+            2018,
+            2015,
+            2017
+          ]
+        },
+        "p99": {
+          "median": 2215,
+          "min": 2213,
+          "max": 2215,
+          "values": [
+            2215,
+            2213,
+            2215
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": 1220,
+          "min": 1220,
+          "max": 1220,
+          "values": [
+            1220,
+            1220,
+            1220
+          ]
+        },
+        "p95": {
+          "median": 2025,
+          "min": 2024,
+          "max": 2026,
+          "values": [
+            2026,
+            2024,
+            2025
+          ]
+        },
+        "p99": {
+          "median": 2223,
+          "min": 2223,
+          "max": 2225,
+          "values": [
+            2225,
+            2223,
+            2223
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": 4.029,
+        "min": 4.028,
+        "max": 4.03,
+        "values": [
+          4.029,
+          4.03,
+          4.028
+        ]
+      },
+      "drain_sec": {
+        "median": 1.519,
+        "min": 1.468,
+        "max": 1.718,
+        "values": [
+          1.468,
+          1.519,
+          1.718
+        ]
+      },
+      "polls_per_block": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": [
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "profile": "fabric-raft",
+      "mode": "kill1",
+      "expected_repeats": 3,
+      "valid_repeats": [],
+      "complete": false,
+      "repeats": [],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": []
+        },
+        "p95": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": []
+        },
+        "p99": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": []
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": []
+        },
+        "p95": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": []
+        },
+        "p99": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": []
+        }
+      },
+      "max_block_stall_sec": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": []
+      },
+      "drain_sec": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": []
+      },
+      "polls_per_block": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": []
+      },
+      "fault_type": "kill1-leader"
+    },
+    {
+      "profile": "fabric-smartbft",
+      "mode": "baseline",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        2,
+        3
+      ],
+      "complete": true,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 111,
+            "p95": 201,
+            "p99": 207
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 120,
+            "p95": 210,
+            "p99": 216
+          },
+          "max_block_stall_sec": 2.019,
+          "drain_sec": 0,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 109,
+            "p95": 200,
+            "p99": 210
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 117,
+            "p95": 208,
+            "p99": 218
+          },
+          "max_block_stall_sec": 3.091,
+          "drain_sec": 0,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 111,
+            "p95": 200,
+            "p99": 210
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 120,
+            "p95": 210,
+            "p99": 220
+          },
+          "max_block_stall_sec": 3.091,
+          "drain_sec": 0,
+          "polls_per_block": null
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": 111,
+          "min": 109,
+          "max": 111,
+          "values": [
+            111,
+            109,
+            111
+          ]
+        },
+        "p95": {
+          "median": 200,
+          "min": 200,
+          "max": 201,
+          "values": [
+            201,
+            200,
+            200
+          ]
+        },
+        "p99": {
+          "median": 210,
+          "min": 207,
+          "max": 210,
+          "values": [
+            207,
+            210,
+            210
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": 120,
+          "min": 117,
+          "max": 120,
+          "values": [
+            120,
+            117,
+            120
+          ]
+        },
+        "p95": {
+          "median": 210,
+          "min": 208,
+          "max": 210,
+          "values": [
+            210,
+            208,
+            210
+          ]
+        },
+        "p99": {
+          "median": 218,
+          "min": 216,
+          "max": 220,
+          "values": [
+            216,
+            218,
+            220
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": 3.091,
+        "min": 2.019,
+        "max": 3.091,
+        "values": [
+          2.019,
+          3.091,
+          3.091
+        ]
+      },
+      "drain_sec": {
+        "median": 0,
+        "min": 0,
+        "max": 0,
+        "values": [
+          0,
+          0,
+          0
+        ]
+      },
+      "polls_per_block": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": [
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "profile": "fabric-smartbft",
+      "mode": "rtt50",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        3
+      ],
+      "complete": false,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 250,
+            "p95": 377,
+            "p99": 388
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 259,
+            "p95": 387,
+            "p99": 397
+          },
+          "max_block_stall_sec": 3.09,
+          "drain_sec": 0.053,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 250,
+            "p95": 377,
+            "p99": 388
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 261,
+            "p95": 387,
+            "p99": 398
+          },
+          "max_block_stall_sec": 3.019,
+          "drain_sec": 0.006,
+          "polls_per_block": null
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": [
+            250,
+            250
+          ]
+        },
+        "p95": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": [
+            377,
+            377
+          ]
+        },
+        "p99": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": [
+            388,
+            388
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": [
+            259,
+            261
+          ]
+        },
+        "p95": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": [
+            387,
+            387
+          ]
+        },
+        "p99": {
+          "median": null,
+          "min": null,
+          "max": null,
+          "values": [
+            397,
+            398
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": [
+          3.09,
+          3.019
+        ]
+      },
+      "drain_sec": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": [
+          0.053,
+          0.006
+        ]
+      },
+      "polls_per_block": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": [
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "profile": "fabric-smartbft",
+      "mode": "slow200",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        2,
+        3
+      ],
+      "complete": true,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 107,
+            "p95": 198,
+            "p99": 208
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 116,
+            "p95": 206,
+            "p99": 216
+          },
+          "max_block_stall_sec": 2.017,
+          "drain_sec": 0,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 109,
+            "p95": 198,
+            "p99": 208
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 118,
+            "p95": 207,
+            "p99": 217
+          },
+          "max_block_stall_sec": 2.019,
+          "drain_sec": 0,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 111,
+            "p95": 203,
+            "p99": 209
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 120,
+            "p95": 212,
+            "p99": 219
+          },
+          "max_block_stall_sec": 3.119,
+          "drain_sec": 0,
+          "polls_per_block": null
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": 109,
+          "min": 107,
+          "max": 111,
+          "values": [
+            107,
+            109,
+            111
+          ]
+        },
+        "p95": {
+          "median": 198,
+          "min": 198,
+          "max": 203,
+          "values": [
+            198,
+            198,
+            203
+          ]
+        },
+        "p99": {
+          "median": 208,
+          "min": 208,
+          "max": 209,
+          "values": [
+            208,
+            208,
+            209
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": 118,
+          "min": 116,
+          "max": 120,
+          "values": [
+            116,
+            118,
+            120
+          ]
+        },
+        "p95": {
+          "median": 207,
+          "min": 206,
+          "max": 212,
+          "values": [
+            206,
+            207,
+            212
+          ]
+        },
+        "p99": {
+          "median": 217,
+          "min": 216,
+          "max": 219,
+          "values": [
+            216,
+            217,
+            219
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": 2.019,
+        "min": 2.017,
+        "max": 3.119,
+        "values": [
+          2.017,
+          2.019,
+          3.119
+        ]
+      },
+      "drain_sec": {
+        "median": 0,
+        "min": 0,
+        "max": 0,
+        "values": [
+          0,
+          0,
+          0
+        ]
+      },
+      "polls_per_block": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": [
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    {
+      "profile": "fabric-smartbft",
+      "mode": "kill1",
+      "expected_repeats": 3,
+      "valid_repeats": [
+        1,
+        2,
+        3
+      ],
+      "complete": true,
+      "repeats": [
+        {
+          "repeat": 1,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 115,
+            "p95": 205,
+            "p99": 350
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 123,
+            "p95": 213,
+            "p99": 359
+          },
+          "max_block_stall_sec": 2.022,
+          "drain_sec": 0,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 2,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 115,
+            "p95": 205,
+            "p99": 793
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 123,
+            "p95": 213,
+            "p99": 802
+          },
+          "max_block_stall_sec": 2.087,
+          "drain_sec": 0,
+          "polls_per_block": null
+        },
+        {
+          "repeat": 3,
+          "valid": true,
+          "stage_status": "ok",
+          "latency_submit_to_observe_ms": {
+            "p50": 111,
+            "p95": 202,
+            "p99": 814
+          },
+          "latency_schedule_to_observe_ms": {
+            "p50": 119,
+            "p95": 211,
+            "p99": 822
+          },
+          "max_block_stall_sec": 2.017,
+          "drain_sec": 0,
+          "polls_per_block": null
+        }
+      ],
+      "submit_to_observe_ms": {
+        "p50": {
+          "median": 115,
+          "min": 111,
+          "max": 115,
+          "values": [
+            115,
+            115,
+            111
+          ]
+        },
+        "p95": {
+          "median": 205,
+          "min": 202,
+          "max": 205,
+          "values": [
+            205,
+            205,
+            202
+          ]
+        },
+        "p99": {
+          "median": 793,
+          "min": 350,
+          "max": 814,
+          "values": [
+            350,
+            793,
+            814
+          ]
+        }
+      },
+      "schedule_to_observe_ms": {
+        "p50": {
+          "median": 123,
+          "min": 119,
+          "max": 123,
+          "values": [
+            123,
+            123,
+            119
+          ]
+        },
+        "p95": {
+          "median": 213,
+          "min": 211,
+          "max": 213,
+          "values": [
+            213,
+            213,
+            211
+          ]
+        },
+        "p99": {
+          "median": 802,
+          "min": 359,
+          "max": 822,
+          "values": [
+            359,
+            802,
+            822
+          ]
+        }
+      },
+      "max_block_stall_sec": {
+        "median": 2.022,
+        "min": 2.017,
+        "max": 2.087,
+        "values": [
+          2.022,
+          2.087,
+          2.017
+        ]
+      },
+      "drain_sec": {
+        "median": 0,
+        "min": 0,
+        "max": 0,
+        "values": [
+          0,
+          0,
+          0
+        ]
+      },
+      "polls_per_block": {
+        "median": null,
+        "min": null,
+        "max": null,
+        "values": [
+          null,
+          null,
+          null
+        ]
+      },
+      "fault_type": "kill1-leader"
+    }
+  ],
+  "profiles": {
+    "avalanche-snow32": {
+      "modes": {
+        "baseline": {
+          "pair_index": 0,
+          "complete": true,
+          "valid_repeats": [
+            1,
+            2,
+            3
+          ]
+        },
+        "kill1": {
+          "pair_index": 3,
+          "complete": true,
+          "valid_repeats": [
+            1,
+            2,
+            3
+          ]
+        },
+        "rtt50": {
+          "pair_index": 1,
+          "complete": true,
+          "valid_repeats": [
+            1,
+            2,
+            3
+          ]
+        },
+        "slow200": {
+          "pair_index": 2,
+          "complete": true,
+          "valid_repeats": [
+            1,
+            2,
+            3
+          ]
+        }
+      }
+    },
+    "avalanche-snow43": {
+      "modes": {
+        "baseline": {
+          "pair_index": 4,
+          "complete": true,
+          "valid_repeats": [
+            1,
+            2,
+            3
+          ]
+        },
+        "kill1": {
+          "pair_index": 7,
+          "complete": true,
+          "valid_repeats": [
+            1,
+            2,
+            3
+          ]
+        },
+        "rtt50": {
+          "pair_index": 5,
+          "complete": true,
+          "valid_repeats": [
+            1,
+            2,
+            3
+          ]
+        },
+        "slow200": {
+          "pair_index": 6,
+          "complete": true,
+          "valid_repeats": [
+            1,
+            2,
+            3
+          ]
+        }
+      }
+    },
+    "besu-qbft": {
+      "modes": {
+        "baseline": {
+          "pair_index": 8,
+          "complete": true,
+          "valid_repeats": [
+            1,
+            2,
+            3
+          ]
+        },
+        "kill1": {
+          "pair_index": 11,
+          "complete": true,
+          "valid_repeats": [
+            1,
+            2,
+            3
+          ]
+        },
+        "rtt50": {
+          "pair_index": 9,
+          "complete": true,
+          "valid_repeats": [
+            1,
+            2,
+            3
+          ]
+        },
+        "slow200": {
+          "pair_index": 10,
+          "complete": true,
+          "valid_repeats": [
+            1,
+            2,
+            3
+          ]
+        }
+      }
+    },
+    "fabric-raft": {
+      "modes": {
+        "baseline": {
+          "pair_index": 12,
+          "complete": true,
+          "valid_repeats": [
+            1,
+            2,
+            3
+          ]
+        },
+        "kill1": {
+          "pair_index": 15,
+          "complete": false,
+          "valid_repeats": null
+        },
+        "rtt50": {
+          "pair_index": 13,
+          "complete": false,
+          "valid_repeats": [
+            2,
+            3
+          ]
+        },
+        "slow200": {
+          "pair_index": 14,
+          "complete": true,
+          "valid_repeats": [
+            1,
+            2,
+            3
+          ]
+        }
+      }
+    },
+    "fabric-smartbft": {
+      "modes": {
+        "baseline": {
+          "pair_index": 16,
+          "complete": true,
+          "valid_repeats": [
+            1,
+            2,
+            3
+          ]
+        },
+        "kill1": {
+          "pair_index": 19,
+          "complete": true,
+          "valid_repeats": [
+            1,
+            2,
+            3
+          ]
+        },
+        "rtt50": {
+          "pair_index": 17,
+          "complete": false,
+          "valid_repeats": [
+            1,
+            3
+          ]
+        },
+        "slow200": {
+          "pair_index": 18,
+          "complete": true,
+          "valid_repeats": [
+            1,
+            2,
+            3
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,52 @@
+{
+  "schema_version": "v1",
+  "profile": "besu",
+  "mode": "kill1",
+  "repeat": 2,
+  "valid": true,
+  "invalid_reasons": [],
+  "expected_actions": 720,
+  "unique_submitted": 720,
+  "applied": 720,
+  "rejected": 0,
+  "invalid_mvcc": 0,
+  "timeouts": 0,
+  "errors": 0,
+  "latency_submit_to_observe_ms": {
+    "p50": 718,
+    "p95": 4032,
+    "p99": 4995
+  },
+  "latency_schedule_to_observe_ms": {
+    "p50": 721,
+    "p95": 4035,
+    "p99": 5000
+  },
+  "max_block_stall_sec": 6.287,
+  "drain_sec": 0.722,
+  "drain_cutoff_sec": 180,
+  "window_breakdown": {
+    "fault": {
+      "applied": 241,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 0,
+      "errors": 0
+    },
+    "post": {
+      "applied": 238,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 0,
+      "errors": 0
+    },
+    "pre": {
+      "applied": 241,
+      "rejected": 0,
+      "invalid_mvcc": 0,
+      "timeouts": 0,
+      "errors": 0
+    }
+  },
+  "polls_per_block": null
+}

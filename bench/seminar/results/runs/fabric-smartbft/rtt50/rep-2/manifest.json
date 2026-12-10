@@ -1,0 +1,41 @@
+{
+  "schema_version": "v1",
+  "profile": "fabric-smartbft",
+  "mode": "rtt50",
+  "repeat": 2,
+  "preset": "full",
+  "trace_sha256": "1894bfa42f0cbbf3266db2ba51d7f58e160357a0c5ca46cd0e59e4df47c77710",
+  "warmup_sha256": "8f6b27c23d15a4dd94103cb02de517514c94b37ab4978e0d4822a80c4404ba49",
+  "expected_timed_actions": 720,
+  "actions_per_tx": 1,
+  "trace_start_ts_ms": null,
+  "stage_status": "failed_preflight",
+  "stage_reason": "fabric_runner_failed_before_trace_start_rc=1",
+  "fault": {
+    "fault_type": "rtt50",
+    "target_node": "",
+    "target_role": "orderer",
+    "signal_ts_ms": 0,
+    "actual_stop_ts_ms": null,
+    "observed_loss_ts_ms": null,
+    "actual_start_ts_ms": null,
+    "resync_ts_ms": null,
+    "overlap_tx_count": null,
+    "netem_rtt_before_ms": 0,
+    "netem_rtt_during_ms": 50,
+    "netem_rtt_after_ms": 0
+  },
+  "platform_meta": {
+    "fabric_version": "3.1.5",
+    "consensus": "BFT",
+    "channel_id": "warehouse",
+    "chaincode": "seminar",
+    "endorsement_policy": "OutOf(3, 'Org1MSP.peer', 'Org2MSP.peer', 'Org3MSP.peer', 'Org4MSP.peer')",
+    "gateway": "github.com/hyperledger/fabric-gateway v1.10.1",
+    "runner": "fabric-gateway-go",
+    "actions_per_tx": "1",
+    "fault_semantics": "egress_delay_ms=25 targets=orderer1,orderer2,orderer3,orderer4 expected_rtt_added_ms=50",
+    "teardown_ok": "true",
+    "project": "seminar-fabric-smartbft-rtt50"
+  }
+}

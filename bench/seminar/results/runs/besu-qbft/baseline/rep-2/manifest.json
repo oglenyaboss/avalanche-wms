@@ -1,0 +1,29 @@
+{
+  "schema_version": "v1",
+  "profile": "besu",
+  "mode": "baseline",
+  "repeat": 2,
+  "preset": "full",
+  "trace_sha256": "1894bfa42f0cbbf3266db2ba51d7f58e160357a0c5ca46cd0e59e4df47c77710",
+  "warmup_sha256": "8f6b27c23d15a4dd94103cb02de517514c94b37ab4978e0d4822a80c4404ba49",
+  "expected_timed_actions": 720,
+  "actions_per_tx": 1,
+  "trace_start_ts_ms": 1796882233370,
+  "stage_status": "ok",
+  "stage_reason": "",
+  "fault": null,
+  "platform_meta": {
+    "chain_id": "31337",
+    "registry_address": "0xf0C80e590330Ea72Cbf67A37B0371b9249CB457C",
+    "wms_address": "0x859FB20beE7Ee5e99237cC094b265415ced8B04A",
+    "validators": "0x0d3aa0f195dfbcfa8b0e298a331086298625bef8,0x1298a1228823ca3d0e07bf0d510083eaf6446875,0x169ada25de4d1d857a7d20922c48e832567be1a3,0x9c9f354e8deded87588fd0a7d39374941cf643fb",
+    "validator_count": "4",
+    "p256_native_1item_gas": "108785",
+    "p256_raw_valid_result": "0x0000000000000000000000000000000000000000000000000000000000000001",
+    "p256_raw_invalid_result": "0x",
+    "besu_image": "hyperledger/besu:26.11.3",
+    "teardown_ok": "true",
+    "project": "besu-baseline",
+    "rpc_url": "http://127.0.0.1:35130"
+  }
+}

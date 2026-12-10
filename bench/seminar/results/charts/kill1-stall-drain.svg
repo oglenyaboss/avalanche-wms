@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540" role="img">
+<rect x="0" y="0" width="100%" height="100%" fill="#ffffff"/>
+<text x="78" y="28" font-family="sans-serif" font-size="17" font-weight="bold" fill="#111827">kill1: max block stall and drain by platform</text>
+<line x1="78" y1="462" x2="932" y2="462" stroke="#374151" stroke-width="1"/>
+<line x1="78" y1="54" x2="78" y2="462" stroke="#374151" stroke-width="1"/>
+<line x1="78" y1="462" x2="932" y2="462" stroke="#e5e7eb" stroke-width="1"/>
+<text x="70" y="466" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">0</text>
+<line x1="78" y1="360" x2="932" y2="360" stroke="#e5e7eb" stroke-width="1"/>
+<text x="70" y="364" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">2.51</text>
+<line x1="78" y1="258" x2="932" y2="258" stroke="#e5e7eb" stroke-width="1"/>
+<text x="70" y="262" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">5.01</text>
+<line x1="78" y1="156" x2="932" y2="156" stroke="#e5e7eb" stroke-width="1"/>
+<text x="70" y="160" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">7.52</text>
+<line x1="78" y1="54" x2="932" y2="54" stroke="#e5e7eb" stroke-width="1"/>
+<text x="70" y="58" font-family="sans-serif" font-size="11" fill="#374151" text-anchor="end">10.027</text>
+<text x="505" y="528" font-family="sans-serif" font-size="12" fill="#111827" text-anchor="middle">platform (fault type)</text>
+<text x="18" y="258" font-family="sans-serif" font-size="12" fill="#111827" text-anchor="middle" transform="rotate(-90 18 258)">seconds</text>
+<rect x="116.4" y="56.848309564176674" width="44" height="405.1516904358233" fill="#2563eb"/>
+<text x="138.4" y="52.848309564176674" font-family="sans-serif" font-size="10" fill="#111827" text-anchor="middle">9.957</text>
+<rect x="166.4" y="445.92739603071703" width="44" height="16.072603969282966" fill="#dc2626"/>
+<text x="188.4" y="441.92739603071703" font-family="sans-serif" font-size="10" fill="#111827" text-anchor="middle">0.395</text>
+<text x="163.4" y="492" font-family="sans-serif" font-size="10" fill="#374151" text-anchor="middle" transform="rotate(-25 163.4 492)">avalanche-snow32 (kill1-val4)</text>
+<rect x="287.20000000000005" y="54" width="44" height="408" fill="#2563eb"/>
+<text x="309.20000000000005" y="50" font-family="sans-serif" font-size="10" fill="#111827" text-anchor="middle">10.027</text>
+<rect x="337.20000000000005" y="456.8730427844819" width="44" height="5.126957215518075" fill="#dc2626"/>
+<text x="359.20000000000005" y="452.8730427844819" font-family="sans-serif" font-size="10" fill="#111827" text-anchor="middle">0.126</text>
+<text x="334.20000000000005" y="492" font-family="sans-serif" font-size="10" fill="#374151" text-anchor="middle" transform="rotate(-25 334.20000000000005 492)">avalanche-snow43 (kill1-val4)</text>
+<rect x="458" y="205.89628004388155" width="44" height="256.1037199561184" fill="#2563eb"/>
+<text x="480" y="201.89628004388155" font-family="sans-serif" font-size="10" fill="#111827" text-anchor="middle">6.294</text>
+<rect x="508" y="460.73860576443604" width="44" height="1.2613942355639551" fill="#dc2626"/>
+<text x="530" y="456.73860576443604" font-family="sans-serif" font-size="10" fill="#111827" text-anchor="middle">0.031</text>
+<text x="505" y="492" font-family="sans-serif" font-size="10" fill="#374151" text-anchor="middle" transform="rotate(-25 505 492)">besu-qbft (kill1-val4)</text>
+<rect x="631.8000000000001" y="426" width="88" height="36" fill="none" stroke="#9ca3af" stroke-width="1" stroke-dasharray="4,3"/>
+<text x="675.8000000000001" y="418" font-family="sans-serif" font-size="11" fill="#6b7280" text-anchor="middle">no valid data</text>
+<text x="675.8000000000001" y="492" font-family="sans-serif" font-size="10" fill="#374151" text-anchor="middle" transform="rotate(-25 675.8000000000001 492)">fabric-raft (kill1-leader)</text>
+<rect x="799.6" y="379.7245437319238" width="44" height="82.2754562680762" fill="#2563eb"/>
+<text x="821.6" y="375.7245437319238" font-family="sans-serif" font-size="10" fill="#111827" text-anchor="middle">2.022</text>
+<rect x="849.6" y="462" width="44" height="0" fill="#dc2626"/>
+<text x="871.6" y="458" font-family="sans-serif" font-size="10" fill="#111827" text-anchor="middle">0</text>
+<text x="846.6" y="492" font-family="sans-serif" font-size="10" fill="#374151" text-anchor="middle" transform="rotate(-25 846.6 492)">fabric-smartbft (kill1-leader)</text>
+<rect x="90" y="72" width="14" height="10" fill="#2563eb"/>
+<text x="110" y="81" font-family="sans-serif" font-size="12" fill="#111827">max_block_stall_sec median</text>
+<rect x="90" y="92" width="14" height="10" fill="#dc2626"/>
+<text x="110" y="101" font-family="sans-serif" font-size="12" fill="#111827">drain_sec median</text>
+</svg>
