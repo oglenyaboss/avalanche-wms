@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Generate a 4-validator Besu QBFT network (keys, extraData, static nodes,
-# genesis) into bench/seminar/.runtime/<project>/.
-# usage: gen-network.sh <trace_dir> [runtime_dir]
+# Generate a QBFT validator network (keys, extraData, static nodes,
+# genesis, validator-map.json and compose.generated.yaml) into
+# bench/seminar/.runtime/<project>/.
+# usage: gen-network.sh <trace_dir> [runtime_dir] [--nodes 4|7|10]
 #   trace_dir   directory with bootstrap.json (owner_address is prefunded)
 #   runtime_dir default: <besu>/../.runtime/<SEMINAR_PROJECT>
+#   --nodes     validator count (default 4; also SEMINAR_BESU_NODES)
 # env: SEMINAR_PROJECT (default seminar-besu), SEMINAR_CHAIN_ID (default 31337),
 #      BESU_IMAGE (default hyperledger/besu:26.11.3)
 # All Docker work goes through scripts/docker-lease.sh once, unless the caller
@@ -46,12 +48,29 @@ maybe_reexec_under_lease() {
         bash "$SCRIPT_DIR/gen-network.sh" "$@"
 }
 
-TRACE_DIR_ARG="${1:-}"
-RUNTIME_ARG="${2:-}"
-if [ -z "$TRACE_DIR_ARG" ]; then
-    echo "usage: gen-network.sh <trace_dir> [runtime_dir]" >&2
+NODES="${SEMINAR_BESU_NODES:-4}"
+POSITIONAL=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --nodes)
+            [ "$#" -ge 2 ] || { echo "gen-network: --nodes requires a value" >&2; exit 2; }
+            NODES="$2"; shift 2 ;;
+        --nodes=*) NODES="${1#--nodes=}"; shift ;;
+        -h|--help) echo "usage: gen-network.sh <trace_dir> [runtime_dir] [--nodes 4|7|10]" >&2; exit 2 ;;
+        --*) echo "gen-network: unknown flag $1" >&2; exit 2 ;;
+        *) POSITIONAL+=("$1"); shift ;;
+    esac
+done
+case "$NODES" in
+    4|7|10) ;;
+    *) echo "gen-network: --nodes must be 4|7|10, got $NODES" >&2; exit 2 ;;
+esac
+if [ "${#POSITIONAL[@]}" -lt 1 ] || [ "${#POSITIONAL[@]}" -gt 2 ]; then
+    echo "usage: gen-network.sh <trace_dir> [runtime_dir] [--nodes 4|7|10]" >&2
     exit 2
 fi
+TRACE_DIR_ARG="${POSITIONAL[0]}"
+RUNTIME_ARG="${POSITIONAL[1]:-}"
 TRACE_DIR="$(abs_path "$TRACE_DIR_ARG")"
 if [ -n "$RUNTIME_ARG" ]; then
     RUNTIME_DIR="$(abs_path "$RUNTIME_ARG")"
@@ -59,7 +78,7 @@ else
     RUNTIME_DIR="$(abs_path "$SEMINAR_DIR/.runtime/$PROJECT")"
 fi
 
-maybe_reexec_under_lease "$TRACE_DIR" "$RUNTIME_DIR"
+maybe_reexec_under_lease "$TRACE_DIR" "$RUNTIME_DIR" --nodes "$NODES"
 
 [ -f "$TRACE_DIR/bootstrap.json" ] || { echo "gen-network: bootstrap.json not found in $TRACE_DIR" >&2; exit 1; }
 OWNER_ADDRESS="$(jq -r '.owner_address // empty' "$TRACE_DIR/bootstrap.json")"
@@ -76,7 +95,7 @@ chmod 700 "$RUNTIME_DIR" 2>/dev/null || true
 # --- validator keys (never committed: .runtime is git-ignored) --------------
 PUBKEYS_FILE="$RUNTIME_DIR/pubkeys.txt"
 : >"$PUBKEYS_FILE"
-for i in 1 2 3 4; do
+for i in $(seq 1 "$NODES"); do
     dir="$RUNTIME_DIR/val$i"
     mkdir -p "$dir"
     chmod 700 "$dir"
@@ -160,11 +179,11 @@ print(prefix)
 PYEOF
 )" || { echo "gen-network: subnet selection failed" >&2; exit 1; }
 printf '%s\n' "$IP_PREFIX" >"$RUNTIME_DIR/subnet.txt"
-echo "gen-network: bench subnet prefix=$IP_PREFIX (validators .11-.14)"
+echo "gen-network: bench subnet prefix=$IP_PREFIX (validators .11-.$((10 + NODES)))"
 
 # --- validator addresses: keccak256(pubkey)[12:] (pure-python keccak) -------
 ADDRESSES_FILE="$RUNTIME_DIR/validators.txt"
-python3 - "$PUBKEYS_FILE" "$ADDRESSES_FILE" <<'PY'
+python3 - "$PUBKEYS_FILE" "$ADDRESSES_FILE" "$NODES" <<'PY'
 import sys
 RC=[0x0000000000000001,0x0000000000008082,0x800000000000808A,0x8000000080008000,0x000000000000808B,0x0000000080000001,0x8000000080008081,0x8000000000008009,0x000000000000008A,0x0000000000000088,0x0000000080008009,0x000000008000000A,0x000000008000808B,0x800000000000008B,0x8000000000008089,0x8000000000008003,0x8000000000008002,0x8000000000000080,0x000000000000800A,0x800000008000000A,0x8000000080008081,0x8000000000008080,0x0000000080000001,0x8000000080008008]
 R=[0,1,62,28,27,36,44,6,55,20,3,10,43,25,39,41,45,15,21,8,18,2,61,56,14]
@@ -195,13 +214,13 @@ def keccak256(data):
     return b"".join(a[i].to_bytes(8,"little") for i in range(4))[:32]
 assert keccak256(b"").hex()=="c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470", "keccak self-test failed"
 pubs=[l.strip() for l in open(sys.argv[1]) if l.strip()]
-assert len(pubs)==4, pubs
+assert len(pubs)==int(sys.argv[3]), pubs
 addrs=[]
 for p in pubs:
     raw=bytes.fromhex(p)
     assert len(raw)==64
     addrs.append("0x"+keccak256(raw)[-20:].hex())
-assert len(set(addrs))==4, addrs
+assert len(set(addrs))==int(sys.argv[3]), addrs
 with open(sys.argv[2],"w") as f:
     f.write("\n".join(addrs)+"\n")
 PY
@@ -275,15 +294,116 @@ with open(sys.argv[1], "w") as f:
     json.dump(genesis, f, indent=2); f.write("\n")
 PY
 
-python3 - "$RUNTIME_DIR/meta.json" "$PROJECT" "$CHAIN_ID" "$OWNER_LC" "$ADDRESSES_FILE" "$RUNTIME_DIR" "$IP_PREFIX" <<'PY'
+python3 - "$RUNTIME_DIR/meta.json" "$PROJECT" "$CHAIN_ID" "$OWNER_LC" "$ADDRESSES_FILE" "$RUNTIME_DIR" "$IP_PREFIX" "$NODES" <<'PY'
 import json, sys
 addrs=[l.strip() for l in open(sys.argv[5]) if l.strip()]
 meta={"project":sys.argv[2],"chain_id":int(sys.argv[3]),"owner_address":sys.argv[4],
-      "validators":addrs,"runtime_dir":sys.argv[6],"besu_image":"hyperledger/besu:26.11.3",
+      "validators":addrs,"node_count":int(sys.argv[8]),"runtime_dir":sys.argv[6],"besu_image":"hyperledger/besu:26.11.3",
       "besu_ip_prefix":sys.argv[7]}
 with open(sys.argv[1],"w") as f:
     json.dump(meta,f,indent=2); f.write("\n")
 PY
+
+# --- validator-map.json: the single identity source for run.sh gates -------
+python3 - "$RUNTIME_DIR/validator-map.json" "$ADDRESSES_FILE" "$IP_PREFIX" "$PROJECT" "$NODES" <<'PY'
+import json, sys
+out, prefix, project, n = sys.argv[1], sys.argv[3], sys.argv[4], int(sys.argv[5])
+addrs=[l.strip() for l in open(sys.argv[2]) if l.strip()]
+assert len(addrs)==n and len(set(addrs))==n, addrs
+vals=[]
+for i, addr in enumerate(addrs, start=1):
+    vals.append({
+        "id": "val%d" % i,
+        "index": i,
+        "service": "val%d" % i,
+        "container": "%s-val%d" % (project, i),
+        "address": addr,
+        "ip": "%s.%d" % (prefix, 10 + i),
+    })
+doc={"project": project, "node_count": n, "ip_prefix": prefix, "validators": vals}
+with open(out,"w") as f:
+    json.dump(doc,f,indent=2); f.write("\n")
+PY
+[ -s "$RUNTIME_DIR/validator-map.json" ] || { echo "gen-network: validator-map.json generation failed" >&2; exit 1; }
+
+# --- compose.generated.yaml: absolute runtime paths, dynamic RPC ports,
+# capped JVM heap on every validator, netem sidecars under the profile -----
+python3 - "$RUNTIME_DIR/compose.generated.yaml" "$RUNTIME_DIR" "$IP_PREFIX" "$PROJECT" "$NODES" "$BESU_IMAGE" "$CHAIN_ID" <<'PY'
+import sys
+out, runtime, prefix, project, n, image, chain_id = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), sys.argv[6], sys.argv[7])
+lines = []
+lines.append("# Generated by gen-network.sh --nodes %d; do not edit." % n)
+lines.append("services:")
+for i in range(1, n + 1):
+    lines.append("  val%d:" % i)
+    lines.append("    image: %s" % image)
+    lines.append("    container_name: %s-val%d" % (project, i))
+    lines.append("    hostname: val%d" % i)
+    lines.append("    ports:")
+    lines.append('      - "127.0.0.1::8545"')
+    lines.append("    environment:")
+    lines.append('      JAVA_OPTS: "-Xms256m -Xmx768m"')
+    lines.append("    labels:")
+    lines.append('      seminar.bench: "true"')
+    lines.append('      seminar.project: "%s"' % project)
+    lines.append("    networks:")
+    lines.append("      bench:")
+    lines.append("        ipv4_address: %s.%d" % (prefix, 10 + i))
+    lines.append("    volumes:")
+    lines.append("      - val%d-data:/data" % i)
+    lines.append("      - %s/genesis.json:/genesis/genesis.json:ro" % runtime)
+    lines.append("      - %s/static-nodes.json:/genesis/static-nodes.json:ro" % runtime)
+    lines.append("      - %s/val%d:/keys/val%d:ro" % (runtime, i, i))
+    lines.append("    command:")
+    for arg in (
+        "--data-path=/data",
+        "--node-private-key-file=/keys/val%d/key" % i,
+        "--genesis-file=/genesis/genesis.json",
+        "--static-nodes-file=/genesis/static-nodes.json",
+        "--network-id=%s" % chain_id,
+        "--min-gas-price=0",
+        "--rpc-http-enabled",
+        "--rpc-http-host=0.0.0.0",
+        "--rpc-http-port=8545",
+        "--rpc-http-api=ETH,NET,WEB3,QBFT,ADMIN,MINER",
+        "--host-allowlist=*",
+        "--p2p-port=30303",
+    ):
+        lines.append("      - %s" % arg)
+for i in range(1, n + 1):
+    lines.append("  val%d-netem:" % i)
+    lines.append('    profiles: ["netem"]')
+    lines.append("    image: alpine:3.21")
+    lines.append("    container_name: %s-val%d-netem" % (project, i))
+    lines.append('    network_mode: "service:val%d"' % i)
+    lines.append('    cap_add: ["NET_ADMIN"]')
+    lines.append("    depends_on:")
+    lines.append("      - val%d" % i)
+    lines.append("    labels:")
+    lines.append('      seminar.bench: "true"')
+    lines.append('      seminar.project: "%s"' % project)
+    lines.append('    command: ["sh", "-c", "apk add --no-cache iproute2 iputils >/dev/null 2>&1 && sleep infinity"]')
+lines.append("volumes:")
+for i in range(1, n + 1):
+    lines.append("  val%d-data:" % i)
+    lines.append("    name: %s-val%d-data" % (project, i))
+    lines.append("    labels:")
+    lines.append('      seminar.bench: "true"')
+    lines.append('      seminar.project: "%s"' % project)
+lines.append("networks:")
+lines.append("  bench:")
+lines.append("    name: %s-net" % project)
+lines.append("    labels:")
+lines.append('      seminar.bench: "true"')
+lines.append('      seminar.project: "%s"' % project)
+lines.append("    ipam:")
+lines.append("      config:")
+lines.append("        - subnet: %s.0/24" % prefix)
+with open(out, "w") as f:
+    f.write("\n".join(lines) + "\n")
+PY
+[ -s "$RUNTIME_DIR/compose.generated.yaml" ] || { echo "gen-network: compose.generated.yaml generation failed" >&2; exit 1; }
 
 echo "gen-network: project=$PROJECT chain_id=$CHAIN_ID runtime=$RUNTIME_DIR"
 echo "gen-network: owner=$OWNER_LC"
