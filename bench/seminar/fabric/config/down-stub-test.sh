@@ -14,7 +14,7 @@ export STUB_LOG="$TMP/docker-calls.log"
 export STUB_COMPOSE_DOWN_RC="${STUB_COMPOSE_DOWN_RC:-0}"
 export STUB_NETWORK_RM_RC="${STUB_NETWORK_RM_RC:-0}"
 export STUB_STATE="$TMP/stub-state"
-mkdir -p "$STUB_STATE/present" "$STUB_STATE/pull_fail" "$STUB_STATE/pull_flaky"
+mkdir -p "$STUB_STATE/present" "$STUB_STATE/pull_fail"
 : > "$STUB_LOG"
 
 cat > "$TMP/bin/docker" <<'EOF'
@@ -35,15 +35,8 @@ case "$1 $2" in
     "pull"* )
         img="$2"
         if [ -e "$STUB_STATE/pull_fail/$(san_img "$img")" ]; then
+            echo "failed to do request: Head https://registry-1.docker.io/v2/hyperledger/fabric-peer/manifests/3.1.5: EOF" >&2
             exit 1
-        fi
-        flaky="$STUB_STATE/pull_flaky/$(san_img "$img")"
-        if [ -f "$flaky" ]; then
-            n="$(cat "$flaky")"
-            if [ "$n" -gt 0 ] 2>/dev/null; then
-                echo $((n - 1)) > "$flaky"
-                exit 1
-            fi
         fi
         mkdir -p "$STUB_STATE/present"
         : > "$STUB_STATE/present/$(san_img "$img")"
@@ -134,11 +127,11 @@ echo "PASS F20: non-fixed FABRIC_CHANNEL_ID rejected rc=3 before docker"
 
 # ---------------------------------------------------------------- pull images (R1)
 # Stub-state helpers: presence files model the local image cache; pull_fail
-# models a registry outage (e.g. EOF); pull_flaky/<img> = remaining failures.
+# models a registry outage (e.g. EOF).
 san_img() { printf '%s' "$1" | tr '/:' '__'; }
 clear_pull_state() {
     rm -rf "$STUB_STATE"
-    mkdir -p "$STUB_STATE/present" "$STUB_STATE/pull_fail" "$STUB_STATE/pull_flaky"
+    mkdir -p "$STUB_STATE/present" "$STUB_STATE/pull_fail"
 }
 mark_present() { mkdir -p "$STUB_STATE/present"; : > "$STUB_STATE/present/$(san_img "$1")"; }
 mark_absent() { rm -f "$STUB_STATE/present/$(san_img "$1")"; }
@@ -148,7 +141,7 @@ count_pulls() { grep -c '^docker pull ' "$STUB_LOG" || true; }
 PEER_IMG="hyperledger/fabric-peer:3.1.5"
 ORDERER_IMG="hyperledger/fabric-orderer:3.1.5"
 CCENV_IMG="hyperledger/fabric-ccenv:3.1.5"
-FABRIC_PULL_ATTEMPTS=2 FABRIC_PULL_BACKOFF_SEC=0 FABRIC_NETEM=0
+FABRIC_NETEM=0
 
 # Warm cache + registry unavailable -> zero pulls, IDs logged, rc 0.
 clear_pull_state
@@ -186,25 +179,17 @@ grep -q "^docker pull example.com/custom-ccenv:9.9$" "$STUB_LOG" || fail "custom
 grep -q "image example.com/custom-ccenv:9.9 id=sha256:stub-" "$TMP/pull-ccenv.log" || fail "custom ccenv ID not logged"
 echo "PASS R1c: FABRIC_CCENV_IMAGE tag preserved"
 
-# Cold + pull failure -> nonzero (bounded retries), still preflight error.
+# Cold + pull failure -> nonzero after exactly ONE pull; log names the
+# failing image + operation and retains the simulated registry EOF cause.
 clear_pull_state
 mark_pull_fail "$PEER_IMG"
 : > "$STUB_LOG"
 _fabric_pull_images 2>"$TMP/pull-fail.log"; rc=$?
 [ "$rc" -ne 0 ] || fail "cold pull failure must return nonzero"
-[ "$(count_pulls)" = "2" ] || fail "cold pull must be bounded to FABRIC_PULL_ATTEMPTS=2 pulls, got $(count_pulls) log=$(cat "$STUB_LOG")"
-echo "PASS R1d: absent image + pull failure stays an error (bounded)"
-
-# Transient pull failure within budget -> retries and verifies.
-clear_pull_state
-mark_present "$ORDERER_IMG"; mark_present "$CCENV_IMG"
-mkdir -p "$STUB_STATE/pull_flaky"
-echo 1 > "$STUB_STATE/pull_flaky/$(san_img "$PEER_IMG")"
-: > "$STUB_LOG"
-FABRIC_PULL_ATTEMPTS=3 _fabric_pull_images 2>"$TMP/pull-flaky.log"; rc=$?
-[ "$rc" -eq 0 ] || fail "transient pull failure must recover within budget, got rc=$rc"
-[ "$(count_pulls)" = "2" ] || fail "transient peer pull must take exactly 2 attempts (retry once), pulls=$(count_pulls) log=$(cat "$STUB_LOG")"
-echo "PASS R1e: transient pull failure recovers within bounded retry"
+[ "$(count_pulls)" = "1" ] || fail "cold pull must be exactly one pull, got $(count_pulls) log=$(cat "$STUB_LOG")"
+grep -q "image pull failed image=${PEER_IMG}" "$TMP/pull-fail.log" || fail "pull failure log must name failing image + operation: $(cat "$TMP/pull-fail.log")"
+grep -q "EOF" "$TMP/pull-fail.log" || fail "pull failure log must retain registry EOF cause: $(cat "$TMP/pull-fail.log")"
+echo "PASS R1d: absent image + pull failure -> one pull, image/operation + EOF logged, rc nonzero"
 
 # Netem image build stays conditional (unchanged behavior).
 clear_pull_state
@@ -221,6 +206,6 @@ if grep -q '^docker build ' "$STUB_LOG"; then
     fail "netem present must not rebuild, log=$(cat "$STUB_LOG")"
 fi
 FABRIC_NETEM=0
-echo "PASS R1f: netem build only when image absent (unchanged)"
+echo "PASS R1e: netem build only when image absent (unchanged)"
 
 echo "ALL PASS"

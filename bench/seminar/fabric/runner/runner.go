@@ -21,9 +21,9 @@ import (
 const ActionsPerTx = 1
 
 const (
-	DefaultPreBroadcastRetryAttempts = 5
-	DefaultPreBroadcastRetryBackoff  = 200 * time.Millisecond
-	preBroadcastBackoffMax           = 2 * time.Second
+	preBroadcastRetryAttempts = 5
+	preBroadcastRetryBackoff  = 200 * time.Millisecond
+	preBroadcastBackoffMax    = 2 * time.Second
 )
 
 const discoveryPolicyMessage = "no combination of peers can be derived which satisfy the endorsement policy"
@@ -46,14 +46,12 @@ const (
 )
 
 type Config struct {
-	TraceDir                  string
-	OutDir                    string
-	SubmitTimeout             time.Duration
-	DrainTimeout              time.Duration
-	DurationMs                int64
-	PreBroadcastRetryAttempts int
-	PreBroadcastRetryBackoff  time.Duration
-	Now                       func() time.Time
+	TraceDir      string
+	OutDir        string
+	SubmitTimeout time.Duration
+	DrainTimeout  time.Duration
+	DurationMs    int64
+	Now           func() time.Time
 }
 
 type TraceStart struct {
@@ -167,8 +165,8 @@ func isPreBroadcastDiscoveryError(err error) bool {
 	if st == nil || st.Code() != codes.FailedPrecondition {
 		return false
 	}
-	return strings.Contains(st.Message(), discoveryPolicyMessage) ||
-		strings.Contains(ee.Error(), discoveryPolicyMessage)
+	msg := st.Message()
+	return msg == discoveryPolicyMessage || strings.HasPrefix(msg, discoveryPolicyMessage+":")
 }
 
 func preBroadcastBackoff(base time.Duration, attempt int) time.Duration {
@@ -247,12 +245,6 @@ func (c *Config) normalize() {
 	}
 	if c.DrainTimeout <= 0 {
 		c.DrainTimeout = DefaultDrainTimeout
-	}
-	if c.PreBroadcastRetryAttempts <= 0 {
-		c.PreBroadcastRetryAttempts = DefaultPreBroadcastRetryAttempts
-	}
-	if c.PreBroadcastRetryBackoff <= 0 {
-		c.PreBroadcastRetryBackoff = DefaultPreBroadcastRetryBackoff
 	}
 	if c.Now == nil {
 		c.Now = time.Now
@@ -596,10 +588,10 @@ func (r *runner) run(ctx context.Context) error {
 		if err == nil {
 			break
 		}
-		if attempt >= r.cfg.PreBroadcastRetryAttempts || !isPreBroadcastDiscoveryError(err) {
+		if attempt >= preBroadcastRetryAttempts || !isPreBroadcastDiscoveryError(err) {
 			break
 		}
-		if !waitPreBroadcastRetry(bootCtx, preBroadcastBackoff(r.cfg.PreBroadcastRetryBackoff, attempt)) {
+		if !waitPreBroadcastRetry(bootCtx, preBroadcastBackoff(preBroadcastRetryBackoff, attempt)) {
 			break
 		}
 	}
@@ -765,6 +757,11 @@ func (r *runner) runWarmupAction(ctx context.Context, reg *outcomeRegistry, pa p
 		}
 	}
 	reg.markDispatching(action.ActionID)
+	// One drain deadline per warmup action, created after dependency
+	// resolution and shared by every attempt and backoff wait: an action
+	// that expires during backoff never gets a fresh budget or a retry.
+	txCtx, cancel := context.WithTimeout(ctx, r.cfg.DrainTimeout)
+	defer cancel()
 	var res TxResult
 	var err error
 	for attempt := 1; ; attempt++ {
@@ -773,16 +770,14 @@ func (r *runner) runWarmupAction(ctx context.Context, reg *outcomeRegistry, pa p
 			broadcastFired = true
 			reg.recordBroadcast(action.ActionID, "", 0)(txID, ts)
 		}
-		txCtx, cancel := context.WithTimeout(ctx, r.cfg.DrainTimeout)
 		res, err = r.fc.SubmitAction(txCtx, pa.raw, cb)
-		cancel()
 		if err == nil || broadcastFired || res.Broadcast {
 			break
 		}
-		if attempt >= r.cfg.PreBroadcastRetryAttempts || !isPreBroadcastDiscoveryError(err) {
+		if attempt >= preBroadcastRetryAttempts || !isPreBroadcastDiscoveryError(err) {
 			break
 		}
-		if !waitPreBroadcastRetry(ctx, preBroadcastBackoff(r.cfg.PreBroadcastRetryBackoff, attempt)) {
+		if !waitPreBroadcastRetry(txCtx, preBroadcastBackoff(preBroadcastRetryBackoff, attempt)) {
 			break
 		}
 	}

@@ -25,7 +25,9 @@ import (
 	"time"
 
 	client "github.com/hyperledger/fabric-gateway/pkg/client"
+	gateway "github.com/hyperledger/fabric-protos-go-apiv2/gateway"
 	"github.com/hyperledger/fabric-protos-go-apiv2/peer"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -48,6 +50,51 @@ func captureRealEndorseError(t *testing.T, code codes.Code, msg string) error {
 	var ee *client.EndorseError
 	if !errors.As(err, &ee) {
 		t.Fatalf("stub endorse failure is %T (%v), want *client.EndorseError in chain", err, err)
+	}
+	return err
+}
+
+type errInvokeConn struct {
+	grpc.ClientConnInterface
+	err error
+}
+
+func (c errInvokeConn) Invoke(ctx context.Context, method string, in, out any, opts ...grpc.CallOption) error {
+	return c.err
+}
+
+// captureRealEndorseErrorDetailOnly produces a genuine SDK *client.EndorseError
+// whose top-level status message is unrelated while an SDK ErrorDetail quotes
+// the discovery phrase. The formatted EndorseError.Error() therefore contains
+// the phrase only in its Details section; classification must reject it.
+func captureRealEndorseErrorDetailOnly(t *testing.T, topMsg string) error {
+	t.Helper()
+	st, err := status.New(codes.FailedPrecondition, topMsg).WithDetails(
+		&gateway.ErrorDetail{Message: "prior diagnostic: " + discoveryPolicyText})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw, err := client.Connect(fakeID{},
+		client.WithClientConnection(errInvokeConn{err: st.Err()}),
+		client.WithSign(func([]byte) ([]byte, error) { return []byte("s"), nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	g := &gatewayFabricClient{
+		contract:      gw.GetNetwork("warehouse").GetContract("seminar"),
+		submitTimeout: time.Second,
+	}
+	_, err = g.SubmitAction(context.Background(), "{}", nil)
+	if err == nil {
+		t.Fatal("detail-only stub failure produced no error")
+	}
+	var ee *client.EndorseError
+	if !errors.As(err, &ee) {
+		t.Fatalf("detail-only failure is %T (%v), want *client.EndorseError in chain", err, err)
+	}
+	if !strings.Contains(ee.Error(), discoveryPolicyText) {
+		t.Fatalf("precondition: formatted EndorseError %q must quote the phrase in details", ee.Error())
 	}
 	return err
 }
@@ -92,6 +139,14 @@ func TestPreBroadcastDiscoveryClassification(t *testing.T) {
 		want bool
 	}{
 		{"real EndorseError FailedPrecondition exact discovery text", discoveryErr, true},
+		{"real EndorseError archived shape (discovery text + colon suffix)",
+			captureRealEndorseError(t, codes.FailedPrecondition, discoveryPolicyText+": no peer combination can satisfy the endorsement policy"), true},
+		{"real EndorseError discovery phrase only in SDK detail (different top-level message)",
+			captureRealEndorseErrorDetailOnly(t, "permanent endorsement failure"), false},
+		{"real EndorseError FailedPrecondition discovery text with junk prefix",
+			captureRealEndorseError(t, codes.FailedPrecondition, "prefix "+discoveryPolicyText), false},
+		{"real EndorseError FailedPrecondition discovery text with trailing junk (no colon)",
+			captureRealEndorseError(t, codes.FailedPrecondition, discoveryPolicyText+" trailing junk"), false},
 		{"real EndorseError FailedPrecondition other text",
 			captureRealEndorseError(t, codes.FailedPrecondition, "some other precondition failure"), false},
 		{"real EndorseError Unavailable exact discovery text",
@@ -196,13 +251,12 @@ func (f *preBroadcastClient) counts(actionID string) (submits, broadcasts int) {
 }
 
 func retryTestConfig(traceDir, outDir string) Config {
+	// Production retry budget/backoff throughout: no test-only overrides.
 	return Config{
-		TraceDir:                  traceDir,
-		OutDir:                    outDir,
-		SubmitTimeout:             5 * time.Second,
-		DrainTimeout:              5 * time.Second,
-		PreBroadcastRetryAttempts: 5,
-		PreBroadcastRetryBackoff:  time.Millisecond,
+		TraceDir:      traceDir,
+		OutDir:        outDir,
+		SubmitTimeout: 5 * time.Second,
+		DrainTimeout:  5 * time.Second,
 	}
 }
 
@@ -275,17 +329,15 @@ func TestBootstrapDiscoveryPersistentTerminatesBounded(t *testing.T) {
 	discoveryErr := captureRealEndorseError(t, codes.FailedPrecondition, discoveryPolicyText)
 	fake := &preBroadcastClient{outDir: outDir,
 		bootstrapErrs: []error{discoveryErr, discoveryErr, discoveryErr, discoveryErr, discoveryErr, discoveryErr}}
-	cfg := retryTestConfig(traceDir, outDir)
-	cfg.PreBroadcastRetryAttempts = 3
-	err := Run(context.Background(), cfg, fake)
+	err := Run(context.Background(), retryTestConfig(traceDir, outDir), fake)
 	if err == nil {
 		t.Fatal("Run must fail when discovery error persists past the retry budget")
 	}
 	fake.mu.Lock()
 	n := fake.bootstrapN
 	fake.mu.Unlock()
-	if n != 3 {
-		t.Fatalf("BootstrapKeys calls=%d want exactly 3 (bounded attempts)", n)
+	if n != preBroadcastRetryAttempts {
+		t.Fatalf("BootstrapKeys calls=%d want exactly %d (production attempt budget)", n, preBroadcastRetryAttempts)
 	}
 	assertNoMarker(t, outDir)
 }
@@ -309,6 +361,31 @@ func TestWarmupDiscoveryEndorseErrorRetriedWithoutBroadcast(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(outDir, "trace-start.json")); err != nil {
 		t.Fatalf("trace-start.json missing after warmup recovery: %v", err)
 	}
+}
+
+// F1: one drain deadline per warmup action spans the backoff waits and
+// every attempt. With a 20ms drain budget the production backoff (200ms)
+// cannot elapse before expiry: exactly one submit, phase preserved, no marker.
+func TestWarmupDeadlineExpiresDuringBackoffNoMarker(t *testing.T) {
+	dir := t.TempDir()
+	traceDir, outDir := filepath.Join(dir, "trace"), filepath.Join(dir, "out")
+	writeTestTrace(t, traceDir)
+	discoveryErr := captureRealEndorseError(t, codes.FailedPrecondition, discoveryPolicyText)
+	fake := &preBroadcastClient{outDir: outDir, submitErrs: map[string][]error{"w1": {discoveryErr}}}
+	cfg := retryTestConfig(traceDir, outDir)
+	cfg.DrainTimeout = 20 * time.Millisecond
+	err := Run(context.Background(), cfg, fake)
+	if err == nil {
+		t.Fatal("Run must fail when the warmup deadline expires during backoff")
+	}
+	submits, _ := fake.counts("w1")
+	if submits != 1 {
+		t.Fatalf("warmup w1 submits=%d want exactly 1 (deadline expired before retry)", submits)
+	}
+	if !strings.Contains(err.Error(), "warmup seq=1 w1") || !strings.Contains(err.Error(), `error_code="endorse_error"`) {
+		t.Fatalf("warmup error %q must preserve seq/action and endorse phase code", err)
+	}
+	assertNoMarker(t, outDir)
 }
 
 func TestWarmupDiscoveryErrorAfterBroadcastNotRetried(t *testing.T) {

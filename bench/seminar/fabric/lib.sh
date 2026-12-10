@@ -122,23 +122,15 @@ _fabric_ensure_image() {
     local image="$1" id=""
     id="$(_fabric_image_id "$image")" || id=""
     if [ -z "$id" ]; then
-        local attempts="${FABRIC_PULL_ATTEMPTS:-3}" backoff="${FABRIC_PULL_BACKOFF_SEC:-2}"
-        case "$attempts" in ''|*[!0-9]*) attempts=3 ;; esac
-        [ "$attempts" -ge 1 ] || attempts=1
-        case "$backoff" in ''|*[!0-9]*) backoff=2 ;; esac
-        local attempt=1 waited=0
-        while :; do
-            if docker pull "$image" >/dev/null 2>&1; then
-                break
-            fi
-            [ "$attempt" -lt "$attempts" ] || return 1
-            [ $((waited + backoff)) -lt "${FABRIC_WAIT_TIMEOUT:-300}" ] || return 1
-            sleep "$backoff"
-            waited=$((waited + backoff))
-            attempt=$((attempt + 1))
-        done
-        id="$(_fabric_image_id "$image")" || return 1
-        [ -n "$id" ] || return 1
+        if ! docker pull "$image"; then
+            _fabric_log "image pull failed image=${image}"
+            return 1
+        fi
+        id="$(_fabric_image_id "$image")" || id=""
+        if [ -z "$id" ]; then
+            _fabric_log "image inspect-after-pull failed image=${image}"
+            return 1
+        fi
     fi
     _fabric_log "image ${image} id=${id}"
 }
