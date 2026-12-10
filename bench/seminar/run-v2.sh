@@ -323,7 +323,16 @@ for var in ("TMPDIR", "GOTMPDIR"):
     if not val:
         continue
     cand = os.path.realpath(val)
-    if any(under(cand, t) or under(t, cand) for t in protected + [out, arch]):
+    # Protected trees: both ancestry directions (a temp root that is
+    # an ancestor of v1 would put temp writes inside the v1 tree's
+    # parent chain / alongside it, and vice versa).
+    if any(under(cand, t) or under(t, cand) for t in protected):
+        print(f"run-v2: refusing {var}={val!r}: overlaps protected/owned path (either ancestry direction)", file=sys.stderr)
+        sys.exit(1)
+    # Owned roots: only equality/descendant (temp writes actually
+    # landing inside out/archive). A temp dir that is merely a parent
+    # of out/archive does not put temporary writes inside either.
+    if any(under(cand, t) for t in (out, arch)):
         print(f"run-v2: refusing {var}={val!r}: overlaps protected/owned path (either ancestry direction)", file=sys.stderr)
         sys.exit(1)
 PY
@@ -1071,7 +1080,7 @@ PY
 
 global_docker_check() {
     local bin="${SEMINAR_V2_DOCKER_BIN:-docker}" out
-    if ! out="$(timeout 10 "$bin" ps -aq --filter label=seminar.bench=true 2>/dev/null)"; then
+    if ! out="$(timeout --foreground -k 1 10 "$bin" ps -aq --filter label=seminar.bench=true 2>/dev/null)"; then
         echo "run-v2: global docker check failed: 'docker ps' query error; cannot prove a clean host" >&2
         return 1
     fi
@@ -1080,7 +1089,7 @@ global_docker_check() {
         printf '%s\n' "$out" >&2
         return 1
     fi
-    if ! out="$(timeout 10 "$bin" network ls -q --filter label=seminar.bench=true 2>/dev/null)"; then
+    if ! out="$(timeout --foreground -k 1 10 "$bin" network ls -q --filter label=seminar.bench=true 2>/dev/null)"; then
         echo "run-v2: global docker check failed: 'docker network ls' query error; cannot prove a clean host" >&2
         return 1
     fi
@@ -1089,7 +1098,7 @@ global_docker_check() {
         printf '%s\n' "$out" >&2
         return 1
     fi
-    if ! out="$(timeout 10 "$bin" volume ls -q --filter label=seminar.bench=true 2>/dev/null)"; then
+    if ! out="$(timeout --foreground -k 1 10 "$bin" volume ls -q --filter label=seminar.bench=true 2>/dev/null)"; then
         echo "run-v2: global docker check failed: 'docker volume ls' query error; cannot prove a clean host" >&2
         return 1
     fi
@@ -1135,26 +1144,26 @@ cleanup_project_inner() {
     # leftover makes this return nonzero (propagated by cleanup_project).
     local proj="$1" ids id start=$SECONDS
     local bin="${SEMINAR_V2_DOCKER_BIN:-docker}"
-    ids="$(timeout 5 "$bin" ps -aq --filter label=seminar.bench=true --filter "label=seminar.project=$proj" 2>/dev/null)" || return 1
+    ids="$(timeout --foreground -k 1 5 "$bin" ps -aq --filter label=seminar.bench=true --filter "label=seminar.project=$proj" 2>/dev/null)" || return 1
     for id in $ids; do
         [ $((SECONDS - start)) -lt 25 ] || break
-        timeout 5 "$bin" rm -f "$id" >/dev/null 2>&1 || true
+        timeout --foreground -k 1 5 "$bin" rm -f "$id" >/dev/null 2>&1 || true
     done
-    ids="$(timeout 5 "$bin" network ls -q --filter label=seminar.bench=true --filter "label=seminar.project=$proj" 2>/dev/null)" || return 1
+    ids="$(timeout --foreground -k 1 5 "$bin" network ls -q --filter label=seminar.bench=true --filter "label=seminar.project=$proj" 2>/dev/null)" || return 1
     for id in $ids; do
         [ $((SECONDS - start)) -lt 25 ] || break
-        timeout 5 "$bin" network rm "$id" >/dev/null 2>&1 || true
+        timeout --foreground -k 1 5 "$bin" network rm "$id" >/dev/null 2>&1 || true
     done
-    ids="$(timeout 5 "$bin" volume ls -q --filter label=seminar.bench=true --filter "label=seminar.project=$proj" 2>/dev/null)" || return 1
+    ids="$(timeout --foreground -k 1 5 "$bin" volume ls -q --filter label=seminar.bench=true --filter "label=seminar.project=$proj" 2>/dev/null)" || return 1
     for id in $ids; do
         [ $((SECONDS - start)) -lt 25 ] || break
-        timeout 5 "$bin" volume rm -f "$id" >/dev/null 2>&1 || true
+        timeout --foreground -k 1 5 "$bin" volume rm -f "$id" >/dev/null 2>&1 || true
     done
-    ids="$(timeout 5 "$bin" ps -aq --filter label=seminar.bench=true --filter "label=seminar.project=$proj" 2>/dev/null)" || return 1
+    ids="$(timeout --foreground -k 1 5 "$bin" ps -aq --filter label=seminar.bench=true --filter "label=seminar.project=$proj" 2>/dev/null)" || return 1
     [ -z "$ids" ] || { echo "run-v2: cleanup verify failed: containers remain for project $proj: $ids" >&2; return 1; }
-    ids="$(timeout 5 "$bin" network ls -q --filter label=seminar.bench=true --filter "label=seminar.project=$proj" 2>/dev/null)" || return 1
+    ids="$(timeout --foreground -k 1 5 "$bin" network ls -q --filter label=seminar.bench=true --filter "label=seminar.project=$proj" 2>/dev/null)" || return 1
     [ -z "$ids" ] || { echo "run-v2: cleanup verify failed: networks remain for project $proj: $ids" >&2; return 1; }
-    ids="$(timeout 5 "$bin" volume ls -q --filter label=seminar.bench=true --filter "label=seminar.project=$proj" 2>/dev/null)" || return 1
+    ids="$(timeout --foreground -k 1 5 "$bin" volume ls -q --filter label=seminar.bench=true --filter "label=seminar.project=$proj" 2>/dev/null)" || return 1
     [ -z "$ids" ] || { echo "run-v2: cleanup verify failed: volumes remain for project $proj: $ids" >&2; return 1; }
     return 0
 }
@@ -1329,12 +1338,55 @@ stop_sampler() {
 
 io_failure=0
 
+preserve_current_archive_cell() {
+    # preserve_current_archive_cell <dest> <rel>: before a nonempty
+    # current archive cell is replaced, preserve its exact contents as
+    # a new historical attempt and atomically regenerate the digest
+    # checkpoint excluding ONLY this cell's current paths (the new
+    # attempt copy is indexed). The copy is staged in a temp dir
+    # outside the indexed attempt roots and renamed into place, so
+    # interruption at any point (copy, rename, checkpoint, or the
+    # replacement that follows) leaves the on-disk index pointing
+    # only at intact files. Returns nonzero without mutating <dest>
+    # on any failure; callers must then not replace or publish.
+    local dest="$1" rel="$2" tmp="" n=1 final=""
+    local attempts_root="$archive_dir/attempts/$rel"
+    guard_path "$attempts_root" "$archive_dir" "archive attempts path" "${PROTECTED[@]}"
+    tmp="$(mktemp -d "$archive_dir/.runv2-preserve.XXXXXX" 2>/dev/null)" || return 1
+    if ! cp -a "$dest/." "$tmp/" 2>/dev/null; then
+        echo "run-v2: failed to preserve current archive cell $rel (copy incomplete; current cell untouched)" >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+    while [ -e "$attempts_root/attempt-$n" ] || [ -L "$attempts_root/attempt-$n" ]; do n=$((n + 1)); done
+    final="$attempts_root/attempt-$n"
+    guard_path "$final" "$archive_dir" "archive preserved attempt path" "${PROTECTED[@]}"
+    mkdir -p "$attempts_root" || { rm -rf "$tmp"; return 1; }
+    if ! mv "$tmp" "$final" 2>/dev/null; then
+        echo "run-v2: failed to publish preserved attempt for archive cell $rel (current cell untouched)" >&2
+        rm -rf "$tmp"
+        return 1
+    fi
+    if ! generate_raw_digests "$rel"; then
+        echo "run-v2: digest checkpoint regeneration failed before replacing archive cell $rel (preserved attempt kept; current cell untouched)" >&2
+        return 1
+    fi
+    return 0
+}
+
 archive_cell_files() {
     # archive_cell_files <staging_dir> <rel_dir>: raw events + runner logs + logs/
     local staging="$1" rel="$2" f
     local dest="$archive_dir/runs/$rel"
     guard_path "$dest" "$archive_dir" "archive cell path" "${PROTECTED[@]}"
     [ -d "$staging" ] || return 0
+    if [ -d "$dest" ] && [ -n "$(find "$dest" -type f -print -quit 2>/dev/null)" ]; then
+        if ! preserve_current_archive_cell "$dest" "$rel"; then
+            echo "run-v2: refusing to replace archive cell $rel without a verified preserved copy and digest checkpoint" >&2
+            io_failure=1
+            return 1
+        fi
+    fi
     mkdir -p "$dest" || { io_failure=1; return 1; }
     for f in raw-events.jsonl fabric-runner.log evmrunner.log run-v2-stdout.log fault.json host-guard-samples.csv; do
         if [ -f "$staging/$f" ]; then cp "$staging/$f" "$dest/$f" 2>/dev/null || { echo "run-v2: failed to archive $staging/$f" >&2; io_failure=1; }
@@ -1423,9 +1475,13 @@ archive_attempt_if_any() {
 }
 
 generate_raw_digests() {
-    python3 - "$out_dir/raw-digests.json" "$archive_dir" "$plan_path" "$PLAN_SHA256" <<'PY'
+    # Optional $1: rel_dir whose CURRENT files are excluded from this
+    # checkpoint (historical attempts and every other cell's current
+    # files are still indexed, same schema). Called right before such
+    # a current cell is replaced, after its preservation as an attempt.
+    python3 - "$out_dir/raw-digests.json" "$archive_dir" "$plan_path" "$PLAN_SHA256" "${1:-}" <<'PY'
 import hashlib, json, os, sys
-out_path, archive_dir, plan_path, sha = sys.argv[1:5]
+out_path, archive_dir, plan_path, sha, skip_current_rel = sys.argv[1:6]
 def file_sha(p):
     h = hashlib.sha256()
     with open(p, "rb") as f:
@@ -1443,7 +1499,7 @@ for c in cells:
     rel = c.get("rel_dir", "")
     files = {}
     cell_dir = os.path.join(runs_root, rel)
-    if os.path.isdir(cell_dir):
+    if rel != skip_current_rel and os.path.isdir(cell_dir):
         for root, _dirs, names in os.walk(cell_dir):
             for name in sorted(names):
                 p = os.path.join(root, name)
@@ -1566,7 +1622,7 @@ def verify_index():
         reject("raw-digests.json present but unreadable; refusing resume")
     if not isinstance(idx, dict):
         reject("raw-digests.json malformed (not an object); refusing resume")
-    if "plan_sha256" in idx and idx["plan_sha256"] != sha:
+    if idx.get("plan_sha256") != sha:
         reject("raw-digests.json plan_sha256 does not match the frozen plan")
     cells = idx.get("cells")
     if not isinstance(cells, list):
@@ -2034,6 +2090,19 @@ if [ "$resume_flag" -eq 1 ]; then
     verify_archive_binding
 fi
 
+# A fresh plan must never claim a nonempty existing archive: a bound
+# archive (or any other pre-existing entry) belongs to the plan/run
+# that created it, and rebinding it here would let this plan recover
+# and report another plan's measurements. Checked before creating
+# or writing anything under --out/--archive-dir (and before the
+# global pre-check). An empty supplied archive directory is fine.
+if [ "$resume_flag" -eq 0 ] && { [ -e "$archive_dir" ] || [ -L "$archive_dir" ]; }; then
+    if [ ! -d "$archive_dir" ] || [ -n "$(find "$archive_dir" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+        echo "run-v2: refusing fresh run: archive dir '$archive_dir' already exists and is not empty (existing binding/evidence belongs to another plan); use --resume with its original --out or a new/empty --archive-dir" >&2
+        exit 2
+    fi
+fi
+
 # Create output/archive roots and the canonical files (plan first on fresh).
 mkdir -p "$out_dir" || { echo "run-v2: cannot create --out dir $out_dir" >&2; exit 1; }
 
@@ -2198,9 +2267,10 @@ for rec in "${CELLS_R[@]}"; do
         sstate="$(measurement_state "$staging_dir")"
         if [ "$sstate" = "valid" ] || [ "$sstate" = "failed_measurement" ]; then
             echo "[$index/$total_cells] $cell_id recovered terminal staging attempt ($sstate); publishing without rerun"
-            archive_cell_files "$staging_dir" "$rel"
-            reset_published_cell "$rel"
-            publish_cell_files "$staging_dir" "$rel"
+            if archive_cell_files "$staging_dir" "$rel"; then
+                reset_published_cell "$rel"
+                publish_cell_files "$staging_dir" "$rel"
+            fi
             continue
         fi
     fi
@@ -2295,12 +2365,15 @@ for rec in "${CELLS_R[@]}"; do
         if ! cleanup_project "$proj"; then
             run_failure=1
         fi
-        archive_cell_files "$staging_dir" "$rel"
         # The interrupted cell publishes ONLY cell-state.json (no fabricated
         # manifest/run-summary/fault and no sampler files in published;
-        # partial evidence is preserved in staging/archive above).
-        reset_published_cell "$rel"
-        write_cell_state "$rel" "$cell_id" skipped_cutoff cutoff_reached 1
+        # partial evidence is preserved in staging/archive above). On
+        # archive/preservation failure nothing is replaced or published;
+        # staging keeps the partial attempt for a later resume.
+        if archive_cell_files "$staging_dir" "$rel"; then
+            reset_published_cell "$rel"
+            write_cell_state "$rel" "$cell_id" skipped_cutoff cutoff_reached 1
+        fi
         write_cutoff_state
         continue
     fi
@@ -2310,8 +2383,9 @@ for rec in "${CELLS_R[@]}"; do
     else
         echo "[$index/$total_cells] $cell_id done in ${cell_elapsed}s"
     fi
-    archive_cell_files "$staging_dir" "$rel"
-    publish_cell_files "$staging_dir" "$rel"
+    if archive_cell_files "$staging_dir" "$rel"; then
+        publish_cell_files "$staging_dir" "$rel"
+    fi
     if [ ! -f "$pub_dir/manifest.json" ]; then
         # Undocumented missing cell (e.g. platform CLI/preflight failure
         # with no terminal manifest): diagnostic stdout/logs are archived

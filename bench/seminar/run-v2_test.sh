@@ -1454,6 +1454,195 @@ TZ=Asia/Yekaterinburg SEMINAR_V2_NOW_UNIX="$now30yek" bash "$HERE/run-v2.sh" --d
 expect_exit "S30/F8 Yekaterinburg dry exit 0" 0 $?
 expect_eq "S30/F8 Dec10 23:30 -> Dec11 07:00+05 exact" "$(json_field "$TMP/s30/out-yek/run-plan.json" deadline_local_rfc3339)" "2026-12-11T07:00:00+05:00"
 
+# --- S31 (R1): fresh plan must not claim a nonempty existing archive --------
+fresh_scenario s31
+bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s31/out" --archive-dir "$TMP/s31/arc" > "$TMP/s31-run1.log" 2>&1
+expect_exit "S31/R1 smoke run1 exit 0" 0 $?
+sha_bind31="$(sha256sum "$TMP/s31/arc/.run-v2-binding.json" | awk '{print $1}')"
+sha_idx31="$(sha256sum "$TMP/s31/out/raw-digests.json" | awk '{print $1}')"
+tree31="$(find "$TMP/s31/arc" -type f | sort)"
+bash "$HERE/run-v2.sh" --only-exp A --repeats 1 --preset mech90 \
+    --out "$TMP/s31/out2" --archive-dir "$TMP/s31/arc" > "$TMP/s31-other.log" 2>&1
+expect_exit "S31/R1 fresh mech90 against smoke archive exit 2" 2 $?
+expect_eq "S31/R1 archive binding unchanged" "$(sha256sum "$TMP/s31/arc/.run-v2-binding.json" | awk '{print $1}')" "$sha_bind31"
+expect_eq "S31/R1 raw-digests unchanged" "$(sha256sum "$TMP/s31/out/raw-digests.json" | awk '{print $1}')" "$sha_idx31"
+expect_eq "S31/R1 archive tree unchanged" "$(find "$TMP/s31/arc" -type f | sort)" "$tree31"
+expect_no_file "S31/R1 no fresh out created" "$TMP/s31/out2"
+bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s31/out" --archive-dir "$TMP/s31/arc" --resume > "$TMP/s31-next.log" 2>&1
+expect_exit "S31/R1 original smoke resume exit 0" 0 $?
+expect_eq "S31/R1 resume recovered nothing foreign (no new calls)" "$(total_calls)" 3
+python3 - "$MOCK_STATE/calls.jsonl" <<'PY'
+import json, sys
+bad = [l for l in open(sys.argv[1]) if l.strip() and json.loads(l).get("preset") == "mech90"]
+assert not bad, bad
+PY
+if [ $? -eq 0 ]; then ok "S31/R1 no foreign (mech90) measurement exists"; else bad "S31/R1 foreign measurement"; fi
+mkdir -p "$TMP/s31/empty-arc"
+bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s31/out3" --archive-dir "$TMP/s31/empty-arc" > "$TMP/s31-empty.log" 2>&1
+expect_exit "S31/R1 empty supplied archive dir accepted exit 0" 0 $?
+
+# --- S32 (R2): interrupted retry keeps archive resumable, history indexed ---
+fresh_scenario s32
+rel32="exp_a/fabric-raft/n4/baseline/rep-1"
+export MOCK_PREFLIGHT_MATCH='fabric-raft'
+bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s32/out" --archive-dir "$TMP/s32/arc" > "$TMP/s32-run1.log" 2>&1
+expect_exit "S32/R2 run1 (preflight) exit 0" 0 $?
+unset MOCK_PREFLIGHT_MATCH
+sha_warm32="$(sha256sum "$TMP/s32/arc/runs/$rel32/logs/warmup.log" | awk '{print $1}')"
+export MOCK_SLEEP_MATCH='fabric-raft|rtt50' MOCK_SLEEP_SEC=2 MOCK_KILL_PARENT_MATCH='fabric-raft|rtt50'
+bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s32/out" --archive-dir "$TMP/s32/arc" --resume > "$TMP/s32-run2.log" 2>&1
+rc32=$?
+reset_controls
+bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s32/out" --archive-dir "$TMP/s32/arc" --resume > "$TMP/s32-run3.log" 2>&1
+rc32b=$?
+expect_eq "S32/R2 second cell retry interrupted (130)" "$rc32" 130
+expect_exit "S32/R2 next resume after interruption exit 0" 0 $rc32b
+expect_not_contains "S32/R2 no indexed-file-missing rejection" "$TMP/s32-run3.log" "indexed archive file missing"
+python3 - "$TMP/s32/out/raw-digests.json" "$rel32" "$sha_warm32" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); rel, sha = sys.argv[2], sys.argv[3]
+entry = next((c for c in d["cells"] if c.get("rel_dir") == rel), None)
+assert entry, d
+hits = [k for k, v in entry["files"].items() if k.startswith("attempts/") and k.endswith("logs/warmup.log") and v == sha]
+assert hits, entry["files"]
+PY
+if [ $? -eq 0 ]; then ok "S32/R2 old warmup SHA indexed under historical attempts key"; else bad "S32/R2 historical digest"; fi
+expect_file "S32/R2 historical warmup copy present" "$TMP/s32/arc/attempts/$rel32/attempt-1/logs/warmup.log"
+expect_eq "S32/R2 recovered baseline not rerun (2 calls)" "$(count_calls 'fabric-raft|baseline|n4|rep1')" 2
+expect_eq "S32/R2 interrupted rtt50 retried once more (3 calls)" "$(count_calls 'fabric-raft|rtt50|n4|rep1')" 3
+expect_eq "S32/R2 kill1 completed on final resume (2 calls)" "$(count_calls 'fabric-raft|kill1|n4|rep1')" 2
+expect_eq "S32/R2 rtt50 now published ok" "$(json_field "$TMP/s32/out/runs/exp_a/fabric-raft/n4/rtt50/rep-1/manifest.json" stage_status)" "ok"
+
+# --- S33 (R3): current-only indexed evidence preserved before replacement ---
+fresh_scenario s33
+rel33="exp_a/fabric-raft/n4/baseline/rep-1"
+export MOCK_PREFLIGHT_MATCH='fabric-raft|baseline'
+bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s33/out" --archive-dir "$TMP/s33/arc" > "$TMP/s33-run1.log" 2>&1
+expect_exit "S33/R3 run1 (warmup preflight) exit 0" 0 $?
+unset MOCK_PREFLIGHT_MATCH
+sha_warm33="$(sha256sum "$TMP/s33/arc/runs/$rel33/logs/warmup.log" | awk '{print $1}')"
+python3 - "$TMP/s33/out/raw-digests.json" "$rel33" "$sha_warm33" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); rel, sha = sys.argv[2], sys.argv[3]
+entry = next(c for c in d["cells"] if c.get("rel_dir") == rel)
+assert entry["files"].get("logs/warmup.log") == sha, entry
+PY
+if [ $? -eq 0 ]; then ok "S33/R3 prior diagnostic indexed in current cell"; else bad "S33/R3 prior diagnostic indexed"; fi
+mv "$TMP/s33/arc/work" "$TMP/s33/not-restored"
+bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s33/out" --archive-dir "$TMP/s33/arc" --resume > "$TMP/s33-run2.log" 2>&1
+expect_exit "S33/R3 retry without prior staging exit 0" 0 $?
+python3 - "$TMP/s33/out/raw-digests.json" "$rel33" "$sha_warm33" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); rel, sha = sys.argv[2], sys.argv[3]
+entry = next((c for c in d["cells"] if c.get("rel_dir") == rel), None)
+assert entry, d
+hits = [k for k, v in entry["files"].items() if k.startswith("attempts/") and k.endswith("logs/warmup.log") and v == sha]
+assert hits, entry["files"]
+assert "logs/warmup.log" not in entry["files"], entry["files"]
+PY
+if [ $? -eq 0 ]; then ok "S33/R3 original warmup SHA indexed under attempts after replacement"; else bad "S33/R3 preserved digest"; fi
+expect_no_file "S33/R3 no stale warmup in current archive cell" "$TMP/s33/arc/runs/$rel33/logs/warmup.log"
+expect_eq "S33/R3 retried cell now published ok" "$(json_field "$TMP/s33/out/runs/$rel33/manifest.json" stage_status)" "ok"
+
+# --- S34 (R4): stubborn post-check query must not survive the deadline ------
+fresh_scenario s34
+cat > "$TMP/s34/docker-slow" <<EOF
+#!/usr/bin/env python3
+import os, signal, sys, time
+args = sys.argv[1:]
+cf = "$TMP/s34/pscount"
+pf = "$TMP/s34/query.pid"
+if args and args[0] == "ps":
+    n = int(open(cf).read()) if os.path.exists(cf) else 0
+    n += 1
+    open(cf, "w").write(str(n))
+    if n >= 2:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        open(pf, "w").write(str(os.getpid()))
+        time.sleep(20)
+os.execv("$TMP/stubbin/docker", ["docker"] + args)
+EOF
+chmod +x "$TMP/s34/docker-slow"
+sleep 60 &
+bystander34=$!
+dl34_unix=$(( $(date +%s) + 10 ))
+dl34_rfc="$(date -u -d "@$dl34_unix" +%Y-%m-%dT%H:%M:%SZ)"
+SEMINAR_V2_DOCKER_CMD="$TMP/s34/docker-slow" bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s34/out" --archive-dir "$TMP/s34/arc" \
+    --aggregation-reserve-sec 2 --min-launch-margin-sec 1 --deadline-rfc3339 "$dl34_rfc" > "$TMP/s34.log" 2>&1
+rc34=$?; fin34=$(date +%s)
+if kill -0 "$bystander34" 2>/dev/null; then ok "S34/R4 unrelated bystander unaffected"; else bad "S34/R4 bystander killed"; fi
+kill "$bystander34" 2>/dev/null || true
+wait "$bystander34" 2>/dev/null || true
+expect_nonzero "S34/R4 stubborn post-check query exit nonzero" "$rc34"
+expect_not_contains "S34/R4 no complete claim (query survivor)" "$TMP/s34.log" "run-v2: complete"
+expect_file "S34/R4 post-check query stage reached (pidfile)" "$TMP/s34/query.pid"
+if [ "$fin34" -le "$dl34_unix" ]; then ok "S34/R4 orchestrator bounded by frozen deadline"; else bad "S34/R4 bounded by deadline (fin=$fin34 dl=$dl34_unix)"; cat "$TMP/s34.log"; fi
+wait34=$(( dl34_unix - $(date +%s) + 1 ))
+[ "$wait34" -gt 0 ] && sleep "$wait34"
+pid34=""
+[ -f "$TMP/s34/query.pid" ] && read -r pid34 < "$TMP/s34/query.pid" || true
+survivor34=0
+if [ -n "$pid34" ] && kill -0 "$pid34" 2>/dev/null; then
+    state34="$(awk '{print $3}' "/proc/$pid34/stat" 2>/dev/null || true)"
+    [ "$state34" != "Z" ] && survivor34=1
+fi
+if [ "$survivor34" -eq 0 ]; then ok "S34/R4 stubborn query PID dead after frozen deadline"; else bad "S34/R4 stubborn query PID $pid34 survived deadline"; kill -KILL "$pid34" 2>/dev/null || true; fi
+
+# --- S35 (R5): TMPDIR parent of owned roots allowed, protected still blocked -
+fresh_scenario s35
+mkdir -p "$TMP/s35/scratch" "$TMP/s35/v1-elsewhere"
+TMPDIR="$TMP/s35/scratch" bash "$HERE/run-v2.sh" --dry-run --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s35/scratch/out" --archive-dir "$TMP/s35/scratch/arc" --v1-results "$TMP/s35/v1-elsewhere" > "$TMP/s35a.log" 2>&1
+expect_exit "S35/R5 TMPDIR parent of out+archive exit 0" 0 $?
+expect_file "S35/R5 scratch-parent plan written" "$TMP/s35/scratch/out/run-plan.json"
+mkdir -p "$TMP/s35/scratch/v1"
+TMPDIR="$TMP/s35/scratch" bash "$HERE/run-v2.sh" --dry-run --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s35/out2" --archive-dir "$TMP/s35/arc2" --v1-results "$TMP/s35/scratch/v1" > "$TMP/s35b.log" 2>&1
+expect_exit "S35/R5 TMPDIR ancestor of supplied v1 exit 2" 2 $?
+expect_no_file "S35/R5 no plan on protected-ancestor rejection" "$TMP/s35/out2/run-plan.json"
+TMPDIR="$TMP/s35/out-eq" bash "$HERE/run-v2.sh" --dry-run --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s35/out-eq" --archive-dir "$TMP/s35/arc3" --v1-results "$TMP/s35/v1-elsewhere" > "$TMP/s35c.log" 2>&1
+expect_exit "S35/R5 TMPDIR equal to owned out exit 2" 2 $?
+expect_no_file "S35/R5 no out created on TMPDIR==out rejection" "$TMP/s35/out-eq"
+
+# --- S36 (R6): present index without plan SHA rejected; absent is distinct --
+fresh_scenario s36
+bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s36/out" --archive-dir "$TMP/s36/arc" > "$TMP/s36-run1.log" 2>&1
+expect_exit "S36/R6 run1 exit 0" 0 $?
+python3 - "$TMP/s36/out/raw-digests.json" <<'PY'
+import json, sys
+p = sys.argv[1]; idx = json.load(open(p)); del idx["plan_sha256"]; json.dump(idx, open(p, "w"))
+PY
+sha_idx36="$(sha256sum "$TMP/s36/out/raw-digests.json" | awk '{print $1}')"
+sha_bind36="$(sha256sum "$TMP/s36/arc/.run-v2-binding.json" | awk '{print $1}')"
+bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s36/out" --archive-dir "$TMP/s36/arc" --resume > "$TMP/s36-next.log" 2>&1
+expect_exit "S36/R6 resume with present index missing plan SHA exit 2" 2 $?
+expect_eq "S36/R6 index bytes unchanged after rejection" "$(sha256sum "$TMP/s36/out/raw-digests.json" | awk '{print $1}')" "$sha_idx36"
+expect_eq "S36/R6 binding bytes unchanged after rejection" "$(sha256sum "$TMP/s36/arc/.run-v2-binding.json" | awk '{print $1}')" "$sha_bind36"
+expect_eq "S36/R6 no platform calls after rejection" "$(total_calls)" 3
+rm -f "$TMP/s36/out/raw-digests.json"
+bash "$HERE/run-v2.sh" --only-exp A --preset smoke --repeats 1 \
+    --out "$TMP/s36/out" --archive-dir "$TMP/s36/arc" --resume > "$TMP/s36-absent.log" 2>&1
+expect_exit "S36/R6 absent index is distinct (resume exit 0)" 0 $?
+python3 - "$TMP/s36/out/run-plan.json" "$TMP/s36/out/raw-digests.json" <<'PY'
+import json, sys
+plan = json.load(open(sys.argv[1])); idx = json.load(open(sys.argv[2]))
+assert idx["plan_sha256"] == plan["plan_sha256"], idx
+assert len(idx["cells"]) == 3, idx
+PY
+if [ $? -eq 0 ]; then ok "S36/R6 regenerated index carries frozen plan SHA (3 cells)"; else bad "S36/R6 regenerated index"; fi
+
 echo "---"
 if [ "$fail_count" -ne 0 ]; then
     echo "run-v2_test: $fail_count failure(s)" >&2
