@@ -78,6 +78,7 @@ type mockChain struct {
 	receipts             map[ethcommon.Hash]mockReceipt
 	sends                []sentTx
 	dropActionID         map[string]bool
+	estimateFailActionID map[string]bool
 	receiptDelayMs       int64
 	receiptDelayByAction map[string]int64
 }
@@ -336,29 +337,39 @@ func (m *mockChain) execute(tx *types.Transaction) (uint64, []mockLog) {
 	return 0, nil
 }
 
-func actionIDsInTx(tx *types.Transaction) []string {
-	data := tx.Data()
+func actionIDsInData(to *ethcommon.Address, data []byte) []string {
+	if len(data) < 4 || to == nil || *to != testWMS {
+		return nil
+	}
+	return actionIDsInCalldata(data)
+}
+
+func actionIDsInCalldata(data []byte) []string {
 	if len(data) < 4 {
 		return nil
 	}
 	var selector [4]byte
 	copy(selector[:], data[:4])
-	if tx.To() != nil && *tx.To() == testWMS && bytes.Equal(selector[:], common.WMSABI().Methods["applyActions"].ID) {
-		values, err := common.WMSABI().Methods["applyActions"].Inputs.Unpack(data[4:])
-		if err != nil {
-			return nil
-		}
-		var actions []common.WarehouseAction
-		if err := common.WMSABI().Methods["applyActions"].Inputs.Copy(&actions, values); err != nil {
-			return nil
-		}
-		var ids []string
-		for _, a := range actions {
-			ids = append(ids, common.FormatUUID(a.ActionId))
-		}
-		return ids
+	if !bytes.Equal(selector[:], common.WMSABI().Methods["applyActions"].ID) {
+		return nil
 	}
-	return nil
+	values, err := common.WMSABI().Methods["applyActions"].Inputs.Unpack(data[4:])
+	if err != nil {
+		return nil
+	}
+	var actions []common.WarehouseAction
+	if err := common.WMSABI().Methods["applyActions"].Inputs.Copy(&actions, values); err != nil {
+		return nil
+	}
+	var ids []string
+	for _, a := range actions {
+		ids = append(ids, common.FormatUUID(a.ActionId))
+	}
+	return ids
+}
+
+func actionIDsInTx(tx *types.Transaction) []string {
+	return actionIDsInData(tx.To(), tx.Data())
 }
 
 func errorSelector(name string) []byte {
@@ -419,6 +430,16 @@ func (m *mockChain) handler() http.Handler {
 						writeError(3, "execution reverted: OrganizationExists", hexutil.Encode(errorSelector("OrganizationExists")))
 						return
 					}
+				}
+			}
+			toAddr := ethcommon.HexToAddress(obj.To)
+			for _, id := range actionIDsInData(&toAddr, data) {
+				m.mu.Lock()
+				fail := m.estimateFailActionID != nil && m.estimateFailActionID[id]
+				m.mu.Unlock()
+				if fail {
+					writeError(-32000, "transaction pool is full: mock pool-full", "0x")
+					return
 				}
 			}
 			writeResult("0x30d40")
@@ -1028,11 +1049,13 @@ func TestUnpackGetKeyRole(t *testing.T) {
 }
 
 type nonceRecoveryBackend struct {
-	mu        sync.Mutex
-	accepted  uint64
-	pending   []uint64
-	loseFirst bool
-	nonces    []uint64
+	mu            sync.Mutex
+	accepted      uint64
+	pending       []uint64
+	loseFirst     bool
+	nonces        []uint64
+	distantLeft   int
+	attemptHashes []string
 }
 
 func (b *nonceRecoveryBackend) ChainID(ctx context.Context) (*big.Int, error) {
@@ -1058,6 +1081,11 @@ func (b *nonceRecoveryBackend) SendTransaction(ctx context.Context, tx *types.Tr
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.nonces = append(b.nonces, tx.Nonce())
+	b.attemptHashes = append(b.attemptHashes, tx.Hash().Hex())
+	if b.distantLeft > 0 {
+		b.distantLeft--
+		return fmt.Errorf("rpc error -32000: Transaction nonce is too distant from current sender nonce")
+	}
 	if b.loseFirst {
 		b.loseFirst = false
 		b.accepted++
@@ -1071,6 +1099,71 @@ func (b *nonceRecoveryBackend) TransactionReceipt(ctx context.Context, h ethcomm
 }
 func (b *nonceRecoveryBackend) CallContract(ctx context.Context, call ethereum.CallMsg, blockNumber *big.Int) ([]byte, error) {
 	return nil, fmt.Errorf("unused")
+}
+
+func TestSendRetriesSameTxOnNonceTooDistant(t *testing.T) {
+	ownerKey := common.DeployerKey(9)
+	newRunner := func(b *nonceRecoveryBackend) *runner {
+		return &runner{
+			backend: b,
+			chainID: big.NewInt(99),
+			owner:   crypto.PubkeyToAddress(ownerKey.PublicKey),
+			cfg: Config{
+				GasPolicy:     GasPolicyZero,
+				OwnerKey:      ownerKey,
+				SubmitTimeout: time.Second,
+				DrainTimeout:  2 * time.Second,
+				PollInterval:  2 * time.Millisecond,
+				Now:           time.Now,
+			},
+		}
+	}
+
+	backend := &nonceRecoveryBackend{distantLeft: 3}
+	r := newRunner(backend)
+	hash1, _, err := r.send(context.Background(), testRegistry, nil, 21000, "demo")
+	if err != nil {
+		t.Fatalf("send must ride out pool backpressure by retrying the same tx: %v", err)
+	}
+	if len(backend.attemptHashes) != 4 {
+		t.Fatalf("attempts=%d want 4 (3 rejections + 1 accept)", len(backend.attemptHashes))
+	}
+	for _, h := range backend.attemptHashes {
+		if h != hash1.Hex() {
+			t.Fatalf("retry must resubmit the identical signed tx: attempt hash %s want %s", h, hash1.Hex())
+		}
+	}
+	if _, _, err := r.send(context.Background(), testRegistry, nil, 21000, "demo2"); err != nil {
+		t.Fatalf("second send: %v", err)
+	}
+	wantNonces := []uint64{0, 0, 0, 0, 1}
+	if len(backend.nonces) != len(wantNonces) {
+		t.Fatalf("attempt nonces=%v want %v", backend.nonces, wantNonces)
+	}
+	for i := range wantNonces {
+		if backend.nonces[i] != wantNonces[i] {
+			t.Fatalf("attempt nonces=%v want %v", backend.nonces, wantNonces)
+		}
+	}
+
+	stuck := &nonceRecoveryBackend{distantLeft: 1 << 30}
+	r2 := newRunner(stuck)
+	r2.cfg.DrainTimeout = 150 * time.Millisecond
+	_, _, err = r2.send(context.Background(), testRegistry, nil, 21000, "demo-stuck")
+	if err == nil || !strings.Contains(err.Error(), "too distant") {
+		t.Fatalf("exhausted backpressure must surface the pool error, got %v", err)
+	}
+	if len(stuck.attemptHashes) < 2 {
+		t.Fatalf("stuck backend attempts=%d want >=2 retries before giving up", len(stuck.attemptHashes))
+	}
+	for _, h := range stuck.attemptHashes {
+		if h != stuck.attemptHashes[0] {
+			t.Fatalf("exhausted retries must stay on one envelope: %v", stuck.attemptHashes)
+		}
+	}
+	if r2.nonce != 0 {
+		t.Fatalf("rejected tx must not consume the nonce, local nonce=%d", r2.nonce)
+	}
 }
 
 func TestNonceRecoveryAfterLostResponse(t *testing.T) {
@@ -1151,6 +1244,38 @@ func TestChainIDCallHonorsSubmitTimeout(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Run hung ignoring submit timeout on eth_chainId")
+	}
+}
+
+func TestWarmupErrorSurfacesDetail(t *testing.T) {
+	fx := buildFixture(t)
+	mock := newMockChain(fx)
+	server := httptest.NewServer(mock.handler())
+	defer server.Close()
+	backend := NewHTTPBackend(server.URL)
+	if err := Run(context.Background(), testConfig(fx, filepath.Join(t.TempDir(), "boot"), true, GasPolicyZero, 3*time.Second), backend); err != nil {
+		t.Fatal(err)
+	}
+	victim := fx.warmup[0]
+	mock.mu.Lock()
+	mock.estimateFailActionID = map[string]bool{victim.ActionID: true}
+	mock.mu.Unlock()
+	outDir := filepath.Join(t.TempDir(), "run")
+	err := Run(context.Background(), testConfig(fx, outDir, false, GasPolicyZero, 3*time.Second), backend)
+	if err == nil {
+		t.Fatal("warmup estimate failure must fail the run")
+	}
+	msg := err.Error()
+	for _, want := range []string{victim.ActionID, "transaction pool is full", ErrorSubmit} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("warmup error must surface %q, got: %s", want, msg)
+		}
+	}
+	if _, statErr := os.Stat(filepath.Join(outDir, "trace-start.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("trace-start.json must not exist on warmup failure, stat err=%v", statErr)
+	}
+	if len(mock.sendsSnapshot()) != 4 {
+		t.Fatalf("only bootstrap/probe sends must have happened, got %d", len(mock.sendsSnapshot()))
 	}
 }
 

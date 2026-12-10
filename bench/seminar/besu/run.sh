@@ -693,7 +693,18 @@ PROBEPY
         log "evmrunner timed run ok"
     else
         cat "$OUT_DIR/evmrunner.log"
-        MEASURE_OK=0; fail_stage "failed_measurement" "evmrunner_failed_rc=$rc"
+        MEASURE_OK=0
+        if [ -f "$OUT_DIR/trace-start.json" ]; then
+            fail_stage "failed_measurement" "evmrunner_failed_rc=$rc"
+        else
+            # No trace-start marker: the failure happened in warmup, before
+            # the measured window opened (same boundary on_signal uses).
+            # Classify as preflight so the failure stays resumable instead
+            # of masquerading as a measured outcome; the precise warmup
+            # error_code is carried in the reason and evmrunner.log.
+            WARMUP_CODE="$(grep -o 'error_code="[a-z_]*"' "$OUT_DIR/evmrunner.log" 2>/dev/null | head -n 1 | sed 's/error_code="//; s/"$//' || true)"
+            fail_stage "failed_preflight" "warmup_failed_rc=$rc error_code=${WARMUP_CODE:-unknown}"
+        fi
     fi
     if [ "$MODE" = "kill1" ] && [ -n "$KILL1_PID" ]; then
         # bounded wait for resync detection inside kill1-cycle

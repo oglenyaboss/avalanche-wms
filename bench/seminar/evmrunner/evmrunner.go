@@ -257,13 +257,57 @@ func (r *runner) send(ctx context.Context, to ethcommon.Address, data []byte, mi
 	if err != nil {
 		return ethcommon.Hash{}, 0, fmt.Errorf("sign tx for %s: %w", label, err)
 	}
-	submitTsMs := r.nowMs()
-	if err := r.backend.SendTransaction(callCtx, signed); err != nil {
-		r.reconcileAfterSendError(ctx, nonce, err)
-		return signed.Hash(), submitTsMs, fmt.Errorf("send tx for %s: %w", label, err)
+	// A "nonce too distant" rejection is definitive: the pool refused this
+	// envelope because the single sender account's queued nonces ran ahead
+	// of the mined nonce (burst warmup outpacing block drain). The tx was
+	// NOT accepted, so resubmitting the identical signed bytes after
+	// backoff is safe and cannot order a second distinct transaction.
+	// Any other send error may be ambiguous (lost response) and keeps the
+	// reconcile path below without retrying a new envelope.
+	retryBound := r.cfg.DrainTimeout
+	if retryBound <= 0 {
+		retryBound = DefaultDrainTimeout
 	}
-	r.nonce++
-	return signed.Hash(), submitTsMs, nil
+	retryCtx, retryCancel := context.WithTimeout(ctx, retryBound)
+	defer retryCancel()
+	backoff := r.cfg.PollInterval
+	if backoff < 25*time.Millisecond {
+		backoff = 25 * time.Millisecond
+	}
+	var submitTsMs int64
+	for {
+		attemptCtx, attemptCancel := context.WithTimeout(retryCtx, r.cfg.SubmitTimeout)
+		submitTsMs = r.nowMs()
+		sendErr := r.backend.SendTransaction(attemptCtx, signed)
+		attemptCancel()
+		if sendErr == nil {
+			r.nonce++
+			return signed.Hash(), submitTsMs, nil
+		}
+		if !isNonceTooDistant(sendErr) {
+			r.reconcileAfterSendError(ctx, nonce, sendErr)
+			return signed.Hash(), submitTsMs, fmt.Errorf("send tx for %s: %w", label, sendErr)
+		}
+		if retryCtx.Err() != nil {
+			return signed.Hash(), submitTsMs, fmt.Errorf("send tx for %s: %w", label, sendErr)
+		}
+		select {
+		case <-retryCtx.Done():
+			return signed.Hash(), submitTsMs, fmt.Errorf("send tx for %s: %w", label, sendErr)
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+		if backoff > time.Second {
+			backoff = time.Second
+		}
+	}
+}
+
+func isNonceTooDistant(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "nonce is too distant") ||
+		strings.Contains(msg, "nonce too distant") ||
+		strings.Contains(msg, "too distant from current sender nonce")
 }
 
 func (r *runner) reconcileAfterSendError(parent context.Context, attempted uint64, sendErr error) {
@@ -657,6 +701,7 @@ type slot struct {
 	mu        sync.Mutex
 	done      bool
 	event     common.RawEvent
+	detail    string
 	doneCh    chan struct{}
 	submitMs  int64
 	txHash    string
@@ -683,6 +728,10 @@ func newOutcomeRegistry(actions []common.TraceAction) *outcomeRegistry {
 }
 
 func (reg *outcomeRegistry) finalize(actionID string, ev common.RawEvent) {
+	reg.finalizeDetail(actionID, ev, "")
+}
+
+func (reg *outcomeRegistry) finalizeDetail(actionID string, ev common.RawEvent, detail string) {
 	reg.mu.Lock()
 	s, ok := reg.slots[actionID]
 	reg.mu.Unlock()
@@ -696,11 +745,41 @@ func (reg *outcomeRegistry) finalize(actionID string, ev common.RawEvent) {
 	}
 	s.done = true
 	s.event = ev
+	s.detail = sanitizeDetail(detail)
 	s.mu.Unlock()
 	reg.mu.Lock()
 	reg.statuses[actionID] = ev.Status
 	reg.mu.Unlock()
 	close(s.doneCh)
+}
+
+func sanitizeDetail(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	if rs := []rune(s); len(rs) > 320 {
+		s = string(rs[:320]) + "..."
+	}
+	return s
+}
+
+func (reg *outcomeRegistry) detailOf(actionID string) string {
+	reg.mu.Lock()
+	s, ok := reg.slots[actionID]
+	reg.mu.Unlock()
+	if !ok {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.detail
 }
 
 func (reg *outcomeRegistry) isFinal(actionID string) bool {
@@ -990,10 +1069,37 @@ func (r *runner) runWarmup(ctx context.Context, warmup []common.TraceAction) (ma
 	}
 	for _, action := range warmup {
 		if statuses[action.ActionID] != StatusApplied {
-			return statuses, fmt.Errorf("warmup seq=%d %s finished with status %q", action.Seq, action.ActionID, statuses[action.ActionID])
+			return statuses, warmupFailureError(reg, action)
 		}
 	}
 	return statuses, nil
+}
+
+func warmupFailureError(reg *outcomeRegistry, action common.TraceAction) error {
+	reg.mu.Lock()
+	s := reg.slots[action.ActionID]
+	reg.mu.Unlock()
+	ev := common.RawEvent{}
+	if s != nil {
+		s.mu.Lock()
+		ev = s.event
+		s.mu.Unlock()
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "warmup seq=%d %s finished with status %q", action.Seq, action.ActionID, ev.Status)
+	if ev.ErrorCode != "" {
+		fmt.Fprintf(&b, " error_code=%q", ev.ErrorCode)
+	}
+	if ev.RejectReason != 0 {
+		fmt.Fprintf(&b, " reject_reason=%d (%s)", ev.RejectReason, common.RejectReasonName(ev.RejectReason))
+	}
+	if ev.TxHash != "" {
+		fmt.Fprintf(&b, " tx_hash=%s", ev.TxHash)
+	}
+	if detail := reg.detailOf(action.ActionID); detail != "" {
+		fmt.Fprintf(&b, " error=%q", detail)
+	}
+	return errors.New(b.String())
 }
 
 func (reg *outcomeRegistry) statusOf(actionID string) (string, bool) {
@@ -1013,39 +1119,51 @@ func warmupEvent(action common.TraceAction, status string) common.RawEvent {
 	}
 }
 
+func warmupFailEvent(action common.TraceAction, status, code, txHash string) common.RawEvent {
+	ev := warmupEvent(action, status)
+	ev.ErrorCode = code
+	ev.TxHash = txHash
+	return ev
+}
+
 func (r *runner) runWarmupAction(ctx context.Context, reg *outcomeRegistry, action common.TraceAction, sem chan struct{}) {
 	if action.DependsOnActionID != "" {
 		depStatus, ok := reg.waitFinal(ctx, action.DependsOnActionID)
 		if !ok {
-			reg.finalize(action.ActionID, warmupEvent(action, StatusTimeout))
+			reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusTimeout, ErrorDependencyTimeout, ""),
+				fmt.Sprintf("dependency %s not final: %v", action.DependsOnActionID, ctx.Err()))
 			return
 		}
 		if depStatus != StatusApplied {
-			reg.finalize(action.ActionID, warmupEvent(action, StatusError))
+			reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusError, ErrorDependencyFailed, ""),
+				fmt.Sprintf("dependency %s finished with status %q", action.DependsOnActionID, depStatus))
 			return
 		}
 	}
 	data, err := common.PackApplyActionsFromTrace([]common.TraceAction{action})
 	if err != nil {
-		reg.finalize(action.ActionID, warmupEvent(action, StatusError))
+		reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusError, ErrorSubmit, ""), err.Error())
 		return
 	}
 	txHash, submitMs, err := r.send(ctx, r.cfg.WMS, data, ApplyActionsGasFloor([]common.TraceAction{action}), "warmup applyActions "+action.ActionID)
 	if err != nil {
+		hashStr := ""
 		if txHash != (ethcommon.Hash{}) {
 			reg.recordSubmission(action.ActionID, submitMs, txHash.Hex())
+			hashStr = txHash.Hex()
 		}
-		reg.finalize(action.ActionID, warmupEvent(action, StatusError))
+		reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusError, ErrorSubmit, hashStr), err.Error())
 		return
 	}
 	reg.recordSubmission(action.ActionID, submitMs, txHash.Hex())
 	receipt, err := r.waitReceiptPooled(ctx, txHash, r.cfg.DrainTimeout, sem)
 	if err != nil {
-		reg.finalize(action.ActionID, warmupEvent(action, StatusTimeout))
+		reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusTimeout, ErrorReceiptTimeout, txHash.Hex()), err.Error())
 		return
 	}
 	if receipt.Status != types.ReceiptStatusSuccessful {
-		reg.finalize(action.ActionID, warmupEvent(action, StatusError))
+		reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusError, ErrorTxReverted, txHash.Hex()),
+			fmt.Sprintf("tx %s reverted (status=0) block=%s", txHash.Hex(), receipt.BlockNumber.String()))
 		return
 	}
 	for _, lg := range receipt.Logs {
@@ -1061,11 +1179,16 @@ func (r *runner) runWarmupAction(ctx context.Context, reg *outcomeRegistry, acti
 			return
 		}
 		if decoded.Kind == "ActionRejected" {
-			reg.finalize(action.ActionID, warmupEvent(action, StatusRejected))
+			ev := warmupEvent(action, StatusRejected)
+			ev.TxHash = txHash.Hex()
+			ev.RejectReason = decoded.Reason
+			reg.finalizeDetail(action.ActionID, ev,
+				fmt.Sprintf("rejected reason=%d (%s)", decoded.Reason, common.RejectReasonName(decoded.Reason)))
 			return
 		}
 	}
-	reg.finalize(action.ActionID, warmupEvent(action, StatusError))
+	reg.finalizeDetail(action.ActionID, warmupFailEvent(action, StatusError, ErrorMissingLog, txHash.Hex()),
+		fmt.Sprintf("tx %s receipt has no ActionApplied/ActionRejected log for %s", txHash.Hex(), action.ActionID))
 }
 
 func (r *runner) runTimedAction(ctx context.Context, reg *outcomeRegistry, action common.TraceAction, traceStartMs, windowEndMs int64, sem chan struct{}) {
