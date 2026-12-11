@@ -248,10 +248,11 @@ class VerifyMutationTests(unittest.TestCase):
         self.assertFails(self.run_verify(html_text=mutated))
 
     def test_removed_script_pilot_markers_around_claims_fails(self):
-        mutated = self.script_text.replace("<!-- pilot-section:start -->\nПостановка.", "Постановка.", 1)
-        mutated = mutated.replace("<!-- pilot-section:end -->\n\n### Слайд 7", "\n\n### Слайд 7", 1)
-        self.assertNotEqual(mutated, self.script_text)
-        self.assertFails(self.run_verify(script_text=mutated))
+        mutated, opens = re.subn(r"<!-- pilot-section:start -->\n(?=Постановка стенда\.)", "", self.script_text)
+        mutated, closes = re.subn(r"<!-- pilot-section:end -->\n(?=\n### Слайд 7)", "", mutated)
+        self.assertEqual((1, 1), (opens, closes))
+        errors = self.run_verify(script_text=mutated)
+        self.assertTrue(any("outside pilot section" in e and ":rep-2:p95:" in e for e in errors), errors)
 
     def test_lone_claim_end_delimiter_fails(self):
         mutated = self.script_text.replace("<!-- /claim -->", "", 1)
@@ -376,6 +377,58 @@ class VerifyMutationTests(unittest.TestCase):
         self.assertNotEqual(mutated, self.audit_text)
         errors = self.run_verify(audit_text=mutated)
         self.assertTrue(any("unverified" in e.lower() for e in errors), errors)
+
+    def test_missing_audit_access_status_rejected(self):
+        line = next(ln for ln in self.audit_text.splitlines() if ln.startswith("| B4 |"))
+        prefix, _access, status, trailing = line.rsplit("|", 3)
+        mutated = self.audit_text.replace(line, "|".join((prefix, " ", status, trailing)))
+        errors = self.run_verify(audit_text=mutated)
+        self.assertTrue(any("B4" in e and "access" in e for e in errors), errors)
+
+    def test_skipped_repeat_cannot_supply_a_numeric_claim(self):
+        raw = "v2:scale:avalanche-snow43:10:na:baseline:rep-1:applied_actions:actions:failed_0of2"
+        with self.assertRaisesRegex(ValueError, "skipped_guard"):
+            verify.lookup_value(load_bundle(), verify.parse_claim(raw))
+        observed = "v2:quorum:besu-qbft:4:na:kill2:rep-1:applied_actions:actions:failed_0of2"
+        self.assertEqual(320, verify.lookup_value(load_bundle(), verify.parse_claim(observed)))
+
+    def test_missing_post_cohort_cannot_supply_an_observed_zero(self):
+        raw = "v2:quorum:besu-qbft:4:na:kill2:rep-1:post_applied:actions:failed_0of2"
+        with self.assertRaisesRegex(ValueError, "no timed post cohort"):
+            verify.lookup_value(load_bundle(), verify.parse_claim(raw))
+        observed = "v2:quorum:fabric-raft:4:200ms:kill2:rep-1:post_applied:actions:complete"
+        self.assertEqual(69, verify.lookup_value(load_bundle(), verify.parse_claim(observed)))
+
+    def test_removed_small_action_markers_rejected_in_speech_and_qa(self):
+        marker = "<!-- claim:v2:quorum:besu-qbft:4:na:kill2:rep-1:applied_actions:actions:failed_0of2 -->320 действий<!-- /claim -->"
+        self.assertEqual(2, self.script_text.count(marker))
+        errors = self.run_verify(script_text=self.script_text.replace(marker, "9 действий"))
+        self.assertEqual(2, sum("unmarked measured quantity '9 действий'" in e for e in errors), errors)
+
+    def test_missing_engine_claims_rejected(self):
+        mutant, count = re.subn(r'<span data-claim="[^"]*avalanche-[^"]*"[^>]*><span class="cap">[^<]*</span> <span class="val">[^<]*</span></span>',
+                                '', self.html_text)
+        self.assertEqual(3, count)
+        errors = self.run_verify(html_text=mutant)
+        self.assertTrue(any("no validated data-claim for Avalanche" in e for e in errors), errors)
+
+    def test_missing_interior_title_rejected_with_unchanged_pdf(self):
+        heading = "<h2>Отказ двух узлов: пауза высоты и дальнейший прогресс</h2>"
+        self.assertIn(heading, self.html_text)
+        errors = self.run_verify(html_text=self.html_text.replace(heading, "", 1))
+        self.assertTrue(any("page 9" in e and "HTML title missing" in e for e in errors), errors)
+
+    def test_interior_non_wide_pdf_page_rejected(self):
+        pdf = ROOT / "docs" / "seminar" / "presentation.pdf"
+        data = pdf.read_bytes()
+        boxes = list(re.finditer(rb"/MediaBox \[0 0 960 540\]", data))
+        self.assertEqual(14, len(boxes))
+        page9 = boxes[8]
+        mixed_pdf = self.tmp / "mixed.pdf"
+        mixed_pdf.write_bytes(data[:page9.start()] + b"/MediaBox [0 0 960 720]" + data[page9.end():])
+        self.assertEqual(pdf.stat().st_size, mixed_pdf.stat().st_size)
+        errors = self.run_verify(pdf_path=mixed_pdf)
+        self.assertTrue(any("page 9" in e and "not 16:9" in e for e in errors), errors)
 
     def test_pdf_phrase_token_boundary(self):
         page = verify._norm_text("значения 13.2 мс и 12.5 мс рядом")

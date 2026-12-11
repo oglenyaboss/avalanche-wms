@@ -394,6 +394,16 @@ def _v2_cell(bundle, parts, rep):
     raise ValueError(f"no v2 cell for {':'.join(parts)!r} rep-{rep}")
 
 
+def _v2_post_applied(cell, row):
+    post = cell.get("window_breakdown", {}).get("post")
+    if not post:
+        raise ValueError(f"no timed post cohort for rep-{row['repeat']}")
+    value = post["applied"]
+    if cell.get("post_recovery_applied") != value or row.get("post_recovery_applied") != value:
+        raise ValueError("pair repeat post_recovery_applied disagrees with cells[].window_breakdown.post")
+    return value
+
+
 def _lookup_v2(bundle, parts):
     _v, exp, _p, _n, _b, _m, selector, metric = parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6], parts[7]
     pair = _v2_pair(bundle, parts)
@@ -418,7 +428,7 @@ def _lookup_v2(bundle, parts):
     _expect_coverage(parts, actual_cov, f"v2 pair {parts[2]}/{parts[5]}")
     by_repeat = {r["repeat"]: r for r in pair.get("repeats", [])}
     latency_metrics = ("p50", "p95", "p99")
-    observed_metrics = ("post_applied", "applied_actions", "outage_height_delta")
+    observed_metrics = {"applied_actions": "applied", "outage_height_delta": "outage_height_delta"}
     if selector == "median":
         if actual_cov != "complete":
             raise ValueError(f"median selector on non-complete v2 pair ({actual_cov}) would pass a single result off as a complete pair median")
@@ -428,9 +438,10 @@ def _lookup_v2(bundle, parts):
                 value = pair.get("latency_submit_to_observe_ms", {}).get(metric, {}).get("median")
         elif metric == "net_kb_action":
             value = pair.get("net_kb_per_action_consensus_node_median")
+        elif metric == "post_applied":
+            value = statistics.median(_v2_post_applied(_v2_cell(bundle, parts, r), by_repeat[r]) for r in valid_repeats)
         elif metric in observed_metrics:
-            field = {"post_applied": "post_recovery_applied", "applied_actions": "applied", "outage_height_delta": "outage_height_delta"}[metric]
-            value = statistics.median([by_repeat[r][field] for r in valid_repeats])
+            value = statistics.median(by_repeat[r][observed_metrics[metric]] for r in valid_repeats)
         else:
             raise ValueError(f"metric {metric!r} unsupported for v2 median")
     elif re.fullmatch(r"rep-\d+", selector):
@@ -438,6 +449,9 @@ def _lookup_v2(bundle, parts):
         row = by_repeat.get(rep)
         if row is None:
             raise ValueError(f"v2 pair has no rep-{rep}")
+        cell = _v2_cell(bundle, parts, rep)
+        if cell.get("status") not in ("valid", "failed_measurement"):
+            raise ValueError(f"v2 rep-{rep} status {cell.get('status')!r} cannot supply a numeric claim")
         if metric in latency_metrics:
             if not row.get("valid"):
                 raise ValueError(f"invalid v2 repeat rep-{rep} cannot supply a latency statistic")
@@ -445,14 +459,9 @@ def _lookup_v2(bundle, parts):
         elif metric == "net_kb_action":
             value = row.get("net_kb_per_action_consensus_node")
         elif metric == "post_applied":
-            value = row.get("post_recovery_applied")
-            cell = _v2_cell(bundle, parts, rep)
-            if cell.get("post_recovery_applied") != value:
-                raise ValueError("pair repeat post_recovery_applied disagrees with cells[]")
-        elif metric == "applied_actions":
-            value = row.get("applied")
-        elif metric == "outage_height_delta":
-            value = row.get("outage_height_delta")
+            value = _v2_post_applied(cell, row)
+        elif metric in observed_metrics:
+            value = row.get(observed_metrics[metric])
         else:
             raise ValueError(f"metric {metric!r} unsupported for v2 repeat")
     else:
@@ -545,7 +554,7 @@ def check_claim_tuple(raw, bundle, where, errors, kind="claim"):
     return parts, value
 
 
-QUANT_RE = re.compile(r"(?<![A-Za-zА-Яа-яЁё0-9])([-−]?)(\d+(?:[.,]\d+)?)\s*(мс|ms|сек\.?|с|s|КБ|kb|%|МиБ|TPS|тпс)?(?![A-Za-zА-Яа-яЁё0-9])")
+QUANT_RE = re.compile(r"(?<![A-Za-zА-Яа-яЁё0-9])([-−]?)(\d+(?:[.,]\d+)?)\s*(мс|ms|сек\.?|с|s|КБ|kb|%|МиБ|TPS|тпс|действи[еяй]|блок(?:а|ов)?)?(?![A-Za-zА-Яа-яЁё0-9])")
 
 
 def scan_unmarked(text, where, errors):
@@ -816,8 +825,7 @@ def verify_html(text, bundle, errors):
         source_element = sm.group(0) if sm else None
         if name in found and found[name] != source_element:
             errors.append(f"presentation.html: chart {name} inline <svg> element is not verbatim equal to the source file element")
-    if not parser.claims:
-        errors.append("presentation.html: no data-claim spans found")
+    claim_profiles = set()
     for rec in parser.claims + parser.metas:
         raw = rec["claim"]
         kind = rec["kind"]
@@ -833,6 +841,17 @@ def verify_html(text, bundle, errors):
         exp_visible = f"{exp_label} {expected_visible(parts, value)}"
         if rec.get("text", "") != exp_visible:
             errors.append(f"presentation.html: visible {kind} {rec.get('text')!r} != expected {exp_visible!r} for {raw!r}")
+        if kind == "claim" and rec["inside_pilot"]:
+            claim_profiles.add(parts[2])
+    engine_profiles = {
+        "Avalanche": {"avalanche-snow32", "avalanche-snow43"},
+        "Besu QBFT": {"besu-qbft"},
+        "Fabric Raft": {"fabric-raft"},
+        "Fabric SmartBFT": {"fabric-smartbft"},
+    }
+    for engine, profiles in engine_profiles.items():
+        if not claim_profiles & profiles:
+            errors.append(f"presentation.html: no validated data-claim for {engine}")
     pilot_text = " ".join(" ".join(parser.pilot_text_parts).split())
     scan_unmarked(pilot_text, "presentation.html", errors)
     scan_forbidden(text, "presentation.html", errors)
@@ -1056,7 +1075,10 @@ def verify_audit(html_text, audit_text, errors, where="sources-audit.md"):
             errors.append(f"{where}: bibliography source {bid} must have exactly one audit row, found {len(found)}")
             continue
         row = found[0]
-        if "verified" not in row.lower():
+        columns = [column.strip() for column in row.strip().strip("|").split("|")]
+        if len(columns) != 5 or not columns[3]:
+            errors.append(f"{where}: audit row {bid} lacks an access status")
+        if columns[-1] != "verified":
             errors.append(f"{where}: audit row {bid} lacks status verified")
         if not re.search(r"(§|таблиц|раздел|стр\.|abstract|аннотац|условия|локатор)", row, re.I):
             errors.append(f"{where}: audit row {bid} lacks a concrete locator (section/table/page/conditions)")
@@ -1100,31 +1122,31 @@ def verify_pdf(pdf_path, parser, bundle, errors):
         return
     if size >= PDF_SIZE_LIMIT:
         errors.append(f"presentation.pdf: size {size} >= {PDF_SIZE_LIMIT}")
+    slides = parser.slide_records if parser else []
     try:
-        info = subprocess.run([pdfinfo, str(pdf_path)], capture_output=True, text=True, timeout=60, check=True).stdout
+        info = subprocess.run([pdfinfo, "-f", "1", "-l", str(max(1, len(slides))), str(pdf_path)],
+                              capture_output=True, text=True, timeout=60, check=True).stdout
     except Exception as exc:  # noqa: BLE001
         errors.append(f"presentation.pdf: pdfinfo failed: {exc}")
         return
     m_pages = re.search(r"^Pages:\s*(\d+)", info, re.M)
-    m_size = re.search(r"Page size:\s*([\d.]+)\s*x\s*([\d.]+)\s*pts", info)
-    if not m_pages or not m_size:
-        errors.append("presentation.pdf: pdfinfo lacks Pages/Page size")
+    if not m_pages:
+        errors.append("presentation.pdf: pdfinfo lacks Pages")
         return
     pages = int(m_pages.group(1))
-    width, height = float(m_size.group(1)), float(m_size.group(2))
-    if abs(width * 9 - height * 16) > 1.0:
-        errors.append(f"presentation.pdf: page size {width}x{height} is not 16:9")
-    slides = parser.slide_records if parser else []
     if pages != len(slides):
         errors.append(f"presentation.pdf: page count {pages} != HTML slide count {len(slides)}")
         return
-    # Per-slide expected visible phrases, recomputed from the pinned JSON via the claim keys.
-    slide_phrases = [[] for _ in slides]
-    if parser:
-        # Re-derive slide index for each claim by re-scanning order is unreliable after parse;
-        # claims were recorded in document order per slide through counters, so rebuild from records:
-        slide_phrases = _slide_phrases_from_html(parser, bundle)
+    dimensions = {int(page): (float(width), float(height)) for page, width, height in re.findall(
+        r"^Page\s+(\d+) size:\s*([\d.]+)\s*x\s*([\d.]+)\s*pts", info, re.M)}
+    slide_phrases = _slide_phrases_from_html(parser, bundle)
     for idx, slide in enumerate(slides, start=1):
+        if idx not in dimensions:
+            errors.append(f"presentation.pdf page {idx}: pdfinfo lacks page size")
+        else:
+            width, height = dimensions[idx]
+            if min(width, height) <= 0 or abs(width * 9 - height * 16) > 1.0:
+                errors.append(f"presentation.pdf page {idx}: page size {width}x{height} is not 16:9")
         try:
             page_text = subprocess.run([pdftotext, "-raw", "-f", str(idx), "-l", str(idx), str(pdf_path), "-"],
                                        capture_output=True, text=True, timeout=60, check=True).stdout
@@ -1133,7 +1155,9 @@ def verify_pdf(pdf_path, parser, bundle, errors):
             continue
         norm = _norm_text(page_text)
         title = slide.get("title") or ""
-        if title and _norm_text(title) not in norm:
+        if not _norm_text(title):
+            errors.append(f"presentation.pdf page {idx}: HTML title missing")
+        elif _norm_text(title) not in norm:
             errors.append(f"presentation.pdf page {idx}: slide title {title!r} not found on the same page")
         for raw, label, visible in slide_phrases[idx - 1]:
             if not pdf_binding_on_page(label, visible, page_text):
